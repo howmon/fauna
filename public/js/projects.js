@@ -660,6 +660,7 @@ async function setActiveProject(id, opts) {
       if (_spNameEl) _spNameEl.textContent = _spProj.name;
       if (_spDotEl) _spDotEl.className = 'proj-dot proj-color-' + (_spProj.color || 'teal');
       _projSpRenderConvs(_spProj);
+      _projSpRenderProjectSection(_spProj);
       _projSpLoadTree(_spProj);
     } else {
       closeProjSidebarPanel();
@@ -817,6 +818,8 @@ function closeProjSidebarPanel() {
   if (actions) actions.style.display = '';
   if (scroll) scroll.style.display = '';
   state.projSidebarPanelOpen = false;
+  _projSpFactoryRequest?.abort();
+  _projSpFactoryRequest = null;
   document.body.classList.remove('proj-sp-panel-open');
   // Close inline hub if open
   if (state.projectHubOpen) closeProjectHub();
@@ -1107,20 +1110,51 @@ window.reloadProjSidebarTree = reloadProjSidebarTree;
 
 // ── Project section in sidebar panel ──────────────────────────────────────
 
+var _projSpFactoryRequest = null;
+
+function _projSpSetFactoryEnabled(projectId, enabled) {
+  if (!state.projSidebarPanelOpen || state.activeProjectId !== projectId) return;
+  _projSpFactoryRequest?.abort();
+  _projSpFactoryRequest = null;
+  var entry = document.getElementById('proj-sp-factory');
+  if (entry) entry.hidden = !enabled;
+}
+
+async function _projSpRefreshFactoryEntry(projectId) {
+  _projSpFactoryRequest?.abort();
+  var controller = new AbortController();
+  _projSpFactoryRequest = controller;
+  try {
+    var response = await fetch('/api/projects/' + encodeURIComponent(projectId) + '/factory/status', { signal: controller.signal });
+    if (!response.ok) throw new Error('HTTP ' + response.status);
+    var status = await response.json();
+    if (typeof status.enabled !== 'boolean') throw new Error('Invalid Factory availability response');
+    if (_projSpFactoryRequest === controller) _projSpSetFactoryEnabled(projectId, status.enabled);
+  } catch (error) {
+    if (!controller.signal.aborted) console.warn('[projects] Factory availability failed:', error.message);
+  } finally {
+    if (_projSpFactoryRequest === controller) _projSpFactoryRequest = null;
+  }
+}
+
 function _projSpRenderProjectSection(proj) {
   var body = document.getElementById('proj-sp-project-body');
   if (!body) return;
   var ITEMS = [
     { id: 'tasks',    icon: 'ti-layout-kanban', label: 'Board' },
+    { id: 'factory',  icon: 'ti-building-factory-2', label: 'Factory' },
     { id: 'contexts', icon: 'ti-file-text',     label: 'Contexts' },
     { id: 'run',      icon: 'ti-player-play',   label: 'Run' },
     { id: 'convs',    icon: 'ti-messages',      label: 'Conversations' },
     { id: 'settings', icon: 'ti-adjustments-horizontal', label: 'Project Configuration' },
   ];
   body.innerHTML = ITEMS.map(function(it) {
-    return '<button class="proj-sp-project-item" onclick="openProjHubInline(\'' + it.id + '\')">' +
+    return '<button class="proj-sp-project-item"' + (it.id === 'factory' ? ' id="proj-sp-factory" hidden' :
+      ' onclick="openProjHubInline(\'' + it.id + '\')"') + '>' +
       '<i class="ti ' + it.icon + '"></i>' + it.label + '</button>';
   }).join('');
+  document.getElementById('proj-sp-factory').addEventListener('click', function() { window.openFactory(proj.id); });
+  return _projSpRefreshFactoryEntry(proj.id);
 }
 
 // ── Inline hub (side-by-side with chat) ───────────────────────────────────
@@ -4558,6 +4592,11 @@ function _renderTasksTab(proj) {
 
 // ── Settings Tab ──────────────────────────────────────────────────────────
 
+function openProjectFactorySettings() {
+  var proj = _activeProject();
+  if (proj) return window.openFactory(proj.id, { settings: true });
+}
+
 function _renderSettingsTab(proj) {
   var rootSet = proj.rootPath && proj.rootPath.trim();
   // Check if rootPath is already added as a local source
@@ -4613,6 +4652,11 @@ function _renderSettingsTab(proj) {
     '<div class="proj-settings-row" id="proj-set-github-row">' +
       '<label>GitHub</label>' +
       _renderGitHubSection(proj) +
+    '</div>' +
+    '<div class="proj-settings-row">' +
+      '<label>Factory</label>' +
+      '<button class="proj-action-btn" type="button" onclick="openProjectFactorySettings()"><i class="ti ti-building-factory-2"></i> Configure Factory</button>' +
+      '<div class="proj-settings-hint">Enable Factory and configure research, feature frequency, models, and permissions for this project.</div>' +
     '</div>' +
     '<div class="proj-settings-row">' +
       '<label>Autonomous mode</label>' +

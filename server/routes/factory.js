@@ -5,9 +5,12 @@ export function registerFactoryRoutes(app, { factory, models }) {
     catch (error) {
       console.warn('[factory-route]', error.message);
       res.status(/not found/i.test(error.message) ? 404 : /changed|already|owned/i.test(error.message) ? 409 : 400)
-        .json({ error: error.message });
+        .json({ error: error.message, ...(Number.isInteger(error.factoryRevision) ? { revision: error.factoryRevision } : {}) });
     }
   };
+  app.get(base + '/status', route(async (req, res) => {
+    res.json({ enabled: factory.get(req.params.id).config.enabled });
+  }));
   app.get(base, route(async (req, res) => {
     const state = factory.get(req.params.id);
     let available;
@@ -20,6 +23,13 @@ export function registerFactoryRoutes(app, { factory, models }) {
   }));
   app.patch(base, route(async (req, res) => {
     res.json(await factory.configure(req.params.id, req.body.config, req.body.revision));
+  }));
+  app.post(base + '/suggestions', route(async (req, res) => {
+    const controller = new AbortController();
+    const disconnected = () => { if (!res.writableEnded) controller.abort(new Error('Factory setup request disconnected')); };
+    res.once('close', disconnected);
+    try { res.json(await factory.suggestSettings(req.params.id, req.body, controller.signal)); }
+    finally { res.off('close', disconnected); }
   }));
   app.post(base + '/research', route(async (req, res) => {
     res.json(await factory.research(req.params.id));

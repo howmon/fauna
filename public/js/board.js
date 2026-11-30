@@ -83,50 +83,51 @@
           '<button class="kb-btn primary" onclick="openNewWorkItemModal(' +
             (s.scope === 'project' ? "'" + _esc(s.projectId) + "'" : 'null') +
           ')"><i class="ti ti-plus"></i> New work item</button>' +
-          (s.scope === 'project'
-            ? '<button class="kb-btn" onclick="kbPrioritize()" title="Score with RICE and promote new cards into Todo"><i class="ti ti-sort-descending"></i> Prioritise</button>'
-            : '') +
-          (s.scope === 'project'
-            ? '<button class="kb-btn" id="kb-factory-open"><i class="ti ti-building-factory"></i> Factory</button>'
-            : '') +
-          (s.scope === 'project'
-            ? '<button class="kb-btn danger" onclick="kbEmptyArchive(\'' + _esc(s.projectId) + '\')" title="Permanently delete all archived cards"><i class="ti ti-trash"></i> Empty archive</button>'
-            : '') +
-          (s.scope === 'project'
-            ? '<label class="kb-toggle-wrap kb-autopilot-toggle" title="When on, the AI will claim Todo cards assigned to it and run them automatically.">' +
-                '<input type="checkbox" id="kb-autopilot-cb" onchange="kbToggleAutopilot(this.checked)"> ' +
-                '<span><i class="ti ti-robot"></i> Autopilot</span>' +
-              '</label>'
-            : '<label class="kb-toggle-wrap">Project ' +
-                '<select id="kb-concurrency-project" aria-label="Project for parallel limit" onchange="kbSelectConcurrencyProject(this.value)"></select>' +
-              '</label>') +
-          '<label class="kb-toggle-wrap kb-concurrency-wrap" title="Maximum simultaneous AI work items for the selected project. Existing runs are not stopped when the limit is lowered.">' +
-                '<span style="font-size:11px;color:var(--fau-text-dim)">Parallel</span>' +
-                '<input type="number" id="kb-concurrency" min="1" max="10" step="1" aria-label="Maximum simultaneous AI work items for this project" ' +
-                  'onchange="kbSetConcurrency(this.value)" ' +
-                  'style="width:48px;background:var(--fau-surface2);border:1px solid var(--fau-border);border-radius:6px;padding:3px 6px;color:var(--fau-text);font-size:12px;">' +
-              '</label>' +
-          (s.scope === 'project'
-            ? '<div id="kb-idle-banner" class="kb-idle-banner" style="display:none"></div>'
-            : '') +
+          '<div class="kb-filter-group" role="group" aria-label="Work item owner">' +
+            '<button class="kb-chip ' + (s.filterAssignee === 'all'   ? 'active' : '') + '" aria-pressed="' + (s.filterAssignee === 'all') + '" onclick="kbSetFilter(\'all\')">All</button>' +
+            '<button class="kb-chip ' + (s.filterAssignee === 'human' ? 'active' : '') + '" aria-pressed="' + (s.filterAssignee === 'human') + '" onclick="kbSetFilter(\'human\')"><i class="ti ti-user"></i> Mine</button>' +
+            '<button class="kb-chip ' + (s.filterAssignee === 'ai'    ? 'active' : '') + '" aria-pressed="' + (s.filterAssignee === 'ai') + '" onclick="kbSetFilter(\'ai\')"><i class="ti ti-robot"></i> AI</button>' +
+          '</div>' +
         '</div>' +
         '<div class="kb-toolbar-right">' +
-          '<div class="kb-filter-group" role="group">' +
-            '<button class="kb-chip ' + (s.filterAssignee === 'all'   ? 'active' : '') + '" onclick="kbSetFilter(\'all\')">All</button>' +
-            '<button class="kb-chip ' + (s.filterAssignee === 'human' ? 'active' : '') + '" onclick="kbSetFilter(\'human\')"><i class="ti ti-user"></i> Mine</button>' +
-            '<button class="kb-chip ' + (s.filterAssignee === 'ai'    ? 'active' : '') + '" onclick="kbSetFilter(\'ai\')"><i class="ti ti-robot"></i> AI</button>' +
-          '</div>' +
-          '<label class="kb-toggle-wrap" title="Show archived cards">' +
-            '<input type="checkbox" ' + (s.showArchived ? 'checked' : '') + ' onchange="kbToggleArchived(this.checked)"> ' +
-            '<span>Archived</span>' +
-          '</label>' +
-          '<button class="kb-btn" onclick="refreshKanbanBoard()" title="Refresh"><i class="ti ti-refresh"></i></button>' +
+          '<button class="kb-btn" id="kb-automation-button" type="button" popovertarget="kb-automation-menu" aria-expanded="false" ' +
+            'onclick="kbPositionToolbarPanel(\'kb-automation-menu\',this)"><i class="ti ti-robot"></i> ' +
+            (s.scope === 'project' ? 'Autopilot <span id="kb-autopilot-status">...</span>' : 'Parallel limits') +
+            ' <i class="ti ti-chevron-down" aria-hidden="true"></i></button>' +
+          '<button class="kb-btn" onclick="refreshKanbanBoard()" title="Refresh board" aria-label="Refresh board"><i class="ti ti-refresh" aria-hidden="true"></i></button>' +
+          '<button class="kb-btn' + (s.showArchived ? ' has-filter' : '') + '" id="kb-more-button" type="button" popovertarget="kb-actions-menu" aria-expanded="false" ' +
+            'aria-label="More board actions' + (s.showArchived ? ', archived cards shown' : '') + '" onclick="kbPositionToolbarPanel(\'kb-actions-menu\',this)"><i class="ti ti-dots" aria-hidden="true"></i> More</button>' +
         '</div>' +
       '</div>' +
+      '<div class="kb-toolbar-panel" id="kb-automation-menu" popover="auto" role="group" aria-labelledby="kb-automation-button" ontoggle="kbToolbarPanelToggled(this)">' +
+        (s.scope === 'project'
+          ? '<label class="kb-toggle-wrap"><input type="checkbox" id="kb-autopilot-cb" autofocus onchange="kbToggleAutopilot(this.checked)"> Enable Autopilot</label>' +
+            '<p class="kb-toolbar-hint">Automatically run Todo work items assigned to AI.</p>'
+          : '<label class="kb-toolbar-field">Project<select id="kb-concurrency-project" autofocus aria-label="Project for parallel limit" onchange="kbSelectConcurrencyProject(this.value)"></select></label>') +
+        '<label class="kb-toolbar-field">Parallel runs<input type="number" id="kb-concurrency" min="1" max="10" step="1" aria-label="Maximum simultaneous AI work items for this project" onchange="kbSetConcurrency(this.value)"></label>' +
+        '<p class="kb-toolbar-hint">Maximum simultaneous AI work items. Lowering this does not stop existing runs.</p>' +
+      '</div>' +
+      '<div class="kb-toolbar-panel" id="kb-actions-menu" popover="auto" role="group" aria-labelledby="kb-more-button" ontoggle="kbToolbarPanelToggled(this)">' +
+          '<label class="kb-toggle-wrap kb-menu-toggle">' +
+            '<input type="checkbox" ' + (s.showArchived ? 'checked' : '') + ' onchange="kbToggleArchived(this.checked)"> ' +
+            '<span>Show archived</span>' +
+          '</label>' +
+          (s.scope === 'project'
+            ? '<div class="kb-menu-divider"></div>' +
+              '<button class="kb-menu-action" onclick="kbCloseToolbarPanel(\'kb-actions-menu\');kbPrioritize()" title="Score with RICE and promote new cards into Todo"><i class="ti ti-sort-descending"></i> Prioritise</button>' +
+              '<button class="kb-menu-action" id="kb-factory-open"><i class="ti ti-building-factory"></i> Factory</button>' +
+              '<div class="kb-menu-divider"></div>' +
+              '<button class="kb-menu-action kb-menu-danger" onclick="kbCloseToolbarPanel(\'kb-actions-menu\');kbEmptyArchive(\'' + _esc(s.projectId) + '\')" title="Permanently delete all archived cards"><i class="ti ti-trash"></i> Empty archive</button>'
+            : '') +
+      '</div>' +
+      (s.scope === 'project' ? '<div id="kb-idle-banner" class="kb-idle-banner" style="display:none" role="status"></div>' : '') +
       '<div class="kb-board" id="kb-board-grid"></div>';
 
-    var factoryButton = mountEl.querySelector('#kb-factory-open');
-    if (factoryButton) factoryButton.addEventListener('click', function() { window.openFactory(s.projectId); });
+    var factoryButton = document.getElementById('kb-factory-open');
+    if (factoryButton) factoryButton.addEventListener('click', function() {
+      window.kbCloseToolbarPanel('kb-actions-menu');
+      window.openFactory(s.projectId);
+    });
     refreshKanbanBoard();
     _subscribeSse();
     _startRealtimeFallback();
@@ -352,6 +353,38 @@
   };
 
   // ── Toolbar handlers ───────────────────────────────────────────────────
+  window.kbPositionToolbarPanel = function(id, button) {
+    var panel = document.getElementById(id);
+    if (!panel) return;
+    var rect = button.getBoundingClientRect();
+    var width = Math.min(280, window.innerWidth - 24);
+    var below = window.innerHeight - rect.bottom;
+    var above = rect.top;
+    var flip = below < 240 && above > below;
+    panel.style.left = Math.max(12, Math.min(rect.right - width, window.innerWidth - width - 12)) + 'px';
+    panel.style.top = flip ? 'auto' : rect.bottom + 8 + 'px';
+    panel.style.bottom = flip ? window.innerHeight - rect.top + 8 + 'px' : 'auto';
+    panel.style.maxHeight = Math.max(0, (flip ? above : below) - 20) + 'px';
+  };
+  window.kbToolbarPanelToggled = function(panel) {
+    var button = document.getElementById(panel.getAttribute('aria-labelledby'));
+    if (button) button.setAttribute('aria-expanded', String(panel.matches(':popover-open')));
+  };
+  window.kbCloseToolbarPanel = function(id) {
+    var panel = document.getElementById(id);
+    if (panel && panel.matches(':popover-open')) panel.hidePopover();
+  };
+  document.addEventListener('keydown', function(event) {
+    if (event.key !== 'Escape') return;
+    ['kb-actions-menu', 'kb-automation-menu'].forEach(function(id) {
+      var panel = document.getElementById(id);
+      if (!panel || !panel.matches(':popover-open')) return;
+      window.kbCloseToolbarPanel(id);
+      document.getElementById(panel.getAttribute('aria-labelledby'))?.focus();
+      event.preventDefault();
+      event.stopPropagation();
+    });
+  });
   window.kbSetFilter = function(v) {
     window._kbState.filterAssignee = v;
     // Toggle the active class on the toolbar chips in place — avoids
@@ -361,13 +394,20 @@
       bar.querySelectorAll('.kb-chip').forEach(function(c) { c.classList.remove('active'); });
       var label = (v === 'all' ? 'All' : v === 'human' ? 'Mine' : 'AI');
       bar.querySelectorAll('.kb-chip').forEach(function(c) {
-        if (c.textContent.trim() === label) c.classList.add('active');
+        var active = c.textContent.trim() === label;
+        if (active) c.classList.add('active');
+        c.setAttribute('aria-pressed', String(active));
       });
     }
     _renderGrid();
   };
   window.kbToggleArchived = function(v) {
     window._kbState.showArchived = !!v;
+    var button = document.getElementById('kb-more-button');
+    if (button) {
+      button.classList.toggle('has-filter', !!v);
+      button.setAttribute('aria-label', 'More board actions' + (v ? ', archived cards shown' : ''));
+    }
     _renderGrid();
   };
   window.kbPrioritize = function() {
@@ -387,6 +427,12 @@
     var s = window._kbState;
     var cb = document.getElementById('kb-autopilot-cb');
     if (cb) cb.checked = !!(s.kanban && s.kanban.autopilot);
+    var status = document.getElementById('kb-autopilot-status');
+    var automation = document.getElementById('kb-automation-button');
+    if (status) {
+      status.textContent = s.kanban && s.kanban.autopilot ? 'On' : 'Off';
+      if (automation) automation.classList.toggle('is-on', !!(s.kanban && s.kanban.autopilot));
+    }
     var conc = document.getElementById('kb-concurrency');
     var project = s.scope === 'global' ? s.projectsById[s.concurrencyProjectId] : null;
     var kanban = s.scope === 'global' ? (project && project.kanban) : s.kanban;

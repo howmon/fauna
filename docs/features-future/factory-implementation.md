@@ -5,12 +5,26 @@ Repository baseline inspected: November 30, 2026.
 
 ## Initial release: implemented contract
 
-Open **Factory** from a project Kanban board. Select the local source, explicit
+Open **Project Configuration → Factory → Configure Factory**, or **Factory** from a project Kanban board. Select the local source, explicit
 approved Git remote and base branch, 2–5 distinct available Copilot grading models,
 implementation/tester models, and a required check command. Approve scripts and
 branch pushes before enabling. Optional setup and preview commands are separately
 configured; UI acceptance additionally requires browser consent and an attached
 native Fauna renderer. Preview commands must listen on the configured `PORT`.
+The panel groups repository, research, model, check, limit and permission settings
+in a responsive two-column form (one column on narrow windows). Graders use
+individually labeled checkboxes, and Save settings stays visible below the
+scrolling content.
+
+Agent-assisted setup can draft goals, excluded work, evidenced base branches and
+setup/check/preview commands using the selected model and a bounded read-only
+brief of project metadata, README, setup documents and supported manifests.
+Suggestions include a rationale and cited source paths. Users select fields to
+apply and must still save explicitly; nonempty fields are not preselected and
+edits made after review are protected. Enablement, permissions, remotes, models,
+budgets and schedules are never applied by the setup agent. Drafting works while
+Factory is disabled, shares the existing daily token budget and exclusive stage
+lease, has a 90-second limit, and cancels when its panel closes.
 
 The current implementation includes:
 
@@ -23,7 +37,11 @@ The current implementation includes:
   selected grader must succeed; missing graders, unsupported citations and invalid
   scores block rather than silently changing the panel. Thresholds, risk holds,
   model disagreement, manual approval, discard, restore and re-grade are supported.
-- Separate research/development intervals in whole hours (weekly defaults).
+- Separate research/development frequencies, with choices from 1/day through
+  24/day and a 1/week option (weekly defaults). Starts are evenly spaced, not
+  calendar-day quotas. Existing custom schedules are displayed and preserved.
+  Storage remains `researchHours`/`developmentHours` for compatibility, with
+  fractional intervals supported (for example 5/day uses `24 / 5`).
   Existing scheduler ticks evaluate persisted timestamps without adding another
   timer. Missed intervals coalesce to one start; repairs do not consume new slots.
   RRULE/timezone windows and configurable multi-feature concurrency remain future

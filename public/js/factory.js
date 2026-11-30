@@ -2,24 +2,39 @@
   'use strict';
   var current = null;
   var previousFocus = null;
+  var suggestionLabels = {
+    goals: 'Project goals', exclusions: 'Excluded work', baseBranch: 'Base branch',
+    setupCommand: 'Setup command', verifyCommand: 'Required check command',
+    devCommand: 'Preview command', devPort: 'Preview port',
+  };
   function esc(value) {
     return String(value == null ? '' : value).replace(/&/g, '&amp;').replace(/</g, '&lt;')
       .replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
   }
-  async function request(path, method, body) {
+  async function request(path, method, body, signal) {
     var response = await fetch('/api/projects/' + encodeURIComponent(current.projectId) + '/factory' + path, {
       method: method || 'GET', headers: { 'Content-Type': 'application/json' },
       body: body === undefined ? undefined : JSON.stringify(body),
+      ...(signal ? { signal: signal } : {}),
     });
     var result = await response.json();
-    if (!response.ok) throw new Error(result.error || ('HTTP ' + response.status));
+    if (!response.ok) {
+      var error = new Error(result.error || ('HTTP ' + response.status));
+      error.revision = result.revision;
+      throw error;
+    }
     return result;
   }
   function message(text, error) {
     var el = document.getElementById('factory-message');
-    if (el) { el.textContent = text; el.setAttribute('role', error ? 'alert' : 'status'); }
+    if (el) {
+      el.textContent = text;
+      el.setAttribute('role', error ? 'alert' : 'status');
+      if (error) el.scrollIntoView({ block: 'nearest' });
+    }
   }
   function close() {
+    current?.suggestionController?.abort();
     document.getElementById('factory-host')?.remove();
     document.removeEventListener('keydown', onKey);
     current = null;
@@ -35,62 +50,196 @@
     else if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
     else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
   }
-  function field(key, label, type, config) {
-    return '<label>' + esc(label) + '<input data-setting="' + key + '" type="' + type + '" ' +
-      (type === 'checkbox' ? (config[key] ? 'checked' : '') : 'value="' + esc(config[key]) + '"') + '></label>';
+  function field(key, label, type, config, wide) {
+    var input = '<input data-setting="' + key + '" type="' + type + '" ' +
+      (type === 'checkbox' ? (config[key] ? 'checked' : '') : 'value="' + esc(config[key]) + '"') + '>';
+    return type === 'checkbox' ? '<label class="factory-check">' + input + '<span>' + esc(label) + '</span></label>' :
+      '<label class="factory-field' + (wide ? ' factory-wide' : '') + '"><span>' + esc(label) + '</span>' + input + '</label>';
   }
-  function modelSelect(key, label, config, models, multiple) {
-    var selected = multiple ? config[key] : [config[key]];
-    var ids = Array.from(new Set(models.map(m => m.id).concat(selected.filter(Boolean))));
-    return '<label>' + esc(label) + '<select data-setting="' + key + '" ' + (multiple ? 'multiple size="5"' : '') + '>' +
-      (!multiple ? '<option value="">Select a model</option>' : '') +
-      ids.map(id => '<option value="' + esc(id) + '"' + (selected.includes(id) ? ' selected' : '') + '>' + esc(id) + '</option>').join('') +
+  function modelSelect(key, label, config, models) {
+    var ids = Array.from(new Set(models.map(m => m.id).concat(config[key] ? [config[key]] : [])));
+    return '<label class="factory-field"><span>' + esc(label) + '</span><select data-setting="' + key + '">' +
+      '<option value="">Select a model</option>' +
+      ids.map(id => '<option value="' + esc(id) + '"' + (config[key] === id ? ' selected' : '') + '>' + esc(id) + '</option>').join('') +
       '</select></label>';
+  }
+  function graders(config, models) {
+    var ids = Array.from(new Set(models.map(m => m.id).concat(config.gradingModels)));
+    return '<fieldset class="factory-graders factory-wide"><legend>Independent graders (select 2–5)</legend>' +
+      '<p class="factory-hint">Each selected model grades ideas independently. All selected graders must respond.</p>' +
+      '<div class="factory-model-list">' + (ids.length ? ids.map(id =>
+        '<label class="factory-check"><input type="checkbox" data-grader value="' + esc(id) + '"' +
+        (config.gradingModels.includes(id) ? ' checked' : '') + '><span>' + esc(id) + '</span></label>').join('') :
+        '<p class="factory-hint">No models available. Refresh status to try again.</p>') + '</div></fieldset>';
+  }
+  function textField(key, label, config, command) {
+    return '<label class="factory-field factory-wide"><span>' + esc(label) + '</span>' +
+      '<textarea data-setting="' + key + '"' + (command ? ' class="factory-command" spellcheck="false"' : '') +
+      ' rows="' + (command ? '2' : '3') + '">' + esc(config[key]) + '</textarea></label>';
+  }
+  function frequency(key, label, config) {
+    var options = [{ hours: 168, label: '1/week' }].concat(Array.from({ length: 24 }, function(_, index) {
+      return { hours: 24 / (index + 1), label: (index + 1) + '/day' };
+    }));
+    if (!options.some(option => option.hours === config[key])) {
+      options.unshift({ hours: config[key], label: Number((24 / config[key]).toPrecision(4)) + '/day (current)' });
+    }
+    return '<label class="factory-field"><span>' + esc(label) + '</span><select data-setting="' + key + '" data-number>' +
+      options.map(option => '<option value="' + option.hours + '"' + (option.hours === config[key] ? ' selected' : '') + '>' +
+        esc(option.label) + '</option>').join('') + '</select></label>';
+  }
+  function settingsValues(host) {
+    var config = {};
+    host.querySelectorAll('[data-setting]').forEach(function(input) {
+      config[input.dataset.setting] = input.type === 'checkbox' ? input.checked :
+        input.type === 'number' || input.dataset.number !== undefined ? Number(input.value) : input.value;
+    });
+    config.gradingModels = Array.from(host.querySelectorAll('[data-grader]:checked')).map(input => input.value);
+    return config;
+  }
+  async function suggestSettings(host, instance, button) {
+    var model = host.querySelector('#factory-setup-model').value;
+    if (!model) throw new Error('Select a setup model.');
+    var form = host.querySelector('form');
+    var panel = host.querySelector('#factory-suggestions');
+    var save = host.querySelector('[form="factory-settings"]');
+    var controller = new AbortController();
+    instance.suggestionController?.abort();
+    instance.suggestionController = controller;
+    instance.suggestions = null;
+    button.disabled = true;
+    save.disabled = true;
+    panel.hidden = false;
+    panel.innerHTML = '<p role="status">Reading project files and drafting settings...</p>';
+    var values = settingsValues(host);
+    var config = Object.fromEntries(['sourceId'].concat(Object.keys(suggestionLabels)).map(key => [key, values[key]]));
+    try {
+      var result = await request('/suggestions', 'POST', { model: model, config: config, revision: instance.data.revision }, controller.signal);
+      if (current !== instance || controller.signal.aborted || host.querySelector('form') !== form) return;
+      instance.data.revision = result.revision;
+      var before = {};
+      var rows = Object.entries(result.suggestions).map(function(entry) {
+        var key = entry[0], value = entry[1];
+        if (!Object.hasOwn(suggestionLabels, key)) throw new Error('Unsupported suggested setting: ' + key);
+        var field = host.querySelector('[data-setting="' + key + '"]');
+        before[key] = field.value;
+        return '<div class="factory-suggestion"><label class="factory-check"><input type="checkbox" aria-describedby="factory-current-' + key + ' factory-suggested-' + key + '" data-suggestion="' + key + '"' +
+          (!field.value.trim() ? ' checked' : '') + '><span>' + esc(suggestionLabels[key]) + '</span></label>' +
+          '<p class="factory-hint" id="factory-current-' + key + '">Current: ' + esc(field.value || '(empty)') +
+          '</p><pre id="factory-suggested-' + key + '">Suggested: ' + esc(value) + '</pre></div>';
+      }).join('');
+      instance.suggestions = { values: result.suggestions, before: before };
+      panel.innerHTML = '<h3>Review agent suggestions</h3>' +
+        '<p class="factory-hint">Suggested by ' + esc(result.model) + '. AI-generated settings can be incorrect. Review every selected value before applying.</p>' +
+        '<p>' + esc(result.rationale) + '</p><p class="factory-hint">Sources: ' + result.sources.map(esc).join(', ') + '</p>' +
+        '<div class="factory-suggestion-list">' + rows + '</div><div class="factory-actions">' +
+        '<button class="kb-btn" type="button" data-action="apply-suggestions">Apply selected suggestions</button>' +
+        '<button class="kb-btn" type="button" data-action="dismiss-suggestions">Discard suggestions</button></div>';
+      panel.scrollIntoView({ block: 'nearest' });
+      host.querySelector('[data-suggestion]').focus();
+    } catch (error) {
+      if (current === instance && !controller.signal.aborted && host.querySelector('form') === form) {
+        panel.hidden = true;
+        if (Number.isInteger(error.revision)) instance.data.revision = error.revision;
+        throw error;
+      }
+    } finally {
+      if (instance.suggestionController === controller) instance.suggestionController = null;
+      if (current === instance && host.querySelector('form') === form) {
+        button.disabled = false;
+        save.disabled = !!instance.data.busy;
+      }
+    }
+  }
+  function applySuggestions(host, instance) {
+    var draft = instance.suggestions;
+    if (!draft) throw new Error('Request suggestions before applying them.');
+    var changes = Array.from(host.querySelectorAll('[data-suggestion]:checked')).map(function(checkbox) {
+      var key = checkbox.dataset.suggestion;
+      var field = host.querySelector('[data-setting="' + key + '"]');
+      if (field.value !== draft.before[key]) throw new Error(suggestionLabels[key] + ' changed after review. Unselect that suggestion or request a new draft.');
+      return { field: field, value: draft.values[key] };
+    });
+    if (!changes.length) throw new Error('Select at least one suggestion to apply.');
+    changes.forEach(change => { change.field.value = String(change.value); });
+    instance.suggestions = null;
+    host.querySelector('#factory-suggestions').hidden = true;
+    message('Suggestions applied to the form. Review the settings and permissions, then Save settings to persist them.');
+    changes[0].field.focus();
   }
   function render(data) {
     if (!current) return;
+    current.suggestionController?.abort();
+    current.suggestionController = null;
+    current.suggestions = null;
     current.data = data;
     var config = data.config;
+    if (typeof _projSpSetFactoryEnabled === 'function') _projSpSetFactoryEnabled(current.projectId, config.enabled);
     var host = document.getElementById('factory-host');
     var focusAction = host.contains(document.activeElement) ? document.activeElement.dataset.action || 'close' : null;
-    host.innerHTML = '<div class="kb-modal-backdrop"><section class="kb-modal" role="dialog" aria-modal="true" aria-labelledby="factory-title">' +
+    host.innerHTML = '<div class="kb-modal-backdrop"><section class="kb-modal factory-dialog" role="dialog" aria-modal="true" aria-labelledby="factory-title">' +
       '<div class="kb-modal-head"><h2 id="factory-title">Factory</h2><button class="kb-btn" data-action="close" aria-label="Close Factory">Close</button></div>' +
       '<div class="kb-modal-body"><p>Research ideas, compare independent model grades, and deliver verified features through Kanban on separate branches.</p>' +
       '<p id="factory-message" role="status">' + esc(data.modelError || (data.busy ? 'A Factory operation is running.' : config.enabled ? (config.paused ? 'Paused' : 'Enabled') : 'Disabled')) + '</p>' +
-      '<div class="kb-filter-group">' +
+      '<div class="factory-actions">' +
       '<button class="kb-btn" data-action="refresh">Refresh status</button>' +
       '<button class="kb-btn" data-action="research"' + (!config.enabled || config.paused || data.busy ? ' disabled' : '') + '>Research now</button>' +
       '<button class="kb-btn" data-action="' + (config.paused ? 'resume' : 'pause') + '">' + (config.paused ? 'Resume' : 'Pause') + '</button>' +
       '<button class="kb-btn" data-action="disable">Disable</button></div>' +
-      '<p>Next research: ' + esc(data.nextResearchAt ? new Date(data.nextResearchAt).toLocaleString() : 'When enabled') +
-      '<br>Next feature start: ' + esc(data.nextAdmissionAt ? new Date(data.nextAdmissionAt).toLocaleString() : 'Next eligible idea') +
-      '<br>Reserved/used tokens today: ' + esc(data.usage.tokens) + ' (' + esc(data.usage.day || 'no usage') + ')</p>' +
-      '<details><summary>Project settings and permissions</summary><form id="factory-settings">' +
-      '<div class="kb-modal-grid">' +
+      '<dl class="factory-overview"><div><dt>Next research</dt><dd>' +
+      esc(data.nextResearchAt ? new Date(data.nextResearchAt).toLocaleString() : 'When enabled') +
+      '</dd></div><div><dt>Next feature start</dt><dd>' +
+      esc(data.nextAdmissionAt ? new Date(data.nextAdmissionAt).toLocaleString() : 'Next eligible idea') +
+      '</dd></div><div><dt>Reserved/used tokens today</dt><dd>' +
+      esc(data.usage.tokens) + ' (' + esc(data.usage.day || 'no usage') + ')</dd></div></dl>' +
+      '<details class="factory-settings"' + (!config.enabled || current.settings ? ' open' : '') + '><summary>Project settings and permissions</summary>' +
+      '<form id="factory-settings">' +
       field('enabled', 'Enable Factory for this project', 'checkbox', config) +
-      field('sourceId', 'Source ID (__rootpath__ for project root)', 'text', config) +
-      field('remote', 'Approved Git remote URL', 'text', config) +
+      '<fieldset class="factory-section"><legend>Agent-assisted setup</legend>' +
+      '<p class="factory-hint">Send project metadata, setup docs, and manifests to your selected model for suggested goals, excluded work, and commands. Review before applying. This does not save settings, enable Factory, approve permissions, or run commands.</p>' +
+      '<div class="factory-grid"><label class="factory-field"><span>Setup model</span><select id="factory-setup-model">' +
+      (data.models || []).map(model => '<option value="' + esc(model.id) + '"' +
+        (model.id === config.implementationModel ? ' selected' : '') + '>' + esc(model.id) + '</option>').join('') +
+      '</select></label><button class="kb-btn" type="button" data-action="suggest-settings"' +
+      (data.busy || !data.models?.length ? ' disabled' : '') + '>Ask agent to suggest settings</button></div>' +
+      '<div id="factory-suggestions" class="factory-suggestions" hidden></div></fieldset>' +
+      '<fieldset class="factory-section"><legend>Repository</legend><div class="factory-grid">' +
+      field('remote', 'Approved Git remote URL', 'text', config, true) +
+      field('sourceId', 'Source ID', 'text', config) +
       field('baseBranch', 'Base branch', 'text', config) +
-      field('researchHours', 'Research interval (hours)', 'number', config) +
-      field('developmentHours', 'New feature interval (hours)', 'number', config) +
-      modelSelect('gradingModels', 'Independent graders (select 2–5)', config, data.models || [], true) +
+      '</div><p class="factory-hint">Use __rootpath__ as the source ID for the project root.</p></fieldset>' +
+      '<fieldset class="factory-section"><legend>Research and delivery</legend><div class="factory-grid">' +
+      frequency('researchHours', 'Research frequency', config) +
+      frequency('developmentHours', 'New feature frequency', config) +
+      '<label class="factory-field factory-wide"><span>Selection</span><select data-setting="selectionMode"><option value="automatic">Automatic</option><option value="approval"' + (config.selectionMode === 'approval' ? ' selected' : '') + '>Require idea approval</option></select></label>' +
+      textField('goals', 'Project goals', config) +
+      textField('exclusions', 'Excluded work', config) +
+      '</div><p class="factory-hint">Starts are spaced evenly, not tied to fixed clock times. Repairs do not consume new-feature starts.</p></fieldset>' +
+      '<fieldset class="factory-section"><legend>Models and grading</legend><div class="factory-grid">' +
       modelSelect('implementationModel', 'Implementation model', config, data.models || []) +
       modelSelect('testerModel', 'Separate tester model', config, data.models || []) +
-      '<label>Selection<select data-setting="selectionMode"><option value="automatic">Automatic</option><option value="approval"' + (config.selectionMode === 'approval' ? ' selected' : '') + '>Require idea approval</option></select></label>' +
-      ['selectThreshold', 'discardThreshold', 'dailyTokens', 'maxRepairCycles', 'maxRunMinutes', 'devPort'].map(key =>
-        field(key, ({ selectThreshold: 'Select threshold / 100', discardThreshold: 'Discard threshold / 100', dailyTokens: 'Daily token cap',
-          maxRepairCycles: 'Repair cycles before pause', maxRunMinutes: 'Maximum minutes per run', devPort: 'Preview port (must be free)' })[key], 'number', config)).join('') +
-      '</div>' +
-      ['goals', 'exclusions', 'setupCommand', 'verifyCommand', 'devCommand'].map(key =>
-        '<label class="kb-modal-full">' + esc(({ goals: 'Project goals', exclusions: 'Excluded work', setupCommand: 'Approved setup command (optional)',
-          verifyCommand: 'Required check command', devCommand: 'Preview command (listen on PORT, required for UI testing)' })[key]) +
-        '<textarea data-setting="' + key + '" rows="2">' + esc(config[key]) + '</textarea></label>').join('') +
+      graders(config, data.models || []) +
+      field('selectThreshold', 'Select threshold / 100', 'number', config) +
+      field('discardThreshold', 'Discard threshold / 100', 'number', config) +
+      '</div></fieldset>' +
+      '<fieldset class="factory-section"><legend>Checks and preview</legend><div class="factory-grid">' +
+      textField('verifyCommand', 'Required check command', config, true) +
+      textField('setupCommand', 'Approved setup command (optional)', config, true) +
+      textField('devCommand', 'Preview command', config, true) +
+      field('devPort', 'Preview port (must be free)', 'number', config) +
+      '</div><p class="factory-hint">UI testing requires a preview command that listens on PORT.</p></fieldset>' +
+      '<fieldset class="factory-section"><legend>Limits</legend><div class="factory-grid">' +
+      field('dailyTokens', 'Daily token cap', 'number', config) +
+      field('maxRunMinutes', 'Maximum minutes per run', 'number', config) +
+      field('maxRepairCycles', 'Repair cycles before pause', 'number', config) +
+      '</div></fieldset>' +
+      '<fieldset class="factory-section factory-permissions"><legend>Permissions</legend>' +
       '<p>Repository scripts run with your local account permissions. Approve only repositories and commands you trust. Research sends a project brief to your selected models and public keyword queries to Bing. No numeric search volume is inferred.</p>' +
       field('allowScripts', 'I approve executing the configured repository scripts', 'checkbox', config) +
       field('allowPush', 'I approve commits and pushes to Factory-owned feature branches only', 'checkbox', config) +
       field('browser', 'Allow independent testing in the in-app browser', 'checkbox', config) +
       '<p>One active feature per project. Repairs continue within this slot, independent of the new-feature interval. No default-branch pushes or automatic merges.</p>' +
-      '<button class="kb-btn primary" type="submit"' + (data.busy ? ' disabled' : '') + '>Save settings</button></form></details>' +
+      '</fieldset></form></details>' +
       '<h3>Ideas</h3>' + (data.ideas.length ? data.ideas.slice().reverse().map(idea =>
         '<details><summary>' + esc(idea.title) + ' — ' + esc(idea.status) + (idea.average != null ? ' · ' + idea.average.toFixed(1) + '/100' : '') + '</summary>' +
         '<p>' + esc(idea.problem) + '</p><p>' + esc(idea.body) + '</p>' +
@@ -115,19 +264,19 @@
         '</details>').join('') : '<p>No admitted features.</p>') +
       '<h3>Activity</h3><ol>' + data.events.slice(-20).reverse().map(e => '<li>' + esc(new Date(e.at).toLocaleString()) +
         ' — ' + esc(e.type) + (e.error ? ': ' + esc(e.error) : '') + '</li>').join('') + '</ol>' +
-      '</div></section></div>';
+      '</div><div class="factory-footer"><span>Changes apply when you save.</span>' +
+      '<button class="kb-btn primary" type="submit" form="factory-settings"' + (data.busy ? ' disabled' : '') + '>Save settings</button></div></section></div>';
     host.querySelector('form').addEventListener('submit', async function(event) {
       event.preventDefault();
       var instance = current;
-      var config = {};
-      host.querySelectorAll('[data-setting]').forEach(function(input) {
-        config[input.dataset.setting] = input.type === 'checkbox' ? input.checked :
-          input.multiple ? Array.from(input.selectedOptions).map(o => o.value) :
-          input.type === 'number' ? Number(input.value) : input.value;
-      });
+      if (instance.suggestionController) { message('Wait for the agent suggestions before saving.', true); return; }
+      var config = settingsValues(host);
       try {
-        await request('', 'PATCH', { config: config, revision: instance.data.revision });
-        if (current === instance) await reload();
+        var saved = await request('', 'PATCH', { config: config, revision: instance.data.revision });
+        if (current === instance) {
+          if (typeof _projSpSetFactoryEnabled === 'function') _projSpSetFactoryEnabled(instance.projectId, saved.config.enabled);
+          await reload();
+        }
       } catch (error) { if (current === instance) message(error.message, true); }
     });
     if (focusAction || document.activeElement === document.body) {
@@ -139,15 +288,15 @@
     var data = await request('');
     if (current === instance) render(data);
   }
-  window.openFactory = async function(projectId) {
+  window.openFactory = async function(projectId, options) {
     if (!projectId) return;
     close();
     previousFocus = document.activeElement;
-    current = { projectId: projectId };
+    current = { projectId: projectId, settings: options?.settings === true };
     var instance = current;
     var host = document.createElement('div');
     host.id = 'factory-host';
-    host.innerHTML = '<div class="kb-modal-backdrop"><div class="kb-modal" role="dialog" aria-modal="true" aria-label="Factory"><div class="kb-modal-body"><p id="factory-message" role="status">Loading Factory…</p><button class="kb-btn" data-action="close">Close</button></div></div></div>';
+    host.innerHTML = '<div class="kb-modal-backdrop"><div class="kb-modal factory-dialog" role="dialog" aria-modal="true" aria-label="Factory"><div class="kb-modal-body"><p id="factory-message" role="status">Loading Factory…</p><button class="kb-btn" data-action="close">Close</button></div></div></div>';
     document.body.appendChild(host);
     document.addEventListener('keydown', onKey);
     host.addEventListener('click', async function(event) {
@@ -155,19 +304,33 @@
       if (!button) return;
       var action = button.dataset.action;
       if (action === 'close') { close(); return; }
+      if (action === 'dismiss-suggestions') {
+        instance.suggestions = null;
+        host.querySelector('#factory-suggestions').hidden = true;
+        host.querySelector('[data-action="suggest-settings"]').focus();
+        return;
+      }
       button.disabled = true;
       try {
+        if (action === 'suggest-settings') { await suggestSettings(host, instance, button); return; }
+        if (action === 'apply-suggestions') { applySuggestions(host, instance); return; }
         if (action === 'research') { message('Research running. You can close this panel and check status later.'); await request('/research', 'POST'); }
         else if (action === 'admit') await request('/admissions', 'POST', { ideaId: button.dataset.id });
         else if (['approve', 'discard', 'restore', 'regrade'].includes(action)) await request('/ideas/' + encodeURIComponent(button.dataset.id) + '/decision', 'POST', { action: action });
         else if (action !== 'refresh') await request('/controls', 'POST', {
           action: action.replace('feature-', ''), featureId: action.startsWith('feature-') ? button.dataset.id : undefined,
         });
-        if (current === instance) await reload();
+        if (current === instance) {
+          if (action === 'disable' && typeof _projSpSetFactoryEnabled === 'function') _projSpSetFactoryEnabled(instance.projectId, false);
+          await reload();
+        }
       } catch (error) { if (current === instance) message(error.message, true); button.disabled = false; }
     });
     host.querySelector('button').focus();
-    try { await reload(); if (current === instance) host.querySelector('button')?.focus(); }
+    try {
+      await reload();
+      if (current === instance) host.querySelector(instance.settings ? '[data-setting="enabled"]' : 'button')?.focus();
+    }
     catch (error) { if (current === instance) message(error.message, true); }
   };
 })();

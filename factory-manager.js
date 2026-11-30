@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { saveJsonAtomic } from './server/lib/json-store.js';
-import { factoryConfig, gradeIdea, validateTestReport } from './lib/factory-policy.js';
+import { FACTORY_SUGGESTION_FIELDS, factoryConfig, gradeIdea, validateFactorySuggestions, validateTestReport } from './lib/factory-policy.js';
 
 const terminal = new Set(['completed', 'cancelled']);
 const uid = prefix => prefix + '-' + crypto.randomUUID();
@@ -81,8 +81,8 @@ export function createFactoryManager({ directory, projects, git, runtime, emit =
       if (JSON.parse(fs.readFileSync(lock, 'utf8')).token === token) fs.unlinkSync(lock);
     }
   }
-  async function call(id, signal, request) {
-    const state = assertRunning(id, signal);
+  async function call(id, signal, request, ensure = () => assertRunning(id, signal)) {
+    const state = ensure();
     const day = new Date(now()).toISOString().slice(0, 10);
     if (state.usage.day !== day) state.usage = { day, tokens: 0 };
     // Reserve conservatively before the call; unknown usage is never free.
@@ -91,12 +91,41 @@ export function createFactoryManager({ directory, projects, git, runtime, emit =
     state.usage.tokens += reserve;
     write(id, state, 'model.reserved', { model: request.model, tokens: reserve });
     const result = await runtime.call({ ...request, maxTokens: state.config.maxCallTokens, signal });
-    assertRunning(id, signal);
+    ensure();
     if (!Number.isFinite(result.tokens) || result.tokens < 0) throw new Error('Model returned no token usage; reservation retained');
     const updated = read(id);
     updated.usage.tokens += result.tokens - reserve;
     write(id, updated, 'model.completed', { model: request.model, tokens: result.tokens });
     return result.value;
+  }
+  async function suggestSettings(id, { model, config = {}, revision } = {}, externalSignal) {
+    const p = project(id);
+    if (typeof model !== 'string' || !model || model.length > 300) throw new Error('Select an available setup model');
+    if (!config || typeof config !== 'object' || Array.isArray(config)
+      || Object.keys(config).some(key => !['sourceId', ...FACTORY_SUGGESTION_FIELDS].includes(key))) {
+      throw new Error('Invalid Factory setup draft');
+    }
+    let initialConfig;
+    return exclusive(id, async stageSignal => {
+      const signal = AbortSignal.any([stageSignal, AbortSignal.timeout(90000), ...(externalSignal ? [externalSignal] : [])]);
+      const ensure = () => { signal.throwIfAborted(); project(id); return read(id); };
+      const state = ensure();
+      if (revision !== state.revision) throw new Error('Factory settings changed; reload before requesting suggestions');
+      initialConfig = JSON.stringify(state.config);
+      const draft = factoryConfig({ ...state.config, ...config, enabled: false });
+      const available = await runtime.models();
+      ensure();
+      if (!available.some(availableModel => availableModel.id === model)) throw new Error('Select an available setup model');
+      const brief = await runtime.setupBrief(p, draft);
+      ensure();
+      const result = await call(id, signal, { model, role: 'settings', input: brief }, ensure);
+      const sources = ['project', ...brief.files.filter(file => typeof file.content === 'string').map(file => file.path)];
+      return { ...validateFactorySuggestions(result, sources), model, revision: read(id).revision };
+    }).catch(error => {
+      const latest = read(id);
+      if (initialConfig !== undefined && JSON.stringify(latest.config) === initialConfig) error.factoryRevision = latest.revision;
+      throw error;
+    });
   }
   async function configure(id, patch, revision) {
     project(id);
@@ -450,7 +479,7 @@ export function createFactoryManager({ directory, projects, git, runtime, emit =
     }
   }
   return {
-    get: id => { project(id); return read(id); }, configure, research, admit, canRun, execute, decision, regrade, control, tick,
+    get: id => { project(id); return read(id); }, configure, suggestSettings, research, admit, canRun, execute, decision, regrade, control, tick,
     stop: () => { for (const controller of active.values()) controller.abort(new Error('Factory shutting down')); },
     isActive: id => active.has(id),
   };

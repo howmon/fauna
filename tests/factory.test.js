@@ -68,6 +68,16 @@ async function selected(f) {
 }
 
 describe('Factory grading and configuration', () => {
+  it('accepts fractional intervals for daily rates while retaining finite interval and integer budget bounds', () => {
+    expect(factoryConfig({ researchHours: 24 / 5, developmentHours: 24 / 7 })).toMatchObject({
+      researchHours: 24 / 5, developmentHours: 24 / 7,
+    });
+    for (const value of [NaN, Infinity, 0, 0.5, 8761, '12']) {
+      expect(() => factoryConfig({ researchHours: value })).toThrow(/researchHours/);
+      expect(() => factoryConfig({ developmentHours: value })).toThrow(/developmentHours/);
+    }
+    expect(() => factoryConfig({ dailyTokens: 1000.5 })).toThrow(/dailyTokens/);
+  });
   it('averages distinct complete model scores and preserves the threshold boundaries', () => {
     const config = factoryConfig();
     expect(gradeIdea([grade('one', 7), grade('two', 9)], ['one', 'two'], config, ['source-1']).average).toBeCloseTo(80);
@@ -92,6 +102,21 @@ describe('Factory grading and configuration', () => {
 });
 
 describe('Factory lifecycle', () => {
+  it('spaces 5/day research and 7/day feature starts correctly, without rounding to whole hours', async () => {
+    const f = fixture();
+    await f.manager.configure('p', { ...settings, researchHours: 24 / 5, developmentHours: 24 / 7 }, 0);
+    await f.manager.research('p');
+    let state = f.manager.get('p');
+    expect(state.nextResearchAt - state.research.startedAt).toBe(86400000 / 5);
+    const feature = await f.manager.admit('p');
+    state = f.manager.get('p');
+    expect(Math.abs(state.nextAdmissionAt - feature.createdAt - 86400000 / 7)).toBeLessThan(1);
+    f.manager.control('p', 'cancel', feature.id);
+    f.advance(86400000 / 7 - 1);
+    expect(await f.manager.admit('p')).toBeNull();
+    f.advance(2);
+    expect(await f.manager.admit('p')).toBeTruthy();
+  });
   it('is inert when disabled and rejects stale settings writes', async () => {
     const f = fixture();
     await f.manager.tick();
@@ -258,6 +283,68 @@ describe('Factory lifecycle', () => {
 });
 
 describe('Factory API', () => {
+  it('returns reviewable setup drafts and preserves the save revision even when a model request fails', async () => {
+    const f = fixture();
+    f.runtime.setupBrief = vi.fn(async () => ({ files: [{ path: 'package.json', content: '{"scripts":{"test":"vitest"}}' }] }));
+    f.runtime.call.mockResolvedValueOnce({ tokens: 80, value: {
+      suggestions: { goals: 'Improve reliability', verifyCommand: 'npm test' },
+      rationale: 'Use the existing test script.', sources: ['package.json'],
+    } }).mockRejectedValueOnce(new Error('Provider unavailable'));
+    const app = express();
+    app.use(express.json());
+    registerFactoryRoutes(app, { factory: f.manager, models: f.runtime.models });
+    const server = await new Promise(resolve => {
+      const instance = app.listen(0, '127.0.0.1', () => resolve(instance));
+    });
+    const url = 'http://127.0.0.1:' + server.address().port + '/api/projects/p/factory';
+    const post = (suffix, body, method = 'POST') => fetch(url + suffix, {
+      method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    });
+    try {
+      const response = await post('/suggestions', { model: 'one', revision: 0, config: { goals: 'My draft' } });
+      expect(response.status).toBe(200);
+      const draft = await response.json();
+      expect(draft.suggestions.verifyCommand).toBe('npm test');
+      expect(f.runtime.setupBrief.mock.calls[0][1].goals).toBe('My draft');
+      expect(f.runtime.call.mock.calls[0][0]).toMatchObject({ model: 'one', role: 'settings' });
+      expect(f.runtime.call.mock.calls[0][0].tools).toBeUndefined();
+      expect(f.manager.get('p').config).toEqual(factoryConfig());
+      expect(f.manager.get('p').usage.tokens).toBe(80);
+      const failed = await post('/suggestions', { model: 'one', revision: draft.revision });
+      expect(failed.status).toBe(400);
+      const error = await failed.json();
+      expect(error.error).toContain('Provider unavailable');
+      expect(error.revision).toBeGreaterThan(draft.revision);
+      const saved = await post('', { revision: error.revision, config: { goals: 'My reviewed goals' } }, 'PATCH');
+      expect(saved.status).toBe(200);
+      expect((await saved.json()).config).toMatchObject({ enabled: false, allowScripts: false, allowPush: false, goals: 'My reviewed goals' });
+      expect(f.git.prepare).not.toHaveBeenCalled();
+      expect(f.runtime.implement).not.toHaveBeenCalled();
+    } finally { await new Promise(resolve => server.close(resolve)); }
+  });
+  it('exposes enabled and paused projects without model discovery and reports missing projects', async () => {
+    const f = fixture();
+    const app = express();
+    const models = vi.fn(async () => { throw new Error('Offline'); });
+    registerFactoryRoutes(app, { factory: f.manager, models });
+    const server = await new Promise(resolve => {
+      const instance = app.listen(0, '127.0.0.1', () => resolve(instance));
+    });
+    const url = 'http://127.0.0.1:' + server.address().port + '/api/projects/p/factory/status';
+    try {
+      expect(await fetch(url).then(r => r.json())).toEqual({ enabled: false });
+      await f.manager.configure('p', settings, 0);
+      expect(await fetch(url).then(r => r.json())).toEqual({ enabled: true });
+      f.manager.control('p', 'pause');
+      expect(await fetch(url).then(r => r.json())).toEqual({ enabled: true });
+      f.manager.control('p', 'disable');
+      expect(await fetch(url).then(r => r.json())).toEqual({ enabled: false });
+      const missing = await fetch(url.replace('/projects/p/', '/projects/missing/'));
+      expect(missing.status).toBe(404);
+      expect((await missing.json()).error).toMatch(/not found/i);
+      expect(models).not.toHaveBeenCalled();
+    } finally { await new Promise(resolve => server.close(resolve)); }
+  });
   it('returns real errors for disabled work and stale settings while exposing model discovery failures', async () => {
     const f = fixture();
     const app = express();
@@ -279,6 +366,75 @@ describe('Factory API', () => {
       expect(stale.status).toBe(409);
       expect((await stale.json()).error).toContain('changed');
     } finally { await new Promise(resolve => server.close(resolve)); }
+  });
+});
+
+describe('Factory setup suggestions', () => {
+  it.each([
+    { suggestions: { enabled: true }, rationale: 'Enable it', sources: ['project'] },
+    { suggestions: { devPort: 80 }, rationale: 'Use a port', sources: ['project'] },
+    { suggestions: { goals: 'A goal' }, rationale: 'Claimed file', sources: ['unread.txt'] },
+  ])('rejects unsafe fields, invalid ports and unsupported evidence without changing configuration', async report => {
+    const f = fixture();
+    f.runtime.setupBrief = vi.fn(async () => ({ files: [] }));
+    f.runtime.call.mockResolvedValue({ tokens: 20, value: report });
+    await expect(f.manager.suggestSettings('p', { model: 'one', revision: 0 })).rejects.toThrow();
+    expect(f.manager.get('p').config).toEqual(factoryConfig());
+    expect(f.manager.isActive('p')).toBe(false);
+  });
+
+  it('rejects stale drafts, permission changes and exhausted budgets before calling a model', async () => {
+    const f = fixture();
+    f.runtime.setupBrief = vi.fn(async () => ({ files: [] }));
+    await expect(f.manager.suggestSettings('p', { model: 'one', revision: 0, config: { allowScripts: true } })).rejects.toThrow(/draft/);
+    await f.manager.configure('p', { dailyTokens: 1000, maxCallTokens: 1000 }, 0);
+    const stale = f.manager.suggestSettings('p', { model: 'one', revision: 0 });
+    await expect(stale).rejects.toThrow(/changed/);
+    await expect(stale).rejects.not.toHaveProperty('factoryRevision');
+    await expect(f.manager.suggestSettings('p', { model: 'one', revision: 1 })).rejects.toThrow(/budget exhausted/);
+    expect(f.runtime.call).not.toHaveBeenCalled();
+  });
+
+  it('cancels a setup request, releases its lease and keeps the conservative token reservation', async () => {
+    const f = fixture();
+    f.runtime.setupBrief = vi.fn(async () => ({ files: [] }));
+    let started;
+    const ready = new Promise(resolve => { started = resolve; });
+    f.runtime.call.mockImplementation(({ signal }) => new Promise((_resolve, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      started();
+    }));
+    const controller = new AbortController();
+    const pending = f.manager.suggestSettings('p', { model: 'one', revision: 0 }, controller.signal);
+    await ready;
+    controller.abort(new Error('Cancelled setup'));
+    await expect(pending).rejects.toThrow('Cancelled setup');
+    expect(f.manager.isActive('p')).toBe(false);
+    expect(fs.existsSync(path.join(f.directory, 'p', 'owner.json'))).toBe(false);
+    expect(f.manager.get('p').usage.tokens).toBeGreaterThan(0);
+    expect(f.manager.get('p').config.enabled).toBe(false);
+  });
+
+  it('reads bounded project setup evidence without reading secrets, following symlinks, or running scripts', async () => {
+    const f = fixture();
+    const marker = path.join(f.directory, 'should-not-run.txt');
+    fs.writeFileSync(path.join(f.directory, 'README.md'), 'Project goals\n' + 'x'.repeat(25000));
+    fs.writeFileSync(path.join(f.directory, 'package.json'), JSON.stringify({ scripts: {
+      setup: 'node -e "require(\'node:fs\').writeFileSync(\'should-not-run.txt\',\'bad\')"',
+      test: 'vitest run',
+    } }));
+    fs.writeFileSync(path.join(f.directory, '.env'), 'PRIVATE_VALUE=not-for-models');
+    fs.writeFileSync(path.join(f.directory, 'credentials.json'), '{"private":"not-for-models"}');
+    const runtime = createFactoryRuntime({ resolveRoot: () => ({ root: f.directory }) });
+    const brief = await runtime.setupBrief(f.p, factoryConfig());
+    expect(brief.files.map(file => file.path)).toEqual(['README.md', 'package.json']);
+    expect(brief.files[0].content).toHaveLength(12000);
+    expect(brief.files[0].truncated).toBe(true);
+    expect(JSON.stringify(brief)).not.toContain('not-for-models');
+    expect(fs.existsSync(marker)).toBe(false);
+    fs.unlinkSync(path.join(f.directory, 'README.md'));
+    fs.symlinkSync(os.tmpdir(), path.join(f.directory, 'README.md'));
+    await expect(runtime.setupBrief(f.p, factoryConfig())).rejects.toThrow(/Symlinks/);
   });
 });
 
