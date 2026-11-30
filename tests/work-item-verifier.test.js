@@ -39,6 +39,13 @@ beforeEach(() => {
 afterEach(() => fs.rmSync(projectRoot, { recursive: true, force: true }));
 
 describe('resolveVerifyCommand', () => {
+  it('does not execute a Factory card check against the original project checkout', async () => {
+    _db.projects = [{ id: 'p', rootPath: projectRoot, backlog: [{ id: 'f', factory: { featureId: 'feature' }, verifyCommand: 'exit 0' }] }];
+    const result = await verifyWorkItem('p', 'f');
+    expect(result.ok).toBe(false);
+    expect(result.error).toContain('owned checkout');
+    expect(_db.lastVerification).toBeNull();
+  });
   it('resolves a changed nested package instead of the parent test suite', () => {
     const nested = path.join(projectRoot, 'extensions', 'eval');
     fs.mkdirSync(nested, { recursive: true });

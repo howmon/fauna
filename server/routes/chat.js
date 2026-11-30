@@ -22,6 +22,7 @@
 
 import fs from 'fs';
 import path from 'path';
+import crypto from 'node:crypto';
 
 import { getCopilotClient } from '../copilot/auth.js';
 import { getLLMClient } from '../llm/registry.js';
@@ -596,6 +597,7 @@ export function registerChatRoute(app, {
   psRelease = () => {},
   setActiveModel = () => {},
   getMainWindows = () => [],
+  registerBackgroundBrowser = () => {},
   sendNotification = (title, body) => { console.log(`[notification] ${title}: ${body}`); },
   callPlaywrightMcpTool,
   resetPlaywrightMcpClient = () => {},
@@ -671,6 +673,25 @@ export function registerChatRoute(app, {
   /** @type {Map<string,{resolve:(v:any)=>void,reject:(e:Error)=>void,timer:NodeJS.Timeout}>} */
   const clientToolPendingCalls = new Map();
   const CLIENT_TOOL_TIMEOUT_MS = 60000;
+  registerBackgroundBrowser((args, signal) => new Promise((resolve, reject) => {
+    const window = nativeBrowserWindow(getMainWindows() || []);
+    if (!window) { reject(new Error('In-app browser unavailable: no native renderer attached')); return; }
+    const callId = 'factory_' + crypto.randomUUID();
+    const cleanup = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', abort);
+      clientToolPendingCalls.delete(callId);
+    };
+    const abort = () => { cleanup(); reject(new Error('Factory browser call cancelled')); };
+    const timer = setTimeout(() => { cleanup(); reject(new Error('Factory browser call timed out')); }, CLIENT_TOOL_TIMEOUT_MS);
+    clientToolPendingCalls.set(callId, {
+      resolve: value => { cleanup(); resolve(value); },
+      reject: error => { cleanup(); reject(error); }, timer,
+    });
+    if (signal?.aborted) { abort(); return; }
+    signal?.addEventListener('abort', abort, { once: true });
+    window.webContents.send('fauna:browser-tool', { callId, name: 'browser', args, conversationId: null });
+  }));
 
   app.post('/api/client-tool-result', (req, res) => {
     const { callId, result, error } = req.body || {};

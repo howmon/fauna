@@ -2,6 +2,7 @@
 // We mock fs so the projects array is purely in-memory per test.
 
 import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { FACTORY_AUTHORITY } from '../lib/factory-authority.js';
 
 let _diskProjects = [];
 
@@ -60,6 +61,36 @@ function seedProject(id, extra = {}) {
 }
 
 beforeEach(() => { _diskProjects = []; });
+
+describe('Factory completion authority', () => {
+  it('blocks ordinary/manual completion and legacy status updates, while retaining Factory scores', () => {
+    seedProject('p');
+    const item = addBacklogItem('p', { title: 'Factory feature', score: 82, factory: { featureId: 'f' }, column: 'review' }, { factoryAuthority: FACTORY_AUTHORITY });
+    expect(() => addBacklogItem('p', { factory: { featureId: 'forged' } })).toThrow(/authority/);
+    expect(() => createProject({ name: 'Forged', backlog: [{ factory: { featureId: 'forged' } }] })).toThrow(/admitted/);
+    expect(() => updateProject('p', { backlog: [] })).toThrow(/replacement/);
+    expect(() => updateProject('p', { backlog: [{ ...item, column: 'done' }] })).toThrow(/replacement/);
+    expect(moveWorkItem('p', item.id, { column: 'done' }, { actor: 'ai' }).ok).toBe(false);
+    expect(moveWorkItem('p', item.id, { column: 'done' }, { actor: 'human' }).ok).toBe(false);
+    expect(() => updateBacklogItem('p', item.id, { status: 'done' })).toThrow(/transition/);
+    expect(() => updateBacklogItem('p', item.id, { acceptance: 'Weakened requirements' })).toThrow(/frozen/);
+    prioritizeBacklog('p');
+    expect(listBacklog('p')[0].score).toBe(82);
+    expect(() => pm.transitionFactoryCard('p', item.id, 'done')).toThrow(/proof/);
+    pm.transitionFactoryCard('p', item.id, 'done', { proof: {
+      id: 'f', state: 'verified', verifiedSha: 'sha', publishedSha: 'sha', reports: [{ ok: true }],
+    } });
+    expect(listBacklog('p')[0].column).toBe('done');
+  });
+  it('permits a service-owned rework move but respects human locks', () => {
+    seedProject('p');
+    const item = addBacklogItem('p', { title: 'Factory feature', factory: { featureId: 'f' }, column: 'review' }, { factoryAuthority: FACTORY_AUTHORITY });
+    pm.transitionFactoryCard('p', item.id, 'todo', { pending: [{ id: 'AC-1', observed: 'Missing behavior' }] });
+    expect(listBacklog('p')[0].column).toBe('todo');
+    setWorkItemLock('p', item.id, true);
+    expect(() => pm.transitionFactoryCard('p', item.id, 'in_progress')).toThrow(/locked/);
+  });
+});
 
 describe('mandatory UI browser verification', () => {
   it('rejects shell-only and stale journeys, persists current evidence and invalidates it after edits', () => {

@@ -87,6 +87,9 @@
             ? '<button class="kb-btn" onclick="kbPrioritize()" title="Score with RICE and promote new cards into Todo"><i class="ti ti-sort-descending"></i> Prioritise</button>'
             : '') +
           (s.scope === 'project'
+            ? '<button class="kb-btn" id="kb-factory-open"><i class="ti ti-building-factory"></i> Factory</button>'
+            : '') +
+          (s.scope === 'project'
             ? '<button class="kb-btn danger" onclick="kbEmptyArchive(\'' + _esc(s.projectId) + '\')" title="Permanently delete all archived cards"><i class="ti ti-trash"></i> Empty archive</button>'
             : '') +
           (s.scope === 'project'
@@ -122,6 +125,8 @@
       '</div>' +
       '<div class="kb-board" id="kb-board-grid"></div>';
 
+    var factoryButton = mountEl.querySelector('#kb-factory-open');
+    if (factoryButton) factoryButton.addEventListener('click', function() { window.openFactory(s.projectId); });
     refreshKanbanBoard();
     _subscribeSse();
     _startRealtimeFallback();
@@ -288,7 +293,7 @@
         '<div class="kb-card-chips">' + priorityChip + assigneeChip + lockChip + liveBadge + '</div>' +
         '<div class="kb-card-chips-right">' + projectChip + '</div>' +
       '</div>' +
-      '<div class="kb-card-title">' + sourceMark + ' ' + _esc(it.title) + '</div>' +
+      '<div class="kb-card-title">' + sourceMark + ' ' + _esc(it.title) + (it.factory ? ' <span class="kb-chip">Factory</span>' : '') + '</div>' +
       (it.body ? '<div class="kb-card-body">' + _esc(it.body).slice(0, 140) + '</div>' : '') +
       '<div class="kb-card-meta">' + scoreBadge + commentsBadge + runsBadge + '</div>' +
     '</div>';

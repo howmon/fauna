@@ -494,6 +494,12 @@ function nextCronOccurrence(cronExpr) {
 
 let _schedulerTimer = null;
 let _onTaskDue = null;  // callback: (task) => void — set by server.js
+const schedulerObservers = new Set();
+
+export function observeScheduler(callback) {
+  schedulerObservers.add(callback);
+  return () => schedulerObservers.delete(callback);
+}
 
 function startScheduler(onTaskDue) {
   _onTaskDue = onTaskDue;
@@ -528,6 +534,9 @@ function stopScheduler() {
 }
 
 function _tick() {
+  for (const callback of schedulerObservers) {
+    Promise.resolve().then(callback).catch(error => console.warn('[tasks] scheduler observer failed:', error.message));
+  }
   const tasks = readTasks();
   const now = Date.now();
 
