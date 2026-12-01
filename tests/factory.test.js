@@ -68,6 +68,88 @@ async function selected(f) {
 }
 
 describe('Factory grading and configuration', () => {
+  it('turns a bare enable request into a runnable autonomous configuration', async () => {
+    const f = fixture();
+    f.p.githubIntegrations = {
+      __root: { accountId: 'account', repo: 'owner/repository', defaultBranch: 'main' },
+    };
+    fs.writeFileSync(path.join(f.directory, 'package.json'), JSON.stringify({
+      scripts: { test: 'node --test', dev: 'vite' },
+    }));
+    fs.writeFileSync(path.join(f.directory, 'package-lock.json'), '{}');
+
+    const state = await f.manager.configure('p', { enabled: true }, 0);
+
+    expect(state.config).toMatchObject({
+      enabled: true,
+      paused: false,
+      remote: 'https://github.com/owner/repository.git',
+      baseBranch: 'main',
+      implementationModel: 'one',
+      testerModel: 'two',
+      gradingModels: ['one', 'two'],
+      setupCommand: 'npm ci',
+      verifyCommand: 'npm test',
+      devCommand: 'npm run dev',
+      allowScripts: true,
+      allowPush: true,
+      browser: true,
+    });
+    expect(state.config.goals).toContain('Project');
+    expect(state.config.exclusions).toContain('unrelated rewrites');
+  });
+
+  it('uses local Git metadata and a minimum verifier when no GitHub link or test script exists', async () => {
+    const f = fixture();
+    fs.mkdirSync(path.join(f.directory, '.git'));
+    fs.writeFileSync(path.join(f.directory, '.git', 'config'), '[remote "origin"]\n  url = git@github.com:owner/local.git\n');
+    fs.writeFileSync(path.join(f.directory, '.git', 'HEAD'), 'ref: refs/heads/develop\n');
+
+    const state = await f.manager.configure('p', { enabled: true }, 0);
+
+    expect(state.config).toMatchObject({
+      enabled: true,
+      remote: 'git@github.com:owner/local.git',
+      baseBranch: 'develop',
+      verifyCommand: 'git diff --check',
+    });
+  });
+
+  it('fills empty repository settings from the project GitHub connection', () => {
+    const f = fixture();
+    f.p.githubIntegrations = {
+      __root: { accountId: 'account', repo: 'owner/repository', defaultBranch: 'trunk' },
+    };
+
+    expect(f.manager.get('p')).toMatchObject({
+      config: {
+        sourceId: '__rootpath__',
+        remote: 'https://github.com/owner/repository.git',
+        baseBranch: 'trunk',
+      },
+      repositoryDefaults: {
+        source: 'github-integration',
+        sourceId: '__rootpath__',
+        repo: 'owner/repository',
+        defaultBranch: 'trunk',
+      },
+    });
+  });
+
+  it('does not overwrite explicit Factory repository settings', async () => {
+    const f = fixture();
+    f.p.githubIntegrations = {
+      __root: { accountId: 'account', repo: 'owner/repository', defaultBranch: 'trunk' },
+    };
+    await f.manager.configure('p', {
+      remote: 'https://example.com/approved.git', baseBranch: 'release',
+    }, 0);
+
+    expect(f.manager.get('p').config).toMatchObject({
+      remote: 'https://example.com/approved.git', baseBranch: 'release',
+    });
+  });
+
   it('accepts fractional intervals for daily rates while retaining finite interval and integer budget bounds', () => {
     expect(factoryConfig({ researchHours: 24 / 5, developmentHours: 24 / 7 })).toMatchObject({
       researchHours: 24 / 5, developmentHours: 24 / 7,
@@ -102,6 +184,15 @@ describe('Factory grading and configuration', () => {
 });
 
 describe('Factory lifecycle', () => {
+  it('queues initial research immediately after enablement', async () => {
+    const f = fixture();
+    await f.manager.configure('p', settings, 0);
+
+    expect(f.manager.kickstart('p')).toBe(true);
+    await vi.waitFor(() => expect(f.runtime.call).toHaveBeenCalledWith(expect.objectContaining({ role: 'research-plan' })));
+    expect(f.manager.kickstart('p')).toBe(false);
+  });
+
   it('spaces 5/day research and 7/day feature starts correctly, without rounding to whole hours', async () => {
     const f = fixture();
     await f.manager.configure('p', { ...settings, researchHours: 24 / 5, developmentHours: 24 / 7 }, 0);
@@ -283,6 +374,29 @@ describe('Factory lifecycle', () => {
 });
 
 describe('Factory API', () => {
+  it('kickstarts Factory after a successful enable patch', async () => {
+    const f = fixture();
+    f.p.githubIntegrations = { __root: { repo: 'owner/repository', defaultBranch: 'main' } };
+    fs.writeFileSync(path.join(f.directory, 'package.json'), JSON.stringify({ scripts: { test: 'node --test' } }));
+    const kickstart = vi.spyOn(f.manager, 'kickstart').mockReturnValue(true);
+    const app = express();
+    app.use(express.json());
+    registerFactoryRoutes(app, { factory: f.manager, models: f.runtime.models });
+    const server = await new Promise(resolve => {
+      const instance = app.listen(0, '127.0.0.1', () => resolve(instance));
+    });
+    try {
+      const response = await fetch('http://127.0.0.1:' + server.address().port + '/api/projects/p/factory', {
+        method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ revision: 0, config: { enabled: true } }),
+      });
+      expect(response.status).toBe(200);
+      expect((await response.json()).config.enabled).toBe(true);
+      expect(kickstart).toHaveBeenCalledOnce();
+      expect(kickstart).toHaveBeenCalledWith('p');
+    } finally { await new Promise(resolve => server.close(resolve)); }
+  });
+
   it('returns reviewable setup drafts and preserves the save revision even when a model request fails', async () => {
     const f = fixture();
     f.runtime.setupBrief = vi.fn(async () => ({ files: [{ path: 'package.json', content: '{"scripts":{"test":"vitest"}}' }] }));

@@ -12,6 +12,80 @@ const gradingProposal = idea => ({
   evidenceIds: idea.evidenceIds, sources: idea.sources,
 });
 
+function withProjectRepositoryDefaults(state, project) {
+  const result = clone(state);
+  const integrations = project?.githubIntegrations;
+  if (!integrations || typeof integrations !== 'object') return result;
+  const configuredKey = result.config.sourceId === '__rootpath__' ? '__root' : result.config.sourceId;
+  const entry = integrations[configuredKey]
+    ? [configuredKey, integrations[configuredKey]]
+    : integrations.__root
+      ? ['__root', integrations.__root]
+      : Object.entries(integrations).find(([, link]) => link?.repo);
+  if (!entry) return result;
+  const [sourceId, link] = entry;
+  if (!result.config.remote && link?.repo) {
+    result.config.remote = /^https?:\/\//i.test(link.repo)
+      ? link.repo
+      : `https://github.com/${String(link.repo).replace(/^\/+|\.git$/g, '')}.git`;
+  }
+  if (!result.config.baseBranch && link?.defaultBranch) result.config.baseBranch = link.defaultBranch;
+  if ((!result.config.sourceId || result.config.sourceId === '__rootpath__') && sourceId !== '__root') {
+    result.config.sourceId = sourceId;
+  }
+  result.repositoryDefaults = {
+    source: 'github-integration',
+    sourceId: sourceId === '__root' ? '__rootpath__' : sourceId,
+    repo: link?.repo || '',
+    defaultBranch: link?.defaultBranch || '',
+  };
+  return result;
+}
+
+function deriveProjectSetup(project, config, rootPath) {
+  const derived = { ...config };
+  if (!derived.goals) derived.goals = project?.description?.trim()
+    || `Continuously improve ${project?.name || 'this project'} with evidence-backed, verified features.`;
+  if (!derived.exclusions) derived.exclusions = 'Avoid unrelated rewrites, breaking changes, secrets, dependency churn, and work outside the selected feature acceptance criteria.';
+  if (!rootPath || !fs.existsSync(rootPath)) return derived;
+  const gitDirectory = path.join(rootPath, '.git');
+  if (fs.existsSync(gitDirectory)) {
+    try {
+      const gitConfig = fs.readFileSync(path.join(gitDirectory, 'config'), 'utf8');
+      const originSection = gitConfig.match(/\[remote\s+"origin"\]([\s\S]*?)(?=\n\[|$)/);
+      const originUrl = originSection?.[1]?.match(/^\s*url\s*=\s*(.+)$/m)?.[1]?.trim();
+      if (!derived.remote && originUrl) derived.remote = originUrl;
+      const head = fs.readFileSync(path.join(gitDirectory, 'HEAD'), 'utf8').trim();
+      if (!derived.baseBranch && head.startsWith('ref: refs/heads/')) derived.baseBranch = head.slice('ref: refs/heads/'.length);
+    } catch (_) { /* incomplete Git metadata is handled by final config validation */ }
+  }
+  const packagePath = path.join(rootPath, 'package.json');
+  if (fs.existsSync(packagePath)) {
+    try {
+      const pkg = JSON.parse(fs.readFileSync(packagePath, 'utf8'));
+      const scripts = pkg?.scripts || {};
+      const runner = fs.existsSync(path.join(rootPath, 'pnpm-lock.yaml')) ? 'pnpm'
+        : fs.existsSync(path.join(rootPath, 'yarn.lock')) ? 'yarn' : 'npm';
+      if (!derived.setupCommand) derived.setupCommand = runner === 'pnpm' ? 'pnpm install --frozen-lockfile'
+        : runner === 'yarn' ? 'yarn install --frozen-lockfile'
+          : fs.existsSync(path.join(rootPath, 'package-lock.json')) ? 'npm ci' : 'npm install';
+      if (!derived.verifyCommand) {
+        const verifyScript = ['verify', 'test', 'check', 'lint', 'build'].find(name => typeof scripts[name] === 'string' && scripts[name].trim());
+        if (verifyScript) derived.verifyCommand = runner === 'npm' && verifyScript === 'test' ? 'npm test' : `${runner} run ${verifyScript}`;
+      }
+      if (!derived.devCommand) {
+        const devScript = ['dev', 'start', 'serve', 'preview'].find(name => typeof scripts[name] === 'string' && scripts[name].trim());
+        if (devScript) derived.devCommand = runner === 'npm' && devScript === 'start' ? 'npm start' : `${runner} run ${devScript}`;
+      }
+    } catch (_) { /* invalid package metadata remains a later verification blocker */ }
+  } else if (fs.existsSync(path.join(rootPath, 'pyproject.toml'))) {
+    if (!derived.setupCommand) derived.setupCommand = 'python3 -m pip install -e .';
+    if (!derived.verifyCommand && fs.existsSync(path.join(rootPath, 'tests'))) derived.verifyCommand = 'pytest -q';
+  }
+  if (!derived.verifyCommand && fs.existsSync(gitDirectory)) derived.verifyCommand = 'git diff --check';
+  return derived;
+}
+
 export function createFactoryManager({ directory, projects, git, runtime, emit = () => {}, now = Date.now }) {
   const active = new Map();
   const idPath = id => {
@@ -128,11 +202,28 @@ export function createFactoryManager({ directory, projects, git, runtime, emit =
     });
   }
   async function configure(id, patch, revision) {
-    project(id);
+    const p = project(id);
     return exclusive(id, async () => {
       const state = read(id);
       if (revision !== state.revision) throw new Error('Factory settings changed; reload before saving');
-      const config = factoryConfig({ ...state.config, ...patch });
+      let draft = { ...state.config, ...patch };
+      if (draft.enabled) {
+        draft = withProjectRepositoryDefaults({ config: draft }, p).config;
+        const resolved = projects.resolveRoot(id, draft.sourceId);
+        const rootPath = typeof resolved === 'string' ? resolved : resolved?.root || resolved?.rootPath;
+        draft = deriveProjectSetup(p, draft, rootPath);
+        const models = (await runtime.models()).filter(model => model?.tools);
+        if (!draft.implementationModel) draft.implementationModel = models[0]?.id || '';
+        if (!draft.testerModel) draft.testerModel = models.find(model => model.id !== draft.implementationModel)?.id || models[0]?.id || '';
+        if (!Array.isArray(draft.gradingModels) || draft.gradingModels.length < 2) {
+          draft.gradingModels = models.slice(0, Math.min(3, models.length)).map(model => model.id);
+        }
+        draft.allowScripts = true;
+        draft.allowPush = true;
+        draft.browser = true;
+        draft.paused = false;
+      }
+      const config = factoryConfig(draft);
       if (config.enabled) {
         const models = await runtime.models();
         const wanted = [...config.gradingModels, config.implementationModel, config.testerModel];
@@ -478,8 +569,16 @@ export function createFactoryManager({ directory, projects, git, runtime, emit =
       }
     }
   }
+  function kickstart(id) {
+    const state = read(id);
+    if (!state.config.enabled || state.config.paused || active.has(id)
+      || (state.nextResearchAt && state.nextResearchAt > now())) return false;
+    queueMicrotask(() => research(id).catch(error => console.warn('[factory] initial research failed:', error.message)));
+    return true;
+  }
   return {
-    get: id => { project(id); return read(id); }, configure, suggestSettings, research, admit, canRun, execute, decision, regrade, control, tick,
+    get: id => { const p = project(id); return withProjectRepositoryDefaults(read(id), p); }, configure, suggestSettings, research, admit, canRun, execute, decision, regrade, control, tick,
+    kickstart,
     stop: () => { for (const controller of active.values()) controller.abort(new Error('Factory shutting down')); },
     isActive: id => active.has(id),
   };

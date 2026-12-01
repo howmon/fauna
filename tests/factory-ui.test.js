@@ -8,7 +8,7 @@ it('opens project configuration at Factory settings and preserves graders and da
     config: factoryConfig(), models: [{ id: 'one' }, { id: 'two' }, { id: 'three' }],
     revision: 0, ideas: [], features: [], events: [], usage: { tokens: 0, day: '' },
   };
-  let submit;
+  let submit, change;
   let selected = ['one', 'three'];
   const fields = [
     { dataset: { setting: 'enabled' }, type: 'checkbox', checked: false },
@@ -17,15 +17,19 @@ it('opens project configuration at Factory settings and preserves graders and da
     { dataset: { setting: 'researchHours', number: '' }, type: 'select-one', value: String(24 / 5) },
     { dataset: { setting: 'developmentHours', number: '' }, type: 'select-one', value: String(24 / 7) },
   ];
-  const form = { addEventListener: (_name, handler) => { submit = handler; } };
+  const form = {
+    addEventListener: (name, handler) => { if (name === 'submit') submit = handler; else if (name === 'change') change = handler; },
+    requestSubmit: vi.fn(() => submit({ preventDefault: vi.fn() })),
+  };
   const button = { focus: vi.fn(), dataset: { action: 'close' } };
   const enable = { focus: vi.fn() };
+  const statusMessage = { textContent: '', setAttribute: vi.fn(), scrollIntoView: vi.fn() };
   let host;
   const document = {
     activeElement: button,
     body: { appendChild: element => { host = element; } },
     addEventListener: vi.fn(), removeEventListener: vi.fn(),
-    getElementById: () => host || null,
+    getElementById: id => id === 'factory-message' ? statusMessage : host || null,
     createElement: () => ({
       innerHTML: '', contains: () => false, addEventListener: vi.fn(), remove: () => { host = null; },
       querySelector: selector => selector === 'form' ? form : selector === '[data-setting="enabled"]' ? enable : button,
@@ -47,8 +51,9 @@ it('opens project configuration at Factory settings and preserves graders and da
   expect(enable.focus).toHaveBeenCalledOnce();
   expect(context._projSpSetFactoryEnabled).toHaveBeenLastCalledWith('p', false);
   fields[0].checked = true;
-  await submit({ preventDefault: vi.fn() });
-  expect(context._projSpSetFactoryEnabled).toHaveBeenLastCalledWith('p', true);
+  change({ target: fields[0] });
+  await vi.waitFor(() => expect(form.requestSubmit).toHaveBeenCalledOnce());
+  await vi.waitFor(() => expect(context._projSpSetFactoryEnabled).toHaveBeenLastCalledWith('p', true));
   const first = JSON.parse(fetch.mock.calls.find(([, options]) => options.method === 'PATCH')[1].body);
   expect(first).toEqual({ revision: 0, config: {
     enabled: true, dailyTokens: 150000, verifyCommand: 'npm test', gradingModels: ['one', 'three'],
@@ -80,6 +85,10 @@ it('opens project configuration at Factory settings and preserves graders and da
   expect(host.innerHTML).not.toContain('<details class="factory-settings" open>');
   await context.openProjectFactorySettings();
   expect(host.innerHTML).toContain('<details class="factory-settings" open>');
+  expect(host.innerHTML).toContain('Generate setup from repository');
+  expect(host.innerHTML).toContain('Generated project setup');
+  expect(host.innerHTML).toContain('data-setting="verifyCommand" class="factory-command" spellcheck="false" readonly');
+  expect(host.innerHTML).toContain('Connect this project to GitHub in project settings');
   expect(enable.focus).toHaveBeenCalledTimes(2);
 });
 
@@ -104,7 +113,7 @@ function assistedSetup() {
   const buttons = {};
   const button = action => buttons[action] ||= { dataset: { action }, disabled: false, focus: vi.fn() };
   let submit, click, mounted, selected = ['exclusions', 'setupCommand'];
-  const form = { addEventListener: (_name, handler) => { submit = handler; } };
+  const form = { addEventListener: (name, handler) => { if (name === 'submit') submit = handler; }, requestSubmit: vi.fn() };
   const host = {
     innerHTML: '', contains: () => false,
     addEventListener: (_name, handler) => { click = handler; },

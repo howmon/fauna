@@ -87,6 +87,12 @@
   font: inherit;
   line-height: 1.5;
 }
+.factory-field :is(input, textarea)[readonly] {
+  color: var(--fau-text-muted);
+  background: var(--fau-surface2);
+  opacity: 0.88;
+  cursor: default;
+}
 
 .factory-field textarea { resize: vertical; min-height: 80px; }
 .factory-field .factory-command { font-family: var(--mono); font-size: 12px; }

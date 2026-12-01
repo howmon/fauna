@@ -22,7 +22,9 @@ export function registerFactoryRoutes(app, { factory, models }) {
     res.json({ ...state, busy: factory.isActive(req.params.id), ...available });
   }));
   app.patch(base, route(async (req, res) => {
-    res.json(await factory.configure(req.params.id, req.body.config, req.body.revision));
+    const state = await factory.configure(req.params.id, req.body.config, req.body.revision);
+    res.json(state);
+    if (state.config.enabled) factory.kickstart(req.params.id);
   }));
   app.post(base + '/suggestions', route(async (req, res) => {
     const controller = new AbortController();

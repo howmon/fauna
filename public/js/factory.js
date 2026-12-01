@@ -50,9 +50,10 @@
     else if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
     else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
   }
-  function field(key, label, type, config, wide) {
+  function field(key, label, type, config, wide, readonly) {
     var input = '<input data-setting="' + key + '" type="' + type + '" ' +
-      (type === 'checkbox' ? (config[key] ? 'checked' : '') : 'value="' + esc(config[key]) + '"') + '>';
+      (type === 'checkbox' ? (config[key] ? 'checked' : '') : 'value="' + esc(config[key]) + '"') +
+      (readonly ? (type === 'checkbox' ? ' disabled aria-disabled="true"' : ' readonly aria-readonly="true"') : '') + '>';
     return type === 'checkbox' ? '<label class="factory-check">' + input + '<span>' + esc(label) + '</span></label>' :
       '<label class="factory-field' + (wide ? ' factory-wide' : '') + '"><span>' + esc(label) + '</span>' + input + '</label>';
   }
@@ -72,9 +73,10 @@
         (config.gradingModels.includes(id) ? ' checked' : '') + '><span>' + esc(id) + '</span></label>').join('') :
         '<p class="factory-hint">No models available. Refresh status to try again.</p>') + '</div></fieldset>';
   }
-  function textField(key, label, config, command) {
+  function textField(key, label, config, command, readonly) {
     return '<label class="factory-field factory-wide"><span>' + esc(label) + '</span>' +
       '<textarea data-setting="' + key + '"' + (command ? ' class="factory-command" spellcheck="false"' : '') +
+      (readonly ? ' readonly aria-readonly="true"' : '') +
       ' rows="' + (command ? '2' : '3') + '">' + esc(config[key]) + '</textarea></label>';
   }
   function frequency(key, label, config) {
@@ -196,24 +198,24 @@
       '<form id="factory-settings">' +
       field('enabled', 'Enable Factory for this project', 'checkbox', config) +
       '<fieldset class="factory-section"><legend>Agent-assisted setup</legend>' +
-      '<p class="factory-hint">Send project metadata, setup docs, and manifests to your selected model for suggested goals, excluded work, and commands. Review before applying. This does not save settings, enable Factory, approve permissions, or run commands.</p>' +
+      '<p class="factory-hint">Generate project scope and operational settings from repository metadata, setup docs, and manifests. You review the result; Factory never runs generated commands or grants permissions during setup.</p>' +
       '<div class="factory-grid"><label class="factory-field"><span>Setup model</span><select id="factory-setup-model">' +
       (data.models || []).map(model => '<option value="' + esc(model.id) + '"' +
         (model.id === config.implementationModel ? ' selected' : '') + '>' + esc(model.id) + '</option>').join('') +
       '</select></label><button class="kb-btn" type="button" data-action="suggest-settings"' +
-      (data.busy || !data.models?.length ? ' disabled' : '') + '>Ask agent to suggest settings</button></div>' +
+      (data.busy || !data.models?.length ? ' disabled' : '') + '>Generate setup from repository</button></div>' +
       '<div id="factory-suggestions" class="factory-suggestions" hidden></div></fieldset>' +
       '<fieldset class="factory-section"><legend>Repository</legend><div class="factory-grid">' +
-      field('remote', 'Approved Git remote URL', 'text', config, true) +
-      field('sourceId', 'Source ID', 'text', config) +
-      field('baseBranch', 'Base branch', 'text', config) +
-      '</div><p class="factory-hint">Use __rootpath__ as the source ID for the project root.</p></fieldset>' +
+      field('remote', 'GitHub remote', 'text', config, true, true) +
+      field('sourceId', 'Project source', 'text', config, false, true) +
+      field('baseBranch', 'Default branch', 'text', config, false, true) +
+      '</div><p class="factory-hint">' + (data.repositoryDefaults
+        ? 'Filled from this project’s GitHub connection. Manage the connection in project settings.'
+        : 'Connect this project to GitHub in project settings to fill these values automatically.') + '</p></fieldset>' +
       '<fieldset class="factory-section"><legend>Research and delivery</legend><div class="factory-grid">' +
       frequency('researchHours', 'Research frequency', config) +
       frequency('developmentHours', 'New feature frequency', config) +
       '<label class="factory-field factory-wide"><span>Selection</span><select data-setting="selectionMode"><option value="automatic">Automatic</option><option value="approval"' + (config.selectionMode === 'approval' ? ' selected' : '') + '>Require idea approval</option></select></label>' +
-      textField('goals', 'Project goals', config) +
-      textField('exclusions', 'Excluded work', config) +
       '</div><p class="factory-hint">Starts are spaced evenly, not tied to fixed clock times. Repairs do not consume new-feature starts.</p></fieldset>' +
       '<fieldset class="factory-section"><legend>Models and grading</legend><div class="factory-grid">' +
       modelSelect('implementationModel', 'Implementation model', config, data.models || []) +
@@ -222,22 +224,25 @@
       field('selectThreshold', 'Select threshold / 100', 'number', config) +
       field('discardThreshold', 'Discard threshold / 100', 'number', config) +
       '</div></fieldset>' +
-      '<fieldset class="factory-section"><legend>Checks and preview</legend><div class="factory-grid">' +
-      textField('verifyCommand', 'Required check command', config, true) +
-      textField('setupCommand', 'Approved setup command (optional)', config, true) +
-      textField('devCommand', 'Preview command', config, true) +
-      field('devPort', 'Preview port (must be free)', 'number', config) +
-      '</div><p class="factory-hint">UI testing requires a preview command that listens on PORT.</p></fieldset>' +
+      '<fieldset class="factory-section"><legend>Generated project setup</legend>' +
+      '<p class="factory-hint">These project-wide values come from repository analysis. Feature-specific acceptance criteria are created during research and grading.</p><div class="factory-grid">' +
+      textField('goals', 'Project goals', config, false, true) +
+      textField('exclusions', 'Excluded work', config, false, true) +
+      textField('verifyCommand', 'Required check command', config, true, true) +
+      textField('setupCommand', 'Setup command', config, true, true) +
+      textField('devCommand', 'Preview command', config, true, true) +
+      field('devPort', 'Preview port', 'number', config, false, true) +
+      '</div><p class="factory-hint">Regenerate setup after repository scripts or project scope change. UI testing requires a preview command that listens on PORT.</p></fieldset>' +
       '<fieldset class="factory-section"><legend>Limits</legend><div class="factory-grid">' +
       field('dailyTokens', 'Daily token cap', 'number', config) +
       field('maxRunMinutes', 'Maximum minutes per run', 'number', config) +
       field('maxRepairCycles', 'Repair cycles before pause', 'number', config) +
       '</div></fieldset>' +
       '<fieldset class="factory-section factory-permissions"><legend>Permissions</legend>' +
-      '<p>Repository scripts run with your local account permissions. Approve only repositories and commands you trust. Research sends a project brief to your selected models and public keyword queries to Bing. No numeric search volume is inferred.</p>' +
-      field('allowScripts', 'I approve executing the configured repository scripts', 'checkbox', config) +
-      field('allowPush', 'I approve commits and pushes to Factory-owned feature branches only', 'checkbox', config) +
-      field('browser', 'Allow independent testing in the in-app browser', 'checkbox', config) +
+      '<p>Enabling Factory authorizes repository scripts, in-app browser testing, and commits and pushes to Factory-owned feature branches. It never pushes the default branch or merges automatically.</p>' +
+      field('allowScripts', 'Repository script execution enabled', 'checkbox', config, false, true) +
+      field('allowPush', 'Factory-owned branch pushes enabled', 'checkbox', config, false, true) +
+      field('browser', 'Independent browser testing enabled', 'checkbox', config, false, true) +
       '<p>One active feature per project. Repairs continue within this slot, independent of the new-feature interval. No default-branch pushes or automatic merges.</p>' +
       '</fieldset></form></details>' +
       '<h3>Ideas</h3>' + (data.ideas.length ? data.ideas.slice().reverse().map(idea =>
@@ -266,7 +271,8 @@
         ' — ' + esc(e.type) + (e.error ? ': ' + esc(e.error) : '') + '</li>').join('') + '</ol>' +
       '</div><div class="factory-footer"><span>Changes apply when you save.</span>' +
       '<button class="kb-btn primary" type="submit" form="factory-settings"' + (data.busy ? ' disabled' : '') + '>Save settings</button></div></section></div>';
-    host.querySelector('form').addEventListener('submit', async function(event) {
+    var settingsForm = host.querySelector('form');
+    settingsForm.addEventListener('submit', async function(event) {
       event.preventDefault();
       var instance = current;
       if (instance.suggestionController) { message('Wait for the agent suggestions before saving.', true); return; }
@@ -277,7 +283,19 @@
           if (typeof _projSpSetFactoryEnabled === 'function') _projSpSetFactoryEnabled(instance.projectId, saved.config.enabled);
           await reload();
         }
-      } catch (error) { if (current === instance) message(error.message, true); }
+      } catch (error) {
+        if (current === instance) {
+          var enabledInput = host.querySelector('[data-setting="enabled"]');
+          if (enabledInput) enabledInput.checked = instance.data.config.enabled === true;
+          message(error.message, true);
+        }
+      }
+    });
+    settingsForm.addEventListener('change', function(event) {
+      if (event.target?.dataset?.setting === 'enabled' && event.target.checked) {
+        message('Enabling Factory and starting initial research...');
+        settingsForm.requestSubmit();
+      }
     });
     if (focusAction || document.activeElement === document.body) {
       (host.querySelector('[data-action="' + focusAction + '"]:not(:disabled)') || host.querySelector('[data-action="close"]')).focus();
