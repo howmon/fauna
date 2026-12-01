@@ -7,6 +7,23 @@
   line-height: 1.6;
 }
 
+.factory-inline-host { padding: 0; gap: 0; overflow-x: hidden; }
+.factory-inline {
+  min-height: 100%;
+  color: var(--fau-text);
+  font-size: 13px;
+  line-height: 1.6;
+}
+.factory-inline-head { padding: 8px 12px 0; }
+.factory-inline .kb-modal-body { padding: 16px 12px 24px; overflow: visible; }
+.factory-inline .factory-footer {
+  position: sticky;
+  bottom: 0;
+  padding: 12px 24px;
+  background: var(--fau-surface);
+  z-index: 2;
+}
+
 .factory-dialog .kb-modal-head {
   flex-shrink: 0;
   justify-content: space-between;

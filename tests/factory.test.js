@@ -5,7 +5,7 @@ import net from 'node:net';
 import express from 'express';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createFactoryManager } from '../factory-manager.js';
-import { factoryConfig, gradeIdea, validateTestReport } from '../lib/factory-policy.js';
+import { factoryConfig, gradeIdea, parseFactoryJson, validateTestReport } from '../lib/factory-policy.js';
 import { createFactoryRuntime, fetchFactoryPage } from '../lib/factory-runtime.js';
 import { registerFactoryRoutes } from '../server/routes/factory.js';
 
@@ -68,6 +68,16 @@ async function selected(f) {
 }
 
 describe('Factory grading and configuration', () => {
+  it('parses JSON wrapped in model prose or Markdown without accepting malformed output', () => {
+    expect(parseFactoryJson('I’ll generate the research plan now.\n```json\n{"queries":["pain", "gaps"]}\n```'))
+      .toEqual({ queries: ['pain', 'gaps'] });
+    expect(parseFactoryJson('Result: {"ideas":[{"body":"Keep {nested} text and \\"quotes\\""}]} Thanks.'))
+      .toEqual({ ideas: [{ body: 'Keep {nested} text and "quotes"' }] });
+    expect(parseFactoryJson('[{"score":8}]')).toEqual([{ score: 8 }]);
+    expect(() => parseFactoryJson('I’ll generate it, but this is not JSON')).toThrow(/did not contain valid JSON/);
+    expect(() => parseFactoryJson('prefix {"queries":["unfinished"]')).toThrow(/did not contain valid JSON/);
+  });
+
   it('turns a bare enable request into a runnable autonomous configuration', async () => {
     const f = fixture();
     f.p.githubIntegrations = {

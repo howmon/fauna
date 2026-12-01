@@ -2,6 +2,7 @@
   'use strict';
   var current = null;
   var previousFocus = null;
+  var pendingInlineOptions = null;
   var suggestionLabels = {
     goals: 'Project goals', exclusions: 'Excluded work', baseBranch: 'Base branch',
     setupCommand: 'Setup command', verifyCommand: 'Required check command',
@@ -26,7 +27,7 @@
     return result;
   }
   function message(text, error) {
-    var el = document.getElementById('factory-message');
+    var el = document.getElementById('factory-message') || current?.host?.querySelector?.('#factory-message');
     if (el) {
       el.textContent = text;
       el.setAttribute('role', error ? 'alert' : 'status');
@@ -34,11 +35,18 @@
     }
   }
   function close() {
-    current?.suggestionController?.abort();
-    document.getElementById('factory-host')?.remove();
-    document.removeEventListener('keydown', onKey);
+    var instance = current;
+    instance?.suggestionController?.abort();
+    if (instance?.clickHandler) instance.host?.removeEventListener?.('click', instance.clickHandler);
+    if (instance?.inline) {
+      if (instance.host) instance.host.innerHTML = '';
+      instance.host?.classList?.remove('factory-inline-host');
+    } else {
+      instance?.host?.remove();
+      document.removeEventListener('keydown', onKey);
+    }
     current = null;
-    previousFocus?.focus();
+    if (!instance?.inline) previousFocus?.focus();
   }
   function onKey(event) {
     if (event.key === 'Escape') { close(); return; }
@@ -177,10 +185,12 @@
     current.data = data;
     var config = data.config;
     if (typeof _projSpSetFactoryEnabled === 'function') _projSpSetFactoryEnabled(current.projectId, config.enabled);
-    var host = document.getElementById('factory-host');
+    var host = current.host;
     var focusAction = host.contains(document.activeElement) ? document.activeElement.dataset.action || 'close' : null;
-    host.innerHTML = '<div class="kb-modal-backdrop"><section class="kb-modal factory-dialog" role="dialog" aria-modal="true" aria-labelledby="factory-title">' +
-      '<div class="kb-modal-head"><h2 id="factory-title">Factory</h2><button class="kb-btn" data-action="close" aria-label="Close Factory">Close</button></div>' +
+    host.innerHTML = (current.inline
+      ? '<section class="factory-dialog factory-inline" aria-labelledby="factory-title"><div class="factory-inline-head"><h2 id="factory-title">Factory</h2></div>'
+      : '<div class="kb-modal-backdrop"><section class="kb-modal factory-dialog" role="dialog" aria-modal="true" aria-labelledby="factory-title">' +
+        '<div class="kb-modal-head"><h2 id="factory-title">Factory</h2><button class="kb-btn" data-action="close" aria-label="Close Factory">Close</button></div>') +
       '<div class="kb-modal-body"><p>Research ideas, compare independent model grades, and deliver verified features through Kanban on separate branches.</p>' +
       '<p id="factory-message" role="status">' + esc(data.modelError || (data.busy ? 'A Factory operation is running.' : config.enabled ? (config.paused ? 'Paused' : 'Enabled') : 'Disabled')) + '</p>' +
       '<div class="factory-actions">' +
@@ -270,7 +280,8 @@
       '<h3>Activity</h3><ol>' + data.events.slice(-20).reverse().map(e => '<li>' + esc(new Date(e.at).toLocaleString()) +
         ' — ' + esc(e.type) + (e.error ? ': ' + esc(e.error) : '') + '</li>').join('') + '</ol>' +
       '</div><div class="factory-footer"><span>Changes apply when you save.</span>' +
-      '<button class="kb-btn primary" type="submit" form="factory-settings"' + (data.busy ? ' disabled' : '') + '>Save settings</button></div></section></div>';
+      '<button class="kb-btn primary" type="submit" form="factory-settings"' + (data.busy ? ' disabled' : '') + '>Save settings</button></div></section>' +
+      (current.inline ? '' : '</div>');
     var settingsForm = host.querySelector('form');
     settingsForm.addEventListener('submit', async function(event) {
       event.preventDefault();
@@ -298,7 +309,8 @@
       }
     });
     if (focusAction || document.activeElement === document.body) {
-      (host.querySelector('[data-action="' + focusAction + '"]:not(:disabled)') || host.querySelector('[data-action="close"]')).focus();
+      (host.querySelector('[data-action="' + focusAction + '"]:not(:disabled)') ||
+        host.querySelector('[data-action="close"]') || host.querySelector('[data-action="refresh"]'))?.focus();
     }
   }
   async function reload() {
@@ -306,18 +318,24 @@
     var data = await request('');
     if (current === instance) render(data);
   }
-  window.openFactory = async function(projectId, options) {
+  async function mount(projectId, options, inlineHost) {
     if (!projectId) return;
     close();
-    previousFocus = document.activeElement;
-    current = { projectId: projectId, settings: options?.settings === true };
+    var inline = !!inlineHost;
+    if (!inline) previousFocus = document.activeElement;
+    var host = inlineHost || document.createElement('div');
+    if (!inline) host.id = 'factory-host';
+    else host.classList?.add('factory-inline-host');
+    current = { projectId: projectId, settings: options?.settings === true, host: host, inline: inline };
     var instance = current;
-    var host = document.createElement('div');
-    host.id = 'factory-host';
-    host.innerHTML = '<div class="kb-modal-backdrop"><div class="kb-modal factory-dialog" role="dialog" aria-modal="true" aria-label="Factory"><div class="kb-modal-body"><p id="factory-message" role="status">Loading Factory…</p><button class="kb-btn" data-action="close">Close</button></div></div></div>';
-    document.body.appendChild(host);
-    document.addEventListener('keydown', onKey);
-    host.addEventListener('click', async function(event) {
+    host.innerHTML = inline
+      ? '<section class="factory-dialog factory-inline" aria-label="Factory"><div class="kb-modal-body"><p id="factory-message" role="status">Loading Factory…</p></div></section>'
+      : '<div class="kb-modal-backdrop"><div class="kb-modal factory-dialog" role="dialog" aria-modal="true" aria-label="Factory"><div class="kb-modal-body"><p id="factory-message" role="status">Loading Factory…</p><button class="kb-btn" data-action="close">Close</button></div></div></div>';
+    if (!inline) {
+      document.body.appendChild(host);
+      document.addEventListener('keydown', onKey);
+    }
+    instance.clickHandler = async function(event) {
       var button = event.target.closest('[data-action]');
       if (!button) return;
       var action = button.dataset.action;
@@ -343,12 +361,30 @@
           await reload();
         }
       } catch (error) { if (current === instance) message(error.message, true); button.disabled = false; }
-    });
-    host.querySelector('button').focus();
+    };
+    host.addEventListener('click', instance.clickHandler);
+    if (!inline) host.querySelector('button')?.focus();
     try {
       await reload();
-      if (current === instance) host.querySelector(instance.settings ? '[data-setting="enabled"]' : 'button')?.focus();
+      if (current === instance && !inline) host.querySelector(instance.settings ? '[data-setting="enabled"]' : 'button')?.focus();
     }
     catch (error) { if (current === instance) message(error.message, true); }
+  }
+  window.renderFactory = function(projectId, host, options) {
+    var pending = pendingInlineOptions?.projectId === projectId ? pendingInlineOptions.options : null;
+    pendingInlineOptions = null;
+    return mount(projectId, options || pending, host);
+  };
+  window.unmountFactory = function() {
+    if (current?.inline) close();
+  };
+  window.openFactory = async function(projectId, options) {
+    var project = typeof _activeProject === 'function' ? _activeProject() : null;
+    if (project?.id === projectId && typeof window.openProjHubInline === 'function' && options?.modal !== true) {
+      pendingInlineOptions = { projectId: projectId, options: options };
+      window.openProjHubInline('factory');
+      return;
+    }
+    return mount(projectId, options);
   };
 })();

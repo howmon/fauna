@@ -768,6 +768,7 @@ function openProjectHub(tab) {
 
 function closeProjectHub() {
   state.projectHubOpen = false;
+  if (state.projectHubTab === 'factory' && typeof window.unmountFactory === 'function') window.unmountFactory();
   if (_projMonacoEditor) { _projMonacoEditor.dispose(); _projMonacoEditor = null; }
   // Kill all terminal sessions
   _termDestroyAll();
@@ -1153,7 +1154,7 @@ function _projSpRenderProjectSection(proj) {
       ' onclick="openProjHubInline(\'' + it.id + '\')"') + '>' +
       '<i class="ti ' + it.icon + '"></i>' + it.label + '</button>';
   }).join('');
-  document.getElementById('proj-sp-factory').addEventListener('click', function() { window.openFactory(proj.id); });
+  document.getElementById('proj-sp-factory').addEventListener('click', function() { window.openProjHubInline('factory'); });
   return _projSpRefreshFactoryEntry(proj.id);
 }
 
@@ -1217,6 +1218,7 @@ function _renderProjectHub(proj) {
 
   var TABS = [
     { id: 'tasks',    icon: 'ti-layout-kanban',  label: 'Board' },
+    { id: 'factory',  icon: 'ti-building-factory-2', label: 'Factory' },
     { id: 'files',    icon: 'ti-folder',       label: 'Files' },
     // 'contexts' tab now also holds Sources; 'run' tab also holds Terminal.
     { id: 'contexts', icon: 'ti-file-text',     label: 'Contexts' },
@@ -1271,6 +1273,9 @@ function switchProjectHubTab(tab) {
         window._kbState.sse = null;
       }
     } catch (_) { /* ignore */ }
+  }
+  if (state.projectHubTab === 'factory' && tab !== 'factory' && typeof window.unmountFactory === 'function') {
+    window.unmountFactory();
   }
   state.projectHubTab = tab;
   var proj = _activeProject();
@@ -1397,6 +1402,17 @@ function _renderProjectHubBody(proj) {
     } else {
       body.innerHTML = '<div class="proj-hub-empty"><i class="ti ti-alert-circle" style="font-size:24px;opacity:.3"></i>' +
         '<div>Board module failed to load.</div></div>';
+    }
+  }
+  else if (tab === 'factory')  {
+    body.innerHTML = '';
+    body.scrollTop = 0;
+    body.scrollLeft = 0;
+    if (typeof window.renderFactory === 'function') {
+      window.renderFactory(proj.id, body);
+    } else {
+      body.innerHTML = '<div class="proj-hub-empty"><i class="ti ti-alert-circle" style="font-size:24px;opacity:.3"></i>' +
+        '<div>Factory module failed to load.</div></div>';
     }
   }
   else if (tab === 'settings') body.innerHTML = _renderSettingsTab(proj);

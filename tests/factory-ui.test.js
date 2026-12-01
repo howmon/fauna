@@ -90,6 +90,13 @@ it('opens project configuration at Factory settings and preserves graders and da
   expect(host.innerHTML).toContain('data-setting="verifyCommand" class="factory-command" spellcheck="false" readonly');
   expect(host.innerHTML).toContain('Connect this project to GitHub in project settings');
   expect(enable.focus).toHaveBeenCalledTimes(2);
+  const inlineHost = host;
+  await context.window.renderFactory('p', inlineHost);
+  expect(inlineHost.innerHTML).toContain('class="factory-dialog factory-inline"');
+  expect(inlineHost.innerHTML).not.toContain('kb-modal-backdrop');
+  expect(inlineHost.innerHTML).not.toContain('aria-modal="true"');
+  context.window.unmountFactory();
+  expect(inlineHost.innerHTML).toBe('');
 });
 
 const projectsSource = fs.readFileSync(new URL('../public/js/projects.js', import.meta.url), 'utf8');
@@ -239,7 +246,7 @@ function sidebar() {
   const context = {
     state: { activeProjectId: 'p', projSidebarPanelOpen: true },
     document: { getElementById: id => id === 'proj-sp-project-body' ? body : id === 'proj-sp-factory' ? entry : null },
-    window: { openFactory: vi.fn() }, AbortController, console: { warn: vi.fn() },
+    window: { openProjHubInline: vi.fn() }, AbortController, console: { warn: vi.fn() },
     fetch: vi.fn(async () => ({ ok: true, json: async () => ({ enabled: true }) })),
   };
   vm.createContext(context);
@@ -249,6 +256,22 @@ function sidebar() {
 }
 
 describe('Factory project sidebar', () => {
+  it('mounts Factory into the project hub body', () => {
+    const body = { innerHTML: 'old' };
+    const renderFactory = vi.fn();
+    const context = {
+      state: { projectHubTab: 'factory' },
+      document: { getElementById: id => id === 'project-hub-body' ? body : null },
+      window: { renderFactory },
+    };
+    vm.createContext(context);
+    vm.runInContext(projectsSource.slice(projectsSource.indexOf('function _renderProjectHubBody('),
+      projectsSource.indexOf('// ── Files Tab')), context);
+    context._renderProjectHubBody({ id: 'p' });
+    expect(body.innerHTML).toBe('');
+    expect(renderFactory).toHaveBeenCalledWith('p', body);
+  });
+
   it.each([true, false])('only shows enabled projects (enabled=%s) and opens the right panel', async enabled => {
     const s = sidebar();
     s.context.fetch.mockResolvedValue({ ok: true, json: async () => ({ enabled }) });
@@ -257,7 +280,7 @@ describe('Factory project sidebar', () => {
     expect(s.entry.hidden).toBe(!enabled);
     if (enabled) {
       s.entry.click();
-      expect(s.context.window.openFactory).toHaveBeenCalledWith('p');
+      expect(s.context.window.openProjHubInline).toHaveBeenCalledWith('factory');
     }
   });
 
@@ -277,7 +300,7 @@ describe('Factory project sidebar', () => {
     expect(s.entry.hidden).toBe(true);
     s.context._projSpSetFactoryEnabled('other', true);
     s.entry.click();
-    expect(s.context.window.openFactory).toHaveBeenCalledWith('other');
+    expect(s.context.window.openProjHubInline).toHaveBeenCalledWith('factory');
   });
 
   it('updates immediately on configuration changes without letting an older response undo them', async () => {
