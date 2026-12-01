@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { saveJsonAtomic } from './server/lib/json-store.js';
-import { FACTORY_SUGGESTION_FIELDS, factoryConfig, gradeIdea, validateFactorySuggestions, validateTestReport } from './lib/factory-policy.js';
+import { FACTORY_SUGGESTION_FIELDS, factoryConfig, gradeIdea, validateFactoryGrade, validateFactorySuggestions, validateTestReport } from './lib/factory-policy.js';
 
 const terminal = new Set(['completed', 'cancelled']);
 const uid = prefix => prefix + '-' + crypto.randomUUID();
@@ -11,6 +11,15 @@ const gradingProposal = idea => ({
   title: idea.title, problem: idea.problem, body: idea.body, acceptance: idea.acceptance,
   evidenceIds: idea.evidenceIds, sources: idea.sources,
 });
+const gradingBackoff = attempts => Math.min(24 * 3600000, 5 * 60000 * (2 ** Math.max(0, attempts - 1)));
+
+function blockIdeaGrading(idea, error, now) {
+  const attempts = (idea.gradingAttempts || 0) + 1;
+  Object.assign(idea, {
+    status: 'grading_blocked', error: error.message, approved: false,
+    gradingAttempts: attempts, gradingRetryAt: now() + gradingBackoff(attempts),
+  });
+}
 
 function withProjectRepositoryDefaults(state, project) {
   const result = clone(state);
@@ -172,6 +181,25 @@ export function createFactoryManager({ directory, projects, git, runtime, emit =
     write(id, updated, 'model.completed', { model: request.model, tokens: result.tokens });
     return result.value;
   }
+  async function gradeWithRetry(id, signal, brief, idea, model) {
+    const evidenceIds = idea.sources.map(source => source.id);
+    let lastError;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const input = { brief, idea: gradingProposal(idea), allowedEvidenceIds: evidenceIds };
+      if (lastError) {
+        input.correction = 'Your previous response was rejected: ' + lastError.message
+          + '. Return a complete grade using one or more allowedEvidenceIds exactly as provided.';
+      }
+      const grade = { ...await call(id, signal, { model, role: 'grade', input }), model };
+      try {
+        validateFactoryGrade(grade, model, evidenceIds);
+        return grade;
+      } catch (error) {
+        lastError = error;
+      }
+    }
+    throw lastError;
+  }
   async function suggestSettings(id, { model, config = {}, revision } = {}, externalSignal) {
     const p = project(id);
     if (typeof model !== 'string' || !model || model.length > 300) throw new Error('Select an available setup model');
@@ -308,18 +336,17 @@ export function createFactoryManager({ directory, projects, git, runtime, emit =
           try {
             const grades = [];
             for (const model of current.config.gradingModels) {
-              const grade = await call(id, signal, { model, role: 'grade', input: {
-                brief, idea: gradingProposal(idea),
-              } });
-              grades.push({ ...grade, model });
+              grades.push(await gradeWithRetry(id, signal, brief, idea, model));
             }
             const graded = gradeIdea(grades, current.config.gradingModels, current.config, idea.sources.map(s => s.id));
             const latest = read(id);
-            Object.assign(latest.ideas.find(i => i.id === idea.id), graded, { gradedAt: now() });
+            Object.assign(latest.ideas.find(i => i.id === idea.id), graded, {
+              gradedAt: now(), error: null, gradingAttempts: 0, gradingRetryAt: null,
+            });
             write(id, latest, 'idea.graded', { ideaId: idea.id });
           } catch (error) {
             const latest = read(id);
-            Object.assign(latest.ideas.find(i => i.id === idea.id), { status: 'grading_blocked', error: error.message });
+            blockIdeaGrading(latest.ideas.find(i => i.id === idea.id), error, now);
             write(id, latest, 'idea.blocked', { ideaId: idea.id, error: error.message });
             throw error;
           }
@@ -486,18 +513,20 @@ export function createFactoryManager({ directory, projects, git, runtime, emit =
       try {
         const grades = [];
         for (const model of state.config.gradingModels) {
-          grades.push({ ...await call(id, signal, { model, role: 'grade', input: { brief, idea: gradingProposal(idea) } }), model });
+          grades.push(await gradeWithRetry(id, signal, brief, idea, model));
         }
         const result = gradeIdea(grades, state.config.gradingModels, state.config, idea.sources.map(s => s.id));
         const latest = read(id);
         const updated = latest.ideas.find(i => i.id === ideaId);
         updated.history = [...(updated.history || []), { grades: updated.grades, average: updated.average, gradedAt: updated.gradedAt }].slice(-10);
-        Object.assign(updated, result, { gradedAt: now(), approved: false, error: null });
+        Object.assign(updated, result, {
+          gradedAt: now(), approved: false, error: null, gradingAttempts: 0, gradingRetryAt: null,
+        });
         write(id, latest, 'idea.regraded', { ideaId });
         return updated;
       } catch (error) {
         const latest = read(id);
-        Object.assign(latest.ideas.find(i => i.id === ideaId), { status: 'grading_blocked', error: error.message, approved: false });
+        blockIdeaGrading(latest.ideas.find(i => i.id === ideaId), error, now);
         write(id, latest, 'idea.blocked', { ideaId, error: error.message });
         throw error;
       }
@@ -560,6 +589,9 @@ export function createFactoryManager({ directory, projects, git, runtime, emit =
           }
           continue;
         }
+        const blockedIdea = state.ideas.find(idea => idea.status === 'grading_blocked'
+          && (!idea.gradingRetryAt || idea.gradingRetryAt <= now()));
+        if (blockedIdea) await regrade(p.id, blockedIdea.id);
         if (!state.nextResearchAt || state.nextResearchAt <= now()) {
           await research(p.id);
         }

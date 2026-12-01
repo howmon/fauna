@@ -305,6 +305,48 @@ describe('Factory lifecycle', () => {
       expect(request.input.idea).not.toHaveProperty('average');
     }
   });
+  it('retries only a malformed grader with explicit allowed evidence', async () => {
+    const f = fixture();
+    const original = f.runtime.call.getMockImplementation();
+    let malformed = true;
+    f.runtime.call.mockImplementation(async request => {
+      if (request.role === 'grade' && request.model === 'one' && malformed) {
+        malformed = false;
+        return { tokens: 100, value: { ...grade('one'), evidenceIds: ['unsupported'] } };
+      }
+      return original(request);
+    });
+    await f.manager.configure('p', settings, 0);
+    await f.manager.research('p');
+    const gradeCalls = f.runtime.call.mock.calls.filter(([request]) => request.role === 'grade').map(([request]) => request);
+    expect(gradeCalls.map(request => request.model)).toEqual(['one', 'one', 'two']);
+    expect(gradeCalls[1].input).toMatchObject({ allowedEvidenceIds: ['source-1'] });
+    expect(gradeCalls[1].input.correction).toContain('unsupported evidence');
+    expect(f.manager.get('p').ideas[0].status).toBe('eligible');
+  });
+  it('automatically recovers blocked grading with bounded scheduler backoff', async () => {
+    const f = fixture();
+    const original = f.runtime.call.getMockImplementation();
+    let invalid = true;
+    f.runtime.call.mockImplementation(async request => request.role === 'grade' && request.model === 'one' && invalid
+      ? { tokens: 100, value: { ...grade('one'), evidenceIds: ['unsupported'] } }
+      : original(request));
+    await f.manager.configure('p', settings, 0);
+    await expect(f.manager.research('p')).rejects.toThrow(/unsupported evidence/);
+    const blocked = f.manager.get('p').ideas[0];
+    expect(blocked).toMatchObject({ status: 'grading_blocked', gradingAttempts: 1 });
+    expect(blocked.gradingRetryAt).toBeGreaterThan(blocked.createdAt);
+    const callsBefore = f.runtime.call.mock.calls.length;
+    await f.manager.tick();
+    expect(f.runtime.call).toHaveBeenCalledTimes(callsBefore);
+    invalid = false;
+    f.advance(5 * 60000);
+    await f.manager.tick();
+    expect(f.manager.get('p').ideas[0]).toMatchObject({
+      status: 'selected', gradingAttempts: 0, gradingRetryAt: null, error: null,
+    });
+    expect(f.manager.get('p').features[0].state).toBe('queued');
+  });
   it('holds a missing grader and pauses repeated failing repairs without marking success', async () => {
     const f = fixture();
     await f.manager.configure('p', { ...settings, maxRepairCycles: 1 }, 0);
