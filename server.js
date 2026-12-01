@@ -13,7 +13,7 @@ import os         from 'os';
 import fs         from 'fs';
 import { createRequire } from 'module';
 import { fileURLToPath } from 'url';
-import { createTask, getTask, getAllTasks, updateTask, deleteTask, startScheduler, stopScheduler, enableWebhook, disableWebhook, rotateWebhookToken, getTaskByWebhookToken, markWebhookFired } from './task-manager.js';
+import { createTask, getTask, getAllTasks, updateTask, deleteTask, startScheduler, stopScheduler, observeScheduler, enableWebhook, disableWebhook, rotateWebhookToken, getTaskByWebhookToken, markWebhookFired } from './task-manager.js';
 import { runTask, pauseTask, stopTask, steerTask, isTaskRunning, subscribe, setOsNotifier as setTaskRunnerOsNotifier, setAlertSink as setTaskRunnerAlertSink, setRunStore as setTaskRunnerRunStore, getRunningTaskInfo } from './task-runner.js';
 import { createProject, getProject, getAllProjects, updateProject, deleteProject,
   touchProject, linkConversation, linkTask,
@@ -25,7 +25,7 @@ import { createProject, getProject, getAllProjects, updateProject, deleteProject
   addBacklogItem, updateBacklogItem, moveWorkItem, addWorkItemComment,
   setWorkItemLock, listAllWorkItems, getProjectBoard, prioritizeBacklog,
   deleteWorkItem, emptyArchivedWorkItems,
-  _adoptProject,
+  _adoptProject, transitionFactoryCard,
 } from './project-manager.js';
 import { loadInstructionFiles } from './lib/instruction-files.js';
 import { runDecay } from './memory-store.js';
@@ -49,6 +49,12 @@ import { registerConversationRoutes } from './server/routes/conversations.js';
 import { registerAgentRunRoutes } from './server/routes/agent-runs.js';
 import { registerProjectRunRoutes } from './server/routes/project-runs.js';
 import { registerProjectRoutes } from './server/routes/projects.js';
+import { emitBoardEvent } from './server/routes/projects.js';
+import { registerFactoryRoutes } from './server/routes/factory.js';
+import { createFactoryManager } from './factory-manager.js';
+import { createFactoryRuntime } from './lib/factory-runtime.js';
+import { createFactoryGit } from './lib/factory-git.js';
+import { FACTORY_AUTHORITY } from './lib/factory-authority.js';
 import { registerGenUiShareRoutes } from './server/routes/genui-share.js';
 import { registerSyncRoutes } from './server/routes/sync.js';
 import { registerServerlessSyncRoutes } from './server/routes/serverless-sync.js';
@@ -444,6 +450,35 @@ registerMarkdownPdfAndYoutubeRoutes(app, { express, getElectronBrowserWindow: ()
 // ── /api/auth + /api/token routes moved → server/routes/auth.js ──
 // ── /api/models moved → server/routes/models.js ──
 const getAvailableBoardModels = registerModelsRoutes(app, { readSavedConfig, getGhToken });
+let factoryBrowser = null;
+const factory = createFactoryManager({
+  directory: path.join(FAUNA_CONFIG_DIR, 'factory'),
+  git: createFactoryGit({ directory: path.join(FAUNA_CONFIG_DIR, 'factory-checkouts') }),
+  emit: emitBoardEvent,
+  projects: {
+    get: getProject, all: getAllProjects, resolveRoot: resolveProjectSourceRoot,
+    addCard: (id, card) => addBacklogItem(id, card, { factoryAuthority: FACTORY_AUTHORITY }),
+    card: (id, cardId) => getProject(id)?.backlog?.find(card => card.id === cardId),
+    transition: (id, cardId, column) => transitionFactoryCard(id, cardId, column),
+    complete: (id, cardId, proof) => transitionFactoryCard(id, cardId, 'done', { proof }),
+    rework: (id, cardId, pending, blocked) => transitionFactoryCard(id, cardId, 'todo', { pending, blocked }),
+    block: (id, cardId, error) => {
+      addWorkItemComment(id, cardId, { author: 'ai', body: 'Factory blocked: ' + error });
+      transitionFactoryCard(id, cardId, 'review', { blocked: true });
+    },
+  },
+  runtime: createFactoryRuntime({
+    getClient: getCopilotClient, models: getAvailableBoardModels, resolveRoot: resolveProjectSourceRoot,
+    runStore: _sharedRunStore,
+    browser: (args, signal) => {
+      if (!factoryBrowser) throw new Error('In-app browser is unavailable');
+      return factoryBrowser(args, signal);
+    },
+  }),
+});
+factory.startCard = (id, cardId) => transitionFactoryCard(id, cardId, 'in_progress');
+registerFactoryRoutes(app, { factory, models: getAvailableBoardModels });
+observeScheduler(() => factory.tick());
 registerModelsDebugRoute(app, { readSavedConfig, getGhToken });
 registerLLMRoutes(app);
 
@@ -596,6 +631,7 @@ const playwrightMcp = registerPlaywrightMcpRoutes(app, {
   runtimeDir: FAUNA_CONFIG_DIR,
 });
 registerChatRoute(app, {
+  registerBackgroundBrowser: callback => { factoryBrowser = callback; },
   conversationStore: _sharedConversationStore,
   figma,
   customMcp,
@@ -799,6 +835,7 @@ export function startServer(port) {
     import('./kanban-worker.js')
       .then(mod => {
         mod.setModelProvider(getAvailableBoardModels);
+        mod.setFactory(factory);
         mod.startKanbanWorker();
       })
       .catch(e => console.warn('[kanban-worker] failed to start:', e?.message || e));
@@ -878,6 +915,7 @@ export function startServer(port) {
 
     // Clean up MCP child process and Figma timers on exit
     function fullCleanup() {
+      factory.stop();
       // Figma bridge: cancel reconnect, close WS, kill MCP child
       figma.cleanup();
       // Stop custom MCP auto-detection polling + kill processes

@@ -10,6 +10,8 @@ import os   from 'os';
 import { execSync, spawn as _spawn } from 'child_process';
 import { saveJsonAtomic } from './server/lib/json-store.js';
 import { createExecutionEvent } from './lib/execution-event.js';
+import { FACTORY_AUTHORITY } from './lib/factory-authority.js';
+import { isDeepStrictEqual } from 'node:util';
 
 const CONFIG_DIR   = path.join(os.homedir(), '.config', 'fauna');
 const PROJECTS_FILE = path.join(CONFIG_DIR, 'projects.json');
@@ -142,6 +144,9 @@ function uid(prefix) {
 // ── Project CRUD ─────────────────────────────────────────────────────────
 
 export function createProject(opts = {}) {
+  if (Array.isArray(opts.backlog) && opts.backlog.some(item => item.factory)) {
+    throw new Error('Factory cards must be admitted by the Factory service');
+  }
   const projects = readProjects();
   const name = (opts.name || 'New Project').slice(0, 120);
   // Dedupe: if a project with the same (trimmed, case-insensitive) name already
@@ -312,6 +317,15 @@ export function updateProject(id, patch = {}) {
   const idx = projects.findIndex(p => p.id === id);
   if (idx === -1) return null;
   const p = projects[idx];
+  if (patch.backlog !== undefined && ((p.backlog || []).some(item => item.factory)
+    || (Array.isArray(patch.backlog) && patch.backlog.some(item => item.factory)))) {
+    const owned = (p.backlog || []).filter(item => item.factory);
+    if (!Array.isArray(patch.backlog)
+      || owned.some(item => !patch.backlog.some(next => next.id === item.id && isDeepStrictEqual(next, item)))
+      || patch.backlog.some(item => item.factory && !owned.some(old => old.id === item.id))) {
+      throw new Error('Factory cards cannot be created, removed or changed through project backlog replacement');
+    }
+  }
   // Allowed top-level fields
   const allowed = ['name', 'description', 'icon', 'color', 'rootPath', 'defaultAgent', 'permissions', 'allowFileEditing', 'design', 'autonomousMode', 'acceptanceCriteria', 'qa', 'deploy', 'backlog', 'kanban', 'memoryConfig', 'githubIntegrations', 'checkpoints', 'engineeringContract'];
   for (const k of allowed) {
@@ -1425,11 +1439,15 @@ function _migrateBacklogArray(arr) {
   return arr;
 }
 
-export function addBacklogItem(projectId, item = {}) {
+export function addBacklogItem(projectId, item = {}, { factoryAuthority } = {}) {
   const projects = readProjects();
   const p = projects.find(x => x.id === projectId);
   if (!p) return null;
   if (!Array.isArray(p.backlog)) p.backlog = [];
+  if (item.factory && factoryAuthority !== FACTORY_AUTHORITY) throw new Error('Factory cards require service authority');
+  if (p.backlog.length >= 500 && (item.factory || p.backlog.some(card => card.factory))) {
+    throw new Error('Kanban board is full; cannot truncate Factory work items');
+  }
   const ts = now();
   // Normalise inputs: callers may pass either status or column.
   const column =
@@ -1446,7 +1464,8 @@ export function addBacklogItem(projectId, item = {}) {
     body:  String(item.body  || '').slice(0, 4000),
     status: _COLUMN_TO_STATUS[column] || 'new', // legacy
     column,                                      // canonical
-    score: null,
+    score: item.factory && Number.isFinite(item.score) ? item.score : null,
+    factory: item.factory || null,
     rice: { ..._RICE_DEFAULTS, ...(item.rice || {}) },
     tags: Array.isArray(item.tags) ? item.tags.slice(0, 10).map(String) : [],
     source: item.source || 'agent', // agent | user | reflection
@@ -1498,6 +1517,7 @@ export function prioritizeBacklog(projectId, { method = 'rice' } = {}) {
   if (!Array.isArray(p.backlog) || !p.backlog.length) return { ok: true, items: [] };
   _migrateBacklogArray(p.backlog);
   for (const item of p.backlog) {
+    if (item.factory) continue;
     if (method === 'moscow') {
       const tag = (item.tags || []).map(t => t.toLowerCase());
       item.score = tag.includes('must') ? 4 : tag.includes('should') ? 3 : tag.includes('could') ? 2 : tag.includes('wont') ? 1 : 0;
@@ -1528,6 +1548,12 @@ export function updateBacklogItem(projectId, itemId, patch = {}) {
   _migrateBacklogArray(p.backlog);
   const it = p.backlog.find(x => x.id === itemId);
   if (!it) return null;
+  if (it.factory && (patch.status !== undefined || patch.column !== undefined)) {
+    throw new Error('Factory card state must be changed through the work-item transition API');
+  }
+  if (it.factory && ['acceptance', 'verifyCommand'].some(key => patch[key] !== undefined && patch[key] !== it[key])) {
+    throw new Error('Factory acceptance and check commands are frozen; cancel and admit a revised feature instead');
+  }
   const allow = [
     'title', 'body', 'status', 'rice', 'tags',
     'assignee', 'priority', 'estimateMinutes', 'dueAt',
@@ -1576,6 +1602,9 @@ export function moveWorkItem(projectId, itemId, patch = {}, opts = {}) {
   if (!it) return { ok: false, error: 'item not found' };
 
   const targetCol = patch.column;
+  if (it.factory && targetCol === 'done' && opts.factoryAuthority !== FACTORY_AUTHORITY) {
+    return { ok: false, error: 'Factory completion requires independent acceptance testing and published-commit verification' };
+  }
   if (targetCol && !WORK_ITEM_COLUMNS.includes(targetCol)) {
     return { ok: false, error: 'invalid column: ' + targetCol };
   }
@@ -1591,7 +1620,7 @@ export function moveWorkItem(projectId, itemId, patch = {}, opts = {}) {
   }
 
   if (targetCol && targetCol !== it.column) {
-    if (strict && actor === 'ai') {
+    if (strict && actor === 'ai' && opts.factoryAuthority !== FACTORY_AUTHORITY) {
       const fromIdx = _AI_FORWARD_PATH.indexOf(it.column);
       const toIdx   = _AI_FORWARD_PATH.indexOf(targetCol);
       if (fromIdx === -1 || toIdx === -1 || toIdx < fromIdx) {
@@ -1602,7 +1631,7 @@ export function moveWorkItem(projectId, itemId, patch = {}, opts = {}) {
     // AI may only move a card to 'done' when its last verification passed.
     // Humans are trusted (they can mark anything done manually). The gate
     // applies regardless of strict mode — verification is non-negotiable.
-    if (actor === 'ai' && targetCol === 'done') {
+    if (actor === 'ai' && targetCol === 'done' && !(it.factory && opts.factoryAuthority === FACTORY_AUTHORITY)) {
       if (it.browserVerificationRequired || isUiChange((it.title || '') + '\n' + (it.description || '') + '\n' + (it.body || ''))) {
         const browser = it.browserVerification;
         const lastRun = it.runs.length ? it.runs[it.runs.length - 1] : null;
@@ -1645,6 +1674,29 @@ export function moveWorkItem(projectId, itemId, patch = {}, opts = {}) {
   p.updatedAt = now();
   writeProjects(projects);
   return { ok: true, item: it };
+}
+
+export function transitionFactoryCard(projectId, itemId, column, { pending = [], blocked = false, proof = null } = {}) {
+  const project = getProject(projectId);
+  const card = project?.backlog?.find(item => item.id === itemId);
+  if (!card?.factory) throw new Error('Factory work item not found');
+  if (card.lockedByUser || card.claimedBy?.startsWith('user:')) throw new Error('Factory card is locked or owned by a human');
+  if (column === 'done' && (!proof || proof.state !== 'verified' || proof.id !== card.factory.featureId
+    || !proof.verifiedSha || proof.verifiedSha !== proof.publishedSha
+    || !proof.reports?.at(-1)?.ok)) throw new Error('Independent Factory proof required');
+  const result = moveWorkItem(projectId, itemId, {
+    column, claimedBy: column === 'in_progress' ? 'ai:factory' : null,
+    assignee: blocked ? 'human' : 'ai',
+  }, { actor: 'ai', strict: false, factoryAuthority: FACTORY_AUTHORITY });
+  if (!result.ok) throw new Error(result.error);
+  if (column === 'todo') {
+    setWorkItemVerification(projectId, itemId, null);
+    setWorkItemBrowserVerification(projectId, itemId, null);
+  }
+  if (pending.length) addWorkItemComment(projectId, itemId, {
+    author: 'ai', body: 'Factory pending alignment items:\n' + pending.map(f => f.id + ': ' + f.observed).join('\n'),
+  });
+  return result.item;
 }
 
 // Permanently delete a work item from the project backlog.

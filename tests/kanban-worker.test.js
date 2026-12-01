@@ -151,6 +151,7 @@ const worker = await import('../kanban-worker.js');
 const { __test } = worker;
 
 beforeEach(() => {
+  worker.setFactory(null);
   worker.setModelProvider(async () => [
     { id: 'mai-code-2', tools: true },
     { id: 'gpt-4.1', tools: true },
@@ -168,6 +169,33 @@ beforeEach(() => {
   _verify.nextResolved = null;
   _settleRoutingOutcomes.mockClear();
   _steerCalls.length = 0;
+});
+
+describe('Factory dispatch', () => {
+  it('never claims Factory cards without an eligible Factory service', async () => {
+    const project = { id: 'p1', name: 'P', kanban: { autopilot: true } };
+    const card = _mkItem({ projectId: 'p1', factory: { featureId: 'f1' } });
+    _db.projects.push(project);
+    _db.items.push(card);
+    expect(__test.pickNext(project)).toBeNull();
+    await __test.claimAndRun(project, card);
+    expect(_createdTasks).toHaveLength(0);
+    expect(card.column).toBe('todo');
+  });
+  it('dispatches eligible Factory work without normal pre-flight auto-completion', async () => {
+    const project = { id: 'p1', name: 'P', kanban: { autopilot: true } };
+    const card = _mkItem({ projectId: 'p1', factory: { featureId: 'f1' } });
+    _db.projects.push(project);
+    _db.items.push(card);
+    const factory = { canRun: vi.fn(() => true), startCard: vi.fn(), execute: vi.fn(async () => {}) };
+    worker.setFactory(factory);
+    expect(__test.pickNext(project)).toBe(card);
+    await __test.claimAndRun(project, card);
+    await flushAsync();
+    expect(factory.startCard).toHaveBeenCalledWith('p1', 'c1');
+    expect(factory.execute).toHaveBeenCalledWith('p1', expect.objectContaining({ factory: card.factory }));
+    expect(_createdTasks).toHaveLength(0);
+  });
 });
 
 // ── _comparePickability ──────────────────────────────────────────────────

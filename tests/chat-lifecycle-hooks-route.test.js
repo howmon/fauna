@@ -150,6 +150,35 @@ describe('POST /api/chat lifecycle hooks', () => {
       { action: 'assert', selector: '#outcome', property: 'text', expected: 'After' }],
   };
 
+  it('bridges independent Factory browser journeys through the attached native renderer and cleans up cancellation', async () => {
+    let browser;
+    const send = vi.fn();
+    registerChatRoute(app, {
+      ...makeDeps(workspaceRoot),
+      getMainWindows: () => [{ webContents: { send, getURL: () => 'http://127.0.0.1:3333/' } }],
+      registerBackgroundBrowser: callback => { browser = callback; },
+    });
+    const controller = new AbortController();
+    const result = browser(browserArgs, controller.signal);
+    const invocation = send.mock.calls[0];
+    expect(invocation[0]).toBe('fauna:browser-tool');
+    expect(invocation[1]).toMatchObject({ name: 'browser', args: browserArgs, conversationId: null });
+    await app.invoke('POST', '/api/client-tool-result', { body: { callId: invocation[1].callId, result: browserEvidence } });
+    expect(await result).toEqual(browserEvidence);
+    const pending = browser(browserArgs, controller.signal);
+    const rejected = expect(pending).rejects.toThrow(/cancelled/);
+    controller.abort();
+    await rejected;
+    const expired = await app.invoke('POST', '/api/client-tool-result', { body: { callId: send.mock.calls[1][1].callId, result: browserEvidence } });
+    expect(expired.body).toEqual({ ok: false, reason: 'expired' });
+  });
+
+  it('does not silently substitute an external browser when Factory has no native renderer', async () => {
+    let browser;
+    registerChatRoute(app, { ...makeDeps(workspaceRoot), registerBackgroundBrowser: callback => { browser = callback; } });
+    await expect(browser(browserArgs, new AbortController().signal)).rejects.toThrow(/no native renderer/);
+  });
+
   it('supplies brief-led frontend guidance for a plain web app design request', async () => {
     mockTextStream('I will center the lesson search and booking workflow.');
     await app.invoke('POST', '/api/chat', {

@@ -187,6 +187,13 @@ function _aiInFlight(board) {
 
 const DEFAULT_TASK_MODEL = 'mai-code-2';
 let _modelProvider = null;
+let _factory = null;
+
+export function setFactory(factory) { _factory = factory; }
+
+function _factoryEligible(project, card) {
+  return !card.factory || !!_factory?.canRun(project.id, card);
+}
 
 export function setModelProvider(fn) {
   _modelProvider = typeof fn === 'function' ? fn : null;
@@ -216,6 +223,7 @@ function _promoteBacklogToTodo(project) {
   if (!board) return 0;
   const pool = (board.columns.backlog || []).filter(it =>
     it &&
+    _factoryEligible(project, it) &&
     it.assignee === 'ai' &&
     !it.claimedBy &&
     !it.lockedByUser
@@ -258,12 +266,14 @@ function _pickNext(project) {
   // human override that says "do this now, ignore dependencies".
   const todoPool = (board.columns.todo || []).filter(it =>
     _isAiAssignableCard(it) &&
+    _factoryEligible(project, it) &&
     !it.claimedBy &&
     !it.lockedByUser &&
     !_isBlocked(it, board)
   );
   const inProgressPool = (board.columns.in_progress || []).filter(it =>
     _isAiAssignableCard(it) &&
+    _factoryEligible(project, it) &&
     !it.claimedBy &&
     !it.lockedByUser &&
     !_inFlight.has(it.id)
@@ -531,6 +541,7 @@ export async function recoverInterruptedRuns() {
 // intentional gate — a greenfield project where `npm test` passes
 // trivially shouldn't auto-close every new card.
 async function _maybeAutoClose(project, card, claimedItem) {
+  if (card.factory) return false;
   if (card.browserVerificationRequired
     || isUiChange((card.title || '') + '\n' + (card.description || '') + '\n' + (card.body || ''))) return false;
   const mod = await import('./lib/work-item-verifier.js');
@@ -573,6 +584,16 @@ async function _maybeAutoClose(project, card, claimedItem) {
 }
 
 async function _claimAndRun(project, card) {
+  if (card.factory) {
+    if (!_factoryEligible(project, card)) return;
+    _factory.startCard(project.id, card.id);
+    _quotaIncrement(project.id);
+    _trackInFlight(card.id, { projectId: project.id, startedAt: Date.now() });
+    Promise.resolve(_factory.execute(project.id, { ...card, projectId: project.id }))
+      .catch(error => console.warn('[kanban-worker] Factory run failed:', error.message))
+      .finally(() => { _untrackInFlight(card.id); _emitBoard({ type: 'moved', projectId: project.id, itemId: card.id }); });
+    return;
+  }
   await _loadRunner();
   const agentClaim = 'ai:' + (
     (Array.isArray(project.defaultAgent) ? project.defaultAgent[0] : project.defaultAgent) ||
@@ -982,6 +1003,7 @@ function _recoverOrphans(opts = {}) {
   const now = Date.now();
   for (const it of items) {
     if (!it || !it.projectId) continue;
+    if (it.factory) continue;
     // Only touch AI-claimed cards. Human cards in_progress are the user's.
     const claimedBy = it.claimedBy || '';
     if (!claimedBy.startsWith('ai:')) continue;
