@@ -231,6 +231,7 @@ describe('Factory lifecycle', () => {
     const feature = await selected(f);
     expect(feature.state).toBe('queued');
     expect(f.runtime.search).toHaveBeenCalledTimes(3);
+    expect(f.runtime.search.mock.calls.every(([, , options]) => options.browser === true)).toBe(true);
     expect(f.runtime.call.mock.calls.filter(([r]) => r.role === 'grade').map(([r]) => r.model)).toEqual(['one', 'two']);
     await expect(f.manager.admit('p')).rejects.toThrow(/active/);
     await f.manager.execute('p', f.p.backlog[0]);
@@ -605,6 +606,39 @@ describe('Factory setup suggestions', () => {
 });
 
 describe('Factory scoped agent tools', () => {
+  it('uses an inactive temporary web-extension tab for enabled research search', async () => {
+    const browser = vi.fn(async args => {
+      if (args.action === 'tab:new') return { ok: true, tabId: 42 };
+      if (args.action === 'extract') return { ok: true, links: Array.from({ length: 6 }, (_, index) => ({
+        href: 'https://source' + index + '.example/research',
+      })) };
+      return { ok: true };
+    });
+    const runtime = createFactoryRuntime({ browser });
+    const results = await runtime.search('educator credential pain', new AbortController().signal, { browser: true });
+    expect(results).toHaveLength(6);
+    expect(browser.mock.calls.map(([args]) => args)).toEqual([
+      expect.objectContaining({ target: 'extension', action: 'tab:new', active: false }),
+      expect.objectContaining({ target: 'extension', action: 'extract', tabId: 42 }),
+      expect.objectContaining({ target: 'extension', action: 'tab:close', tabId: 42 }),
+    ]);
+  });
+  it('falls back to the internal browser when no web extension is connected', async () => {
+    const browser = vi.fn(async args => {
+      if (args.target === 'extension') return { ok: false, error: 'Browser extension not connected' };
+      if (args.action === 'navigate') return { ok: true, url: args.url };
+      return { ok: true, text: Array.from({ length: 5 }, (_, index) =>
+        '[Result ' + index + '] → https://internal' + index + '.example/research').join('\n') };
+    });
+    const runtime = createFactoryRuntime({ browser });
+    const results = await runtime.search('educator credential pain', new AbortController().signal, { browser: true });
+    expect(results).toHaveLength(5);
+    expect(browser.mock.calls.map(([args]) => args)).toEqual([
+      expect.objectContaining({ target: 'extension', action: 'tab:new', active: false }),
+      expect.objectContaining({ action: 'navigate' }),
+      expect.objectContaining({ action: 'extract' }),
+    ]);
+  });
   it('turns an actual failed owned-preview journey into repair findings and stops its preview process', async () => {
     const f = fixture();
     const port = await new Promise(resolve => {

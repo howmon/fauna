@@ -292,7 +292,7 @@ export function createFactoryManager({ directory, projects, git, runtime, emit =
         for (const query of queries) {
           assertRunning(id, signal);
           if (typeof query !== 'string' || query.length > 300) throw new Error('Invalid research query');
-          const results = await runtime.search(query, signal);
+          const results = await runtime.search(query, signal, { browser: state.config.browser });
           for (const result of results.slice(0, 5)) {
             if (sources.length >= 30 || sources.some(s => s.url === result.url)) continue;
             try {

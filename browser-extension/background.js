@@ -408,8 +408,8 @@ async function cmdTabList() {
   return { ok: true, tabs: list };
 }
 
-async function cmdTabNew({ url } = {}) {
-  const tab = await chrome.tabs.create({ url: url || 'about:blank', active: true });
+async function cmdTabNew({ url, active = true } = {}) {
+  const tab = await chrome.tabs.create({ url: url || 'about:blank', active: active !== false });
   if (url) await waitForTabLoad(tab.id);
   _targetTabId = tab.id; // newly opened tab becomes the working tab
   return { ok: true, tabId: tab.id, url: tab.url };

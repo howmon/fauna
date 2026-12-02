@@ -1657,7 +1657,9 @@ if (typeof window !== 'undefined' && window.faunaApp?.onBrowserTool) {
     var conv = typeof getConv === 'function' ? getConv() : null;
     var result = conv && (conv._streaming || (ev.conversationId && conv.id !== ev.conversationId))
       ? Promise.resolve({ ok: false, error: 'In-app browser busy or attached to a different conversation' })
-      : executeBrowserAction(Object.assign({}, ev.args, { forceInternal: true }));
+      : ev.args && ev.args.target === 'extension'
+        ? executeExtAction(ev.args)
+        : executeBrowserAction(Object.assign({}, ev.args, { forceInternal: true }));
     Promise.resolve(result).catch(function(e) { return { ok: false, error: e.message }; }).then(function(r) {
       return fetch('/api/client-tool-result', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
