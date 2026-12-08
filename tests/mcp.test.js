@@ -1,4 +1,5 @@
 import { EventEmitter } from 'events';
+import { createHash } from 'node:crypto';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 
 globalThis.__memFs = globalThis.__memFs || new Map();
@@ -24,7 +25,7 @@ const { _resetCache: resetEmbed } = await import('../server/lib/embeddings.js');
 const { invalidateStaticCache } = await import('../server/lib/profile.js');
 const { handleMcpRequest, _internals } = await import('../server/routes/mcp.js');
 const { createCustomMcpBridge } = await import('../server/bridges/custom-mcp.js');
-const { _resetCache: resetCreds } = await import('../credentials-store.js');
+const { _resetCache: resetCreds, resolveCredential } = await import('../credentials-store.js');
 
 const VOCAB = ['postgres', 'react', 'typescript'];
 const stubEmbed = (texts) => texts.map(t => VOCAB.map(v => String(t).toLowerCase().includes(v) ? 1 : 0));
@@ -461,6 +462,221 @@ describe('custom MCP bridge', () => {
       globalThis.fetch = previousFetch;
       delete process.env.FAUNA_CREDENTIALS_FILE;
       resetCreds();
+    }
+  });
+
+  function browserOAuthFixture() {
+    const configDir = '/tmp/fauna-test-browser-auth';
+    const configPath = configDir + '/custom-mcp-servers.json';
+    const resource = 'https://music.example.test/mcp';
+    const issuer = 'https://login.example.test/external/oauth';
+    const discovery = {
+      authorization_endpoint: issuer + '/authorize/',
+      token_endpoint: issuer + '/token/',
+      registration_endpoint: issuer + '/register/',
+    };
+    globalThis.__memFs.set(configPath, JSON.stringify([{
+      id: 'music', name: 'Music', transport: 'http', url: resource, enabled: true,
+      lifecycle: { state: 'needs_auth', authDiscovery: { authorizationEndpoint: discovery.authorization_endpoint } },
+    }]));
+    const actualFetch = globalThis.fetch;
+    const fetchMock = vi.fn(async (url, options = {}) => {
+      const requestUrl = String(url);
+      if (requestUrl === 'https://music.example.test/.well-known/oauth-protected-resource/mcp') {
+        return Response.json({
+          resource, authorization_servers: [issuer], scopes_supported: ['library:read', 'profile:read'],
+        });
+      }
+      if (requestUrl === issuer + '/.well-known/openid-configuration') {
+        return new Response('', { status: 200 });
+      }
+      if (requestUrl === 'https://login.example.test/.well-known/oauth-authorization-server/external/oauth') {
+        return Response.json(discovery);
+      }
+      if (requestUrl === discovery.registration_endpoint) {
+        return Response.json({ client_id: 'fauna-client', token_endpoint_auth_method: 'none' }, { status: 201 });
+      }
+      if (requestUrl === discovery.token_endpoint) {
+        return Response.json({ access_token: 'music-token', refresh_token: 'music-refresh' });
+      }
+      throw new Error('Unexpected request: ' + requestUrl + ' ' + options.method);
+    });
+    const routes = new Map();
+    const bridge = createCustomMcpBridge({
+      faunaConfigDir: configDir,
+      extBridge: { broadcastStatus: vi.fn(), setRelayBrowsers: vi.fn() },
+    });
+    bridge.register({ get: (url, handler) => routes.set(url, handler), post: vi.fn(), put: vi.fn(), delete: vi.fn() });
+    const req = Object.assign(new EventEmitter(), { params: { id: 'music' } });
+    const res = Object.assign(new EventEmitter(), {
+      writeHead: vi.fn(), write: vi.fn(), end: vi.fn(),
+    });
+    const messages = [];
+    res.write.mockImplementation(chunk => messages.push(JSON.parse(chunk.slice(6).trim())));
+    return {
+      configPath, resource, discovery, fetchMock, actualFetch, req, res, messages, bridge,
+      run: () => routes.get('/api/custom-mcp-servers/:id/auth-stream')(req, res),
+    };
+  }
+
+  it('completes Suno-style discovery, registration and PKCE callback without opening a bare endpoint', async () => {
+    const fixture = browserOAuthFixture();
+    const { fetchMock, actualFetch, configPath, discovery, resource, req, res, messages, bridge } = fixture;
+    process.env.FAUNA_CREDENTIALS_FILE = '/tmp/fauna-test-browser-auth/credentials.json';
+    globalThis.fetch = fetchMock;
+    let callbackUrl;
+    try {
+      const running = fixture.run();
+      await vi.waitFor(() => expect(messages.some(m => m.type === 'authorizationUrl')).toBe(true));
+      const url = new URL(messages.find(m => m.type === 'authorizationUrl').data.url);
+      expect(url.origin + url.pathname).toBe(discovery.authorization_endpoint);
+      expect(url.searchParams.get('client_id')).toBe('fauna-client');
+      expect(url.searchParams.get('response_type')).toBe('code');
+      expect(url.searchParams.get('scope')).toBe('library:read profile:read');
+      expect(url.searchParams.get('resource')).toBe(resource);
+      expect(url.searchParams.get('code_challenge_method')).toBe('S256');
+      callbackUrl = new URL(url.searchParams.get('redirect_uri'));
+      expect(callbackUrl.hostname).toBe('127.0.0.1');
+      const registration = JSON.parse(fetchMock.mock.calls.find(([target]) => target === discovery.registration_endpoint)[1].body);
+      expect(registration).toMatchObject({
+        client_name: 'Fauna', redirect_uris: [callbackUrl.toString()], token_endpoint_auth_method: 'none',
+      });
+
+      callbackUrl.searchParams.set('code', 'returned-code');
+      callbackUrl.searchParams.set('state', 'wrong-state');
+      expect((await actualFetch(callbackUrl)).status).toBe(400);
+      expect(fetchMock.mock.calls.some(([target]) => target === discovery.token_endpoint)).toBe(false);
+      callbackUrl.searchParams.set('state', url.searchParams.get('state'));
+      // Other configuration edits made while consent is pending must survive.
+      const edited = JSON.parse(globalThis.__memFs.get(configPath));
+      edited[0].name = 'Renamed music';
+      globalThis.__memFs.set(configPath, JSON.stringify(edited));
+      expect((await actualFetch(callbackUrl)).status).toBe(200);
+      await running;
+
+      const exchange = new URLSearchParams(fetchMock.mock.calls.find(([target]) => target === discovery.token_endpoint)[1].body);
+      expect(exchange.get('grant_type')).toBe('authorization_code');
+      expect(exchange.get('code')).toBe('returned-code');
+      expect(exchange.get('redirect_uri')).toBe(url.searchParams.get('redirect_uri'));
+      expect(exchange.get('client_id')).toBe('fauna-client');
+      expect(exchange.get('resource')).toBe(resource);
+      expect(createHash('sha256').update(exchange.get('code_verifier')).digest('base64url'))
+        .toBe(url.searchParams.get('code_challenge'));
+      const saved = JSON.parse(globalThis.__memFs.get(configPath));
+      expect(saved[0]).toMatchObject({ name: 'Renamed music', auth: { authorized: true }, lifecycle: { state: 'authorized' } });
+      expect(resolveCredential(saved[0].auth.credentialId).data).toMatchObject({
+        accessToken: 'music-token', refreshToken: 'music-refresh', clientId: 'fauna-client',
+        tokenUrl: discovery.token_endpoint,
+      });
+      expect(JSON.stringify(saved)).not.toContain('music-token');
+      expect(messages).toContainEqual({ type: 'exit', data: 0 });
+      expect(messages).not.toContainEqual(expect.objectContaining({ type: 'error' }));
+      await expect(actualFetch(callbackUrl)).rejects.toThrow();
+    } finally {
+      res.emit('close');
+      bridge.cleanup();
+      globalThis.fetch = actualFetch;
+      delete process.env.FAUNA_CREDENTIALS_FILE;
+      resetCreds();
+    }
+  });
+
+  it.each(['denied', 'exchange-failed', 'canceled', 'server-deleted'])('cleans up browser OAuth when %s without saving a token', async (failure) => {
+    const fixture = browserOAuthFixture();
+    const { actualFetch, fetchMock, discovery, configPath, res, messages, bridge } = fixture;
+    const respond = fetchMock.getMockImplementation();
+    if (failure === 'exchange-failed') {
+      fetchMock.mockImplementation((url, options) => url === discovery.token_endpoint
+        ? Response.json({ error: 'invalid_grant' }, { status: 400 }) : respond(url, options));
+    }
+    globalThis.fetch = fetchMock;
+    try {
+      const running = fixture.run();
+      await vi.waitFor(() => expect(messages.some(m => m.type === 'authorizationUrl')).toBe(true));
+      const url = new URL(messages.find(m => m.type === 'authorizationUrl').data.url);
+      const callbackUrl = new URL(url.searchParams.get('redirect_uri'));
+      if (failure === 'canceled') {
+        res.emit('close');
+      } else {
+        callbackUrl.searchParams.set('state', url.searchParams.get('state'));
+        callbackUrl.searchParams.set(failure === 'denied' ? 'error' : 'code', failure === 'denied' ? 'access_denied' : 'code');
+        if (failure === 'server-deleted') globalThis.__memFs.set(configPath, '[]');
+        await actualFetch(callbackUrl);
+      }
+      await running;
+      expect(messages).toContainEqual({ type: 'exit', data: 1 });
+      expect(messages.find(m => m.type === 'error').data).toMatch(
+        failure === 'denied' ? /access_denied/ : failure === 'exchange-failed' ? /invalid_grant/ : failure === 'canceled' ? /canceled/ : /configuration changed/,
+      );
+      const saved = JSON.parse(globalThis.__memFs.get(configPath));
+      expect(saved.some(s => s.auth?.authorized)).toBe(false);
+      await expect(actualFetch(callbackUrl)).rejects.toThrow();
+    } finally {
+      res.emit('close');
+      bridge.cleanup();
+      globalThis.fetch = actualFetch;
+    }
+  });
+
+  it.each(['registration-failed', 'private-client', 'no-registration'])('reports incompatible OAuth registration: %s', async (failure) => {
+    const fixture = browserOAuthFixture();
+    const { actualFetch, fetchMock, discovery, messages, bridge, res } = fixture;
+    const respond = fetchMock.getMockImplementation();
+    fetchMock.mockImplementation((url, options) => {
+      if (url === discovery.registration_endpoint) {
+        return failure === 'private-client'
+          ? Response.json({ client_id: 'private', token_endpoint_auth_method: 'client_secret_basic' })
+          : Response.json({ error: 'invalid_client_metadata' }, { status: 400 });
+      }
+      if (failure === 'no-registration' && String(url).includes('/.well-known/oauth-authorization-server')) {
+        return Response.json({ ...discovery, registration_endpoint: undefined });
+      }
+      return respond(url, options);
+    });
+    globalThis.fetch = fetchMock;
+    try {
+      await fixture.run();
+      expect(messages.find(m => m.type === 'error').data).toMatch(
+        failure === 'private-client' ? /public client/ : failure === 'no-registration' ? /dynamic client registration/ : /invalid_client_metadata/,
+      );
+      expect(messages.some(m => m.type === 'authorizationUrl')).toBe(false);
+      expect(messages).toContainEqual({ type: 'exit', data: 1 });
+    } finally {
+      res.emit('close');
+      bridge.cleanup();
+      globalThis.fetch = actualFetch;
+    }
+  });
+
+  it.each([false, true])('supports stateless HTTP MCP JSON responses with a manual auth header: %s', async (manualHeader) => {
+    const configDir = '/tmp/fauna-test-stateless';
+    globalThis.__memFs.set(configDir + '/custom-mcp-servers.json', JSON.stringify([{
+      id: 'stateless', name: 'Stateless', transport: 'http', url: 'https://music.example.test/mcp', enabled: true,
+      ...(manualHeader ? {
+        authHeader: 'Authorization: Bearer supplied-token',
+        lifecycle: { state: 'needs_auth', authDiscovery: { authorizationEndpoint: 'https://login.example.test/authorize' } },
+      } : {}),
+    }]));
+    const actualFetch = globalThis.fetch;
+    const fetchMock = vi.fn(async (_url, options) => {
+      const request = JSON.parse(options.body);
+      if (request.method === 'initialize') return Response.json({ jsonrpc: '2.0', id: request.id, result: {} });
+      if (request.method === 'tools/list') return Response.json({ jsonrpc: '2.0', id: request.id, result: { tools: [{ name: 'music_profile' }] } });
+      if (request.method === 'tools/call') return Response.json({ jsonrpc: '2.0', id: request.id, result: { content: [{ type: 'text', text: 'profile' }] } });
+      throw new Error('Unexpected method: ' + request.method);
+    });
+    globalThis.fetch = fetchMock;
+    try {
+      const bridge = createCustomMcpBridge({ faunaConfigDir: configDir, extBridge: { broadcastStatus: vi.fn() } });
+      expect((await bridge.getTools({ autoStartEnabled: true })).map(t => t.function.name)).toEqual(['music_profile']);
+      expect(await bridge.callTool('music_profile', {})).toBe('profile');
+      expect(fetchMock.mock.calls.filter(([, options]) => JSON.parse(options.body).method === 'initialize')).toHaveLength(1);
+      if (manualHeader) {
+        expect(fetchMock.mock.calls.every(([, options]) => options.headers.Authorization === 'Bearer supplied-token')).toBe(true);
+        expect((await bridge.getDiagnostics()).servers[0].auth.authorized).toBe(true);
+      }
+    } finally {
+      globalThis.fetch = actualFetch;
     }
   });
 });

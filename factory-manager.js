@@ -7,17 +7,22 @@ import { FACTORY_SUGGESTION_FIELDS, factoryConfig, gradeIdea, validateFactoryGra
 const terminal = new Set(['completed', 'cancelled']);
 const uid = prefix => prefix + '-' + crypto.randomUUID();
 const clone = value => structuredClone(value);
+const compactSource = (source, maxChars) => ({
+  id: source.id, url: source.url, title: source.title, query: source.query,
+  content: String(source.content || '').slice(0, maxChars),
+});
 const gradingProposal = idea => ({
   title: idea.title, problem: idea.problem, body: idea.body, acceptance: idea.acceptance,
-  evidenceIds: idea.evidenceIds, sources: idea.sources,
+  evidenceIds: idea.evidenceIds, sources: idea.sources.map(source => compactSource(source, 800)),
 });
 const gradingBackoff = attempts => Math.min(24 * 3600000, 5 * 60000 * (2 ** Math.max(0, attempts - 1)));
 
 function blockIdeaGrading(idea, error, now) {
   const attempts = (idea.gradingAttempts || 0) + 1;
+  const budgetBlocked = /daily token budget exhausted/i.test(error.message);
   Object.assign(idea, {
     status: 'grading_blocked', error: error.message, approved: false,
-    gradingAttempts: attempts, gradingRetryAt: now() + gradingBackoff(attempts),
+    gradingAttempts: attempts, gradingRetryAt: budgetBlocked ? null : now() + gradingBackoff(attempts),
   });
 }
 
@@ -288,13 +293,13 @@ export function createFactoryManager({ directory, projects, git, runtime, emit =
         if (!Array.isArray(plan.queries) || plan.queries.length < 3) throw new Error('Research needs at least three query clusters');
         const sources = [];
         const coverageErrors = [];
-        const queries = plan.queries.slice(0, 12);
+        const queries = plan.queries.slice(0, 6);
         for (const query of queries) {
           assertRunning(id, signal);
           if (typeof query !== 'string' || query.length > 300) throw new Error('Invalid research query');
           const results = await runtime.search(query, signal, { browser: state.config.browser });
-          for (const result of results.slice(0, 5)) {
-            if (sources.length >= 30 || sources.some(s => s.url === result.url)) continue;
+          for (const result of results.slice(0, 3)) {
+            if (sources.length >= 18 || sources.some(s => s.url === result.url)) continue;
             try {
               const page = await runtime.fetch(result.url, signal);
               sources.push({ id: 'source-' + (sources.length + 1), query, ...page, fetchedAt: now() });
@@ -310,8 +315,9 @@ export function createFactoryManager({ directory, projects, git, runtime, emit =
         }
         const generated = await call(id, signal, {
           model: state.config.implementationModel, role: 'ideas',
-          input: { brief, sources, goals: state.config.goals, exclusions: state.config.exclusions,
-            existing: read(id).ideas.map(i => ({ title: i.title, problem: i.problem })), limit: state.config.maxIdeas },
+          input: { brief, sources: sources.map(source => compactSource(source, 1200)), goals: state.config.goals,
+            exclusions: state.config.exclusions, existing: read(id).ideas.slice(-20)
+              .map(i => ({ title: i.title, problem: String(i.problem || '').slice(0, 300) })), limit: state.config.maxIdeas },
         });
         if (!Array.isArray(generated.ideas) || !generated.ideas.length) throw new Error('Research produced no ideas');
         for (const candidate of generated.ideas.slice(0, state.config.maxIdeas)) {
@@ -327,8 +333,9 @@ export function createFactoryManager({ directory, projects, git, runtime, emit =
             || candidate.evidenceIds.some(e => !sources.some(s => s.id === e))) throw new Error('Invalid evidence-backed idea');
           const key = candidate.title.toLowerCase().replace(/[^a-z0-9]/g, '');
           if (current.ideas.some(i => i.key === key)) continue;
+          const evidenceIds = [...new Set(candidate.evidenceIds)].slice(0, 5);
           const idea = { id: uid('idea'), title: candidate.title, problem: candidate.problem, body: candidate.body,
-            evidenceIds: candidate.evidenceIds, key, sources: sources.filter(s => candidate.evidenceIds.includes(s.id)), queries, cycleId,
+            evidenceIds, key, sources: sources.filter(s => evidenceIds.includes(s.id)), queries, cycleId,
             createdAt: now(), status: 'grading', approved: false,
             acceptance: candidate.acceptance.map((text, i) => ({ id: 'AC-' + (i + 1), text })) };
           current.ideas.push(idea);
@@ -590,7 +597,7 @@ export function createFactoryManager({ directory, projects, git, runtime, emit =
           continue;
         }
         const blockedIdea = state.ideas.find(idea => idea.status === 'grading_blocked'
-          && (!idea.gradingRetryAt || idea.gradingRetryAt <= now()));
+          && idea.gradingRetryAt != null && idea.gradingRetryAt <= now());
         if (blockedIdea) await regrade(p.id, blockedIdea.id);
         if (!state.nextResearchAt || state.nextResearchAt <= now()) {
           await research(p.id);

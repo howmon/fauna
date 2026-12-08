@@ -37,6 +37,9 @@
   function close() {
     var instance = current;
     instance?.suggestionController?.abort();
+    if (instance?.eventSource) { try { instance.eventSource.close(); } catch (_) {} }
+    if (instance?.eventTimer) clearTimeout(instance.eventTimer);
+    if (instance?.reconnectTimer) clearTimeout(instance.reconnectTimer);
     if (instance?.clickHandler) instance.host?.removeEventListener?.('click', instance.clickHandler);
     if (instance?.inline) {
       if (instance.host) instance.host.innerHTML = '';
@@ -177,6 +180,30 @@
     message('Suggestions applied to the form. Review the settings and permissions, then Save settings to persist them.');
     changes[0].field.focus();
   }
+  function downloadLog(instance) {
+    var exportedAt = new Date().toISOString();
+    var payload = {
+      format: 'fauna.factory-log.v1',
+      projectId: instance.projectId,
+      exportedAt: exportedAt,
+      revision: instance.data.revision,
+      events: instance.data.events || [],
+    };
+    var blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+    var url = URL.createObjectURL(blob);
+    var projectId = String(instance.projectId || 'project').replace(/[^a-zA-Z0-9._-]+/g, '-').replace(/^-+|-+$/g, '') || 'project';
+    var stamp = exportedAt.replace(/[:.]/g, '-').slice(0, 19);
+    var link = document.createElement('a');
+    link.href = url;
+    link.download = 'fauna-factory-' + projectId.slice(0, 60) + '-' + stamp + '.json';
+    document.body.appendChild(link);
+    link.click();
+    setTimeout(function() {
+      try { document.body.removeChild(link); } catch (_) {}
+      URL.revokeObjectURL(url);
+    }, 0);
+    message('Factory log downloaded.');
+  }
   function render(data) {
     if (!current) return;
     current.suggestionController?.abort();
@@ -203,7 +230,8 @@
       '</dd></div><div><dt>Next feature start</dt><dd>' +
       esc(data.nextAdmissionAt ? new Date(data.nextAdmissionAt).toLocaleString() : 'Next eligible idea') +
       '</dd></div><div><dt>Reserved/used tokens today</dt><dd>' +
-      esc(data.usage.tokens) + ' (' + esc(data.usage.day || 'no usage') + ')</dd></div></dl>' +
+      esc(data.usage.tokens) + ' / ' + esc(config.dailyTokens) + ' · ' + esc(Math.max(0, config.dailyTokens - data.usage.tokens)) +
+      ' remaining (' + esc(data.usage.day || 'no usage') + ')</dd></div></dl>' +
       '<details class="factory-settings"' + (!config.enabled || current.settings ? ' open' : '') + '><summary>Project settings and permissions</summary>' +
       '<form id="factory-settings">' +
       field('enabled', 'Enable Factory for this project', 'checkbox', config) +
@@ -225,6 +253,8 @@
       '<fieldset class="factory-section"><legend>Research and delivery</legend><div class="factory-grid">' +
       frequency('researchHours', 'Research frequency', config) +
       frequency('developmentHours', 'New feature frequency', config) +
+      field('maxIdeas', 'Ideas per research run', 'number', config) +
+      field('maxQueuedIdeas', 'Maximum queued ideas', 'number', config) +
       '<label class="factory-field factory-wide"><span>Selection</span><select data-setting="selectionMode"><option value="automatic">Automatic</option><option value="approval"' + (config.selectionMode === 'approval' ? ' selected' : '') + '>Require idea approval</option></select></label>' +
       '</div><p class="factory-hint">Starts are spaced evenly, not tied to fixed clock times. Repairs do not consume new-feature starts.</p></fieldset>' +
       '<fieldset class="factory-section"><legend>Models and grading</legend><div class="factory-grid">' +
@@ -277,7 +307,8 @@
         (!['completed', 'cancelled'].includes(feature.state) ? '<button class="kb-btn" data-action="feature-resume" data-id="' + esc(feature.id) + '">Resume feature</button> ' +
           '<button class="kb-btn" data-action="feature-cancel" data-id="' + esc(feature.id) + '">Cancel feature</button>' : '') +
         '</details>').join('') : '<p>No admitted features.</p>') +
-      '<h3>Activity</h3><ol>' + data.events.slice(-20).reverse().map(e => '<li>' + esc(new Date(e.at).toLocaleString()) +
+      '<div class="factory-section-heading"><h3>Activity</h3><button class="kb-btn" type="button" data-action="download-log" title="Download complete Factory activity log">' +
+      '<i class="ti ti-download" aria-hidden="true"></i> Download log</button></div><ol>' + data.events.slice(-20).reverse().map(e => '<li>' + esc(new Date(e.at).toLocaleString()) +
         ' — ' + esc(e.type) + (e.error ? ': ' + esc(e.error) : '') + '</li>').join('') + '</ol>' +
       '</div><div class="factory-footer"><span>Changes apply when you save.</span>' +
       '<button class="kb-btn primary" type="submit" form="factory-settings"' + (data.busy ? ' disabled' : '') + '>Save settings</button></div></section>' +
@@ -318,6 +349,36 @@
     var data = await request('');
     if (current === instance) render(data);
   }
+  function subscribe(instance) {
+    if (!window.EventSource || current !== instance) return;
+    var url = window.faunaStreamUrl ? window.faunaStreamUrl('/api/board/stream') : '/api/board/stream';
+    var source = new EventSource(url);
+    instance.eventSource = source;
+    source.onmessage = function(event) {
+      if (current !== instance) return;
+      try {
+        var update = JSON.parse(event.data || '{}');
+        if (update.type !== 'factory.updated' || update.projectId !== instance.projectId) return;
+        if (Number.isInteger(update.revision) && update.revision <= (instance.data?.revision ?? -1)) return;
+        if (instance.eventTimer) clearTimeout(instance.eventTimer);
+        instance.eventTimer = setTimeout(async function() {
+          instance.eventTimer = null;
+          if (current !== instance) return;
+          try { await reload(); }
+          catch (error) { if (current === instance) message('Live Factory update failed: ' + error.message, true); }
+        }, 100);
+      } catch (_) {}
+    };
+    source.onerror = function() {
+      source.close();
+      if (instance.eventSource === source) instance.eventSource = null;
+      if (current !== instance) return;
+      instance.reconnectTimer = setTimeout(function() {
+        instance.reconnectTimer = null;
+        subscribe(instance);
+      }, 2500);
+    };
+  }
   async function mount(projectId, options, inlineHost) {
     if (!projectId) return;
     close();
@@ -348,6 +409,7 @@
       }
       button.disabled = true;
       try {
+        if (action === 'download-log') { downloadLog(instance); button.disabled = false; return; }
         if (action === 'suggest-settings') { await suggestSettings(host, instance, button); return; }
         if (action === 'apply-suggestions') { applySuggestions(host, instance); return; }
         if (action === 'research') { message('Research running. You can close this panel and check status later.'); await request('/research', 'POST'); }
@@ -363,6 +425,7 @@
       } catch (error) { if (current === instance) message(error.message, true); button.disabled = false; }
     };
     host.addEventListener('click', instance.clickHandler);
+    subscribe(instance);
     if (!inline) host.querySelector('button')?.focus();
     try {
       await reload();

@@ -49,6 +49,8 @@
 }
 
 .factory-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.factory-section-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.factory-section-heading h3 { margin: 0; }
 .factory-dialog [role="alert"] { color: var(--color-danger); }
 
 .factory-overview {

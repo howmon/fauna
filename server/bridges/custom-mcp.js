@@ -20,6 +20,8 @@
 //   - bundledBrowserServerPath, findNodeBinary — for the fallback browser server
 import fs from 'fs';
 import path from 'path';
+import http from 'node:http';
+import { randomBytes, createHash } from 'node:crypto';
 import { exec as _exec, spawn } from 'child_process';
 import { findNodeBinary } from '../lib/find-node-binary.js';
 import {
@@ -47,6 +49,7 @@ class HttpMcpClient {
   }
 
   async _parseSSE(response) {
+    if (response.headers.get('content-type')?.includes('application/json')) return response.json();
     const text = await response.text();
     const lines = text.split('\n');
     const events = [];
@@ -96,7 +99,6 @@ class HttpMcpClient {
       throw err;
     }
     const sid = resp.headers.get('mcp-session-id');
-    if (!sid) throw new Error('No session ID returned from MCP server');
     this.sessionId = sid;
 
     const init = await this._parseSSE(resp);
@@ -142,7 +144,7 @@ class HttpMcpClient {
   }
 
   async callTool(name, args = {}) {
-    if (!this.sessionId) await this.init();
+    if (!this.toolsCache) await this.init();
     const r = await this._post({
       jsonrpc: '2.0',
       method: 'tools/call',
@@ -169,6 +171,7 @@ export function createCustomMcpBridge({
   const CUSTOM_MCP_FILE = path.join(faunaConfigDir, 'custom-mcp-servers.json');
   const customMcpClients = new Map();   // serverId → HttpMcpClient
   const customMcpProcesses = new Map(); // serverId → { process, logs }
+  const pendingOAuth = new Map();
 
   let autoDetectPollTimer = null;
   let faunaMcpBrowserConnected = false;
@@ -220,11 +223,13 @@ export function createCustomMcpBridge({
 
   function _oauthStatus(server) {
     const hasTemplateToken = typeof server?.authHeader === 'string' && /\{\{\s*token\s*\}\}/i.test(server.authHeader);
-    const requiresAuth = !!(server?.oauthAuthUrl || hasTemplateToken || server?.auth?.credentialId || server?.oauthCredentialId);
+    const hasStaticHeader = typeof server?.authHeader === 'string' && !hasTemplateToken
+      && !!server.authHeader.trim().replace(/^authorization\s*:\s*/i, '').trim();
+    const requiresAuth = !!(server?.lifecycle?.authDiscovery?.authorizationEndpoint || server?.lifecycle?.state === 'needs_auth' || server?.oauthAuthUrl || hasTemplateToken || server?.auth?.credentialId || server?.oauthCredentialId);
     const token = _getServerToken(server);
     return {
       requiresAuth,
-      authorized: requiresAuth ? !!token : true,
+      authorized: requiresAuth ? !!token || (hasStaticHeader && server?.lifecycle?.state !== 'needs_auth') : true,
       hasCredential: !!token,
     };
   }
@@ -250,7 +255,7 @@ export function createCustomMcpBridge({
       headers.Authorization = 'Bearer ' + token;
     }
 
-    if (status.requiresAuth && !status.authorized) {
+    if (status.requiresAuth && !status.authorized && !headers.Authorization) {
       throw new Error('Authentication required: no OAuth token configured');
     }
 
@@ -319,15 +324,24 @@ export function createCustomMcpBridge({
               const authBase = new URL(authServer);
               const authOrigin = authBase.origin;
               const authPath = authBase.pathname === '/' ? '' : authBase.pathname;
-              const nested = await fetchMetadata(new URL(authPath + '/.well-known/openid-configuration', authOrigin).toString())
-                || await fetchMetadata(new URL('/.well-known/oauth-authorization-server' + authPath, authOrigin).toString())
-                || await fetchMetadata(new URL('/.well-known/openid-configuration' + authPath, authOrigin).toString())
-                || await fetchMetadata(authServer);
-              if (nested?.json?.authorization_endpoint) {
-                json = nested.json;
-                authServers = nested.authServers;
-                break;
+              const metadataUrls = [
+                new URL(authPath + '/.well-known/openid-configuration', authOrigin).toString(),
+                new URL('/.well-known/oauth-authorization-server' + authPath, authOrigin).toString(),
+                new URL('/.well-known/openid-configuration' + authPath, authOrigin).toString(),
+                new URL('/.well-known/oauth-authorization-server', authOrigin).toString(),
+              ];
+              for (const metadataUrl of [...new Set(metadataUrls)]) {
+                try {
+                  const nested = await fetchMetadata(metadataUrl);
+                  if (nested?.json?.authorization_endpoint) {
+                    json = nested.json;
+                    break;
+                  }
+                } catch (_) {
+                  // A malformed or unavailable discovery URL must not skip the next standard URL.
+                }
               }
+              if (json.authorization_endpoint) break;
             } catch (_) {}
           }
         }
@@ -336,12 +350,12 @@ export function createCustomMcpBridge({
             discoveryUrl: url,
             resource,
             issuer: json.issuer || null,
-            authorizationEndpoint: json.authorization_endpoint || authServers[0] || null,
+            authorizationEndpoint: json.authorization_endpoint || null,
             tokenEndpoint: json.token_endpoint || null,
-              deviceAuthorizationEndpoint: json.device_authorization_endpoint || null,
+            deviceAuthorizationEndpoint: json.device_authorization_endpoint || null,
             registrationEndpoint: json.registration_endpoint || null,
             authorizationServers: authServers,
-            scopesSupported: resourceScopes,
+            scopesSupported: resourceScopes.length ? resourceScopes : (json.scopes_supported || []),
           };
         }
       } catch (_) {}
@@ -370,7 +384,7 @@ export function createCustomMcpBridge({
     const data = {
       accessToken,
       refreshToken: tokenData.refresh_token || tokenData.refreshToken || undefined,
-      clientId: tokenData.client_id || tokenData.clientId || _microsoftPublicClientId(),
+      clientId: tokenData.client_id || tokenData.clientId || undefined,
       tokenUrl: server?.lifecycle?.authDiscovery?.tokenEndpoint || undefined,
     };
 
@@ -400,6 +414,133 @@ export function createCustomMcpBridge({
 
   function _writeSse(res, type, data) {
     res.write(`data: ${JSON.stringify({ type, data })}\n\n`);
+  }
+
+  async function _runBrowserOAuth(server, res) {
+    const discovery = server.lifecycle?.authDiscovery || {};
+    if (!discovery.authorizationEndpoint || !discovery.tokenEndpoint || !discovery.registrationEndpoint) {
+      throw new Error('This server must support OAuth dynamic client registration for browser sign-in. Configure a token manually if registration is unavailable.');
+    }
+    for (const endpoint of [discovery.authorizationEndpoint, discovery.tokenEndpoint, discovery.registrationEndpoint]) {
+      if (new URL(endpoint).protocol !== 'https:') throw new Error('OAuth endpoints must use HTTPS.');
+    }
+    if (pendingOAuth.has(server.id)) throw new Error('Sign-in is already in progress for this server.');
+
+    const state = randomBytes(32).toString('base64url');
+    const verifier = randomBytes(32).toString('base64url');
+    const challenge = createHash('sha256').update(verifier).digest('base64url');
+    const controller = new AbortController();
+    let settle;
+    let settled = false;
+    const result = new Promise(resolve => { settle = resolve; });
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      if (value.error) controller.abort();
+      settle(value);
+    };
+    const cancel = () => {
+      controller.abort();
+      finish({ error: new Error('Browser sign-in was canceled.') });
+    };
+    const callback = http.createServer((request, response) => {
+      const url = new URL(request.url, 'http://127.0.0.1');
+      response.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      response.setHeader('Cache-Control', 'no-store');
+      if (url.pathname !== '/oauth/callback') {
+        response.writeHead(404).end('Not found');
+        return;
+      }
+      if (url.searchParams.get('state') !== state) {
+        response.writeHead(400).end('Invalid OAuth state.');
+        return;
+      }
+      const error = url.searchParams.get('error');
+      const code = url.searchParams.get('code');
+      if (error || !code) {
+        response.writeHead(400).end('Sign-in failed. Return to Fauna for details.');
+        finish({ error: new Error(error ? `OAuth authorization failed: ${error}` : 'OAuth callback did not include a code.') });
+        return;
+      }
+      response.end('Authorization received. You can return to Fauna.');
+      finish({ code });
+    });
+    pendingOAuth.set(server.id, cancel);
+    res.on('close', cancel);
+    const timer = setTimeout(() => finish({ error: new Error('Browser sign-in timed out. Start sign-in again.') }), 5 * 60 * 1000);
+    try {
+      await new Promise((resolve, reject) => {
+        callback.once('error', reject);
+        callback.listen(0, '127.0.0.1', resolve);
+      });
+      callback.on('error', error => finish({ error }));
+      const redirectUri = `http://127.0.0.1:${callback.address().port}/oauth/callback`;
+      _writeSse(res, 'start', `Preparing browser sign-in for ${server.name}...`);
+      const registration = await fetch(discovery.registrationEndpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(30000)]),
+        body: JSON.stringify({
+          client_name: 'Fauna',
+          redirect_uris: [redirectUri],
+          grant_types: ['authorization_code', 'refresh_token'],
+          response_types: ['code'],
+          token_endpoint_auth_method: 'none',
+        }),
+      });
+      const client = await registration.json();
+      if (!registration.ok || !client.client_id) {
+        throw new Error(`OAuth client registration failed: ${client.error_description || client.error || registration.status}`);
+      }
+      if (client.token_endpoint_auth_method && client.token_endpoint_auth_method !== 'none') {
+        throw new Error('OAuth registration did not accept a public client (token_endpoint_auth_method=none).');
+      }
+      const authorizationUrl = new URL(discovery.authorizationEndpoint);
+      const params = {
+        client_id: client.client_id,
+        redirect_uri: redirectUri,
+        response_type: 'code',
+        state,
+        code_challenge: challenge,
+        code_challenge_method: 'S256',
+      };
+      if (discovery.scopesSupported?.length) params.scope = discovery.scopesSupported.join(' ');
+      if (discovery.resource) params.resource = discovery.resource;
+      for (const [key, value] of Object.entries(params)) authorizationUrl.searchParams.set(key, value);
+      if (settled) throw (await result).error;
+      _writeSse(res, 'authorizationUrl', { url: authorizationUrl.toString() });
+      const outcome = await result;
+      if (outcome.error) throw outcome.error;
+      const tokenParams = new URLSearchParams({
+        grant_type: 'authorization_code',
+        client_id: client.client_id,
+        code: outcome.code,
+        redirect_uri: redirectUri,
+        code_verifier: verifier,
+      });
+      if (discovery.resource) tokenParams.set('resource', discovery.resource);
+      const tokenResponse = await fetch(discovery.tokenEndpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
+        body: tokenParams.toString(),
+        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(30000)]),
+      });
+      const token = await tokenResponse.json();
+      if (!tokenResponse.ok) throw new Error(`OAuth token exchange failed: ${token.error_description || token.error || tokenResponse.status}`);
+      // Reload configuration after consent so edits or deletion during sign-in are not overwritten.
+      const servers = readCustomMcpServers();
+      const current = servers.find(s => s.id === server.id);
+      if (!current || current.url !== server.url) throw new Error('MCP server configuration changed during sign-in. Start sign-in again.');
+      _saveOAuthToken(current, servers, { ...token, client_id: client.client_id });
+      _writeSse(res, 'exit', 0);
+    } finally {
+      clearTimeout(timer);
+      controller.abort();
+      res.removeListener('close', cancel);
+      pendingOAuth.delete(server.id);
+      callback.close();
+      callback.closeAllConnections();
+    }
   }
 
   async function _runDeviceCodeAuth(server, servers, req, res) {
@@ -603,6 +744,7 @@ export function createCustomMcpBridge({
 
   function cleanup() {
     stopAutoDetect();
+    for (const cancel of pendingOAuth.values()) cancel();
     for (const [, proc] of customMcpProcesses) {
       try { proc.process.kill('SIGTERM'); } catch (_) {}
     }
@@ -930,9 +1072,17 @@ export function createCustomMcpBridge({
 
       try {
         if (!server.lifecycle?.authDiscovery?.deviceAuthorizationEndpoint) {
-          try { await ensureHttpClient(server, servers); } catch (_) {}
+          server.lifecycle = {
+            ...(server.lifecycle || {}),
+            authDiscovery: await discoverOAuthMetadata(server, { wwwAuthenticate: server.lifecycle?.wwwAuthenticate }),
+          };
+          writeCustomMcpServers(servers);
         }
-        await _runDeviceCodeAuth(server, servers, req, res);
+        if (server.lifecycle?.authDiscovery?.deviceAuthorizationEndpoint) {
+          await _runDeviceCodeAuth(server, servers, req, res);
+        } else {
+          await _runBrowserOAuth(server, res);
+        }
       } catch (e) {
         _writeSse(res, 'error', e.message || String(e));
         _writeSse(res, 'exit', 1);

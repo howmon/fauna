@@ -107,6 +107,8 @@ Board runs check the account's live model availability before starting. They use
 
 **MCP everywhere** — Wire arbitrary **custom MCP servers** (OAuth, logs, start/stop). Fauna also exposes itself at `/mcp` so other agents can call its tools. Auto-detects Figma Dev Mode MCP (3845) and shared [faunaMCP](https://github.com/howmon/faunaMCP) (3341 / 3335).
 
+HTTP MCP sign-in discovers provider OAuth metadata and supports device codes or browser authorization with dynamic public-client registration, PKCE, and an automatic loopback callback. Providers such as Suno work without token pasting. Browser sign-in requires HTTPS OAuth endpoints and a browser on the same machine; CIMD-only and pre-registered-client providers are not yet supported automatically.
+
 **Cloud sync** — Cross-device project / conversation / memory sync with login, encrypted vault, lock / unlock, push / pull, backfill, change-password, live event stream.
 
 **PCB / Circuit lab** — Beyond the inline circuit widget: schematic renderer, footprints, graph model, design-rule checks, SPICE simulation, symbol library, and harness adapter ([lib/circuit-*.js](lib)).

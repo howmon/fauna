@@ -87,6 +87,8 @@ it('opens project configuration at Factory settings and preserves graders and da
   expect(host.innerHTML).toContain('<details class="factory-settings" open>');
   expect(host.innerHTML).toContain('Generate setup from repository');
   expect(host.innerHTML).toContain('Generated project setup');
+  expect(host.innerHTML).toContain('Ideas per research run');
+  expect(host.innerHTML).toContain('0 / 150000 · 150000 remaining');
   expect(host.innerHTML).toContain('data-setting="verifyCommand" class="factory-command" spellcheck="false" readonly');
   expect(host.innerHTML).toContain('Connect this project to GitHub in project settings');
   expect(enable.focus).toHaveBeenCalledTimes(2);
@@ -233,6 +235,91 @@ describe('agent-assisted Factory setup', () => {
     expect(s.fields.exclusions.value).toBe('');
     expect(s.panel.innerHTML).not.toContain('Review agent suggestions');
   });
+});
+
+it('downloads the complete retained Factory activity log as JSON', async () => {
+  const data = {
+    config: factoryConfig(), models: [], revision: 7, ideas: [], features: [], usage: { tokens: 0, day: '' },
+    events: [
+      { id: 'evt-old', at: 1, type: 'factory.enabled' },
+      { id: 'evt-new', at: 2, type: 'research.completed', ideaId: 'idea-1' },
+    ],
+  };
+  let clickHandler;
+  const button = { dataset: { action: 'download-log' }, disabled: false, focus: vi.fn() };
+  const form = { addEventListener: vi.fn() };
+  const host = {
+    innerHTML: '', contains: () => false,
+    addEventListener: (_name, handler) => { clickHandler = handler; }, remove: vi.fn(),
+    querySelector: selector => selector === 'form' ? form : button,
+    querySelectorAll: () => [],
+  };
+  const link = { click: vi.fn() };
+  const body = { appendChild: vi.fn(), removeChild: vi.fn() };
+  const status = { textContent: '', setAttribute: vi.fn() };
+  const createObjectURL = vi.fn(() => 'blob:factory-log');
+  const revokeObjectURL = vi.fn();
+  const context = {
+    window: {}, Blob, URL: { createObjectURL, revokeObjectURL }, setTimeout: callback => callback(),
+    document: {
+      activeElement: button, body, createElement: tag => tag === 'a' ? link : host,
+      getElementById: id => id === 'factory-message' ? status : null,
+      addEventListener: vi.fn(), removeEventListener: vi.fn(),
+    },
+    fetch: vi.fn(async () => ({ ok: true, json: async () => structuredClone(data) })),
+  };
+  vm.runInNewContext(fs.readFileSync(new URL('../public/js/factory.js', import.meta.url), 'utf8'), context);
+  await context.window.openFactory('Project / Alpha');
+  await clickHandler({ target: { closest: () => button } });
+  const exported = JSON.parse(await createObjectURL.mock.calls[0][0].text());
+  expect(exported).toMatchObject({
+    format: 'fauna.factory-log.v1', projectId: 'Project / Alpha', revision: 7, events: data.events,
+  });
+  expect(link.download).toMatch(/^fauna-factory-Project-Alpha-.*\.json$/);
+  expect(link.click).toHaveBeenCalledOnce();
+  expect(revokeObjectURL).toHaveBeenCalledWith('blob:factory-log');
+  expect(button.disabled).toBe(false);
+  expect(status.textContent).toBe('Factory log downloaded.');
+});
+
+it('refreshes Factory activity from project-scoped realtime events and closes the stream on unmount', async () => {
+  const data = {
+    config: factoryConfig(), models: [], revision: 1, ideas: [], features: [], usage: { tokens: 0, day: '' },
+    events: [{ id: 'evt-1', at: 1, type: 'research.started' }],
+  };
+  let source;
+  class EventSource {
+    constructor(url) { this.url = url; this.close = vi.fn(); source = this; }
+  }
+  const button = { dataset: { action: 'refresh' }, focus: vi.fn() };
+  const form = { addEventListener: vi.fn() };
+  const host = {
+    innerHTML: '', contains: () => false, classList: { add: vi.fn(), remove: vi.fn() },
+    addEventListener: vi.fn(), removeEventListener: vi.fn(), remove: vi.fn(),
+    querySelector: selector => selector === 'form' ? form : button, querySelectorAll: () => [],
+  };
+  const fetch = vi.fn(async () => ({ ok: true, json: async () => structuredClone(data) }));
+  const context = {
+    window: { EventSource, faunaStreamUrl: path => 'http://stream.test' + path }, EventSource,
+    document: {
+      activeElement: button, body: {}, getElementById: () => null,
+      addEventListener: vi.fn(), removeEventListener: vi.fn(),
+    },
+    fetch, setTimeout, clearTimeout,
+  };
+  vm.runInNewContext(fs.readFileSync(new URL('../public/js/factory.js', import.meta.url), 'utf8'), context);
+  await context.window.renderFactory('project-1', host);
+  expect(source.url).toBe('http://stream.test/api/board/stream');
+  source.onmessage({ data: JSON.stringify({ type: 'factory.updated', projectId: 'other', revision: 2 }) });
+  await new Promise(resolve => setTimeout(resolve, 150));
+  expect(fetch).toHaveBeenCalledTimes(1);
+  data.revision = 2;
+  data.events.push({ id: 'evt-2', at: 2, type: 'idea.created' });
+  source.onmessage({ data: JSON.stringify({ type: 'factory.updated', projectId: 'project-1', revision: 2 }) });
+  await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
+  expect(host.innerHTML).toContain('idea.created');
+  context.window.unmountFactory();
+  expect(source.close).toHaveBeenCalledOnce();
 });
 
 function sidebar() {

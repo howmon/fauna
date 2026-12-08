@@ -158,10 +158,11 @@ var mcpMgr = (function () {
         var oauthSt = _oauthStatus[s.id];
         var discoveredAuthUrl = oauthSt && oauthSt.authDiscovery && oauthSt.authDiscovery.authorizationEndpoint;
         var canDeviceSignIn = oauthSt && oauthSt.authDiscovery && oauthSt.authDiscovery.deviceAuthorizationEndpoint;
+        var canBrowserSignIn = oauthSt && oauthSt.authDiscovery && oauthSt.authDiscovery.registrationEndpoint && oauthSt.authDiscovery.tokenEndpoint && discoveredAuthUrl;
         var signInUrl = s.oauthAuthUrl || discoveredAuthUrl || '';
         oauthBadge = oauthSt && oauthSt.authorized
           ? '<span class="mcp-oauth-badge authorized" title="Authorized">✓ Auth</span>'
-          : (canDeviceSignIn
+          : (canDeviceSignIn || canBrowserSignIn
             ? '<span class="mcp-oauth-badge unauthorized" title="Not authorized — click to sign in" ' +
               'onclick="mcpMgr.openAuthModal(\'' + s.id + '\')" ' +
               'style="cursor:pointer">Sign in</span>'
@@ -439,8 +440,7 @@ var mcpMgr = (function () {
     if (!server) return;
 
     // Close any existing modal
-    var existing = document.getElementById('mcp-auth-modal');
-    if (existing) existing.remove();
+    closeAuthModal();
 
     var modal = document.createElement('div');
     modal.id = 'mcp-auth-modal';
@@ -451,7 +451,7 @@ var mcpMgr = (function () {
           '<div class="mcp-auth-modal-title"><i class="ti ti-login-2"></i> Authenticate — ' + _esc(server.name) + '</div>' +
           '<button class="mcp-auth-modal-close" onclick="mcpMgr.closeAuthModal()"><i class="ti ti-x"></i></button>' +
         '</div>' +
-        '<div class="mcp-auth-modal-hint">Preparing Microsoft sign-in&hellip;</div>' +
+        '<div class="mcp-auth-modal-hint">Preparing sign-in&hellip;</div>' +
         '<div id="mcp-auth-log" class="mcp-auth-log"></div>' +
         '<div class="mcp-auth-modal-footer">' +
           '<button class="mcp-auth-cancel-btn" onclick="mcpMgr.closeAuthModal()">Close</button>' +
@@ -532,7 +532,12 @@ var mcpMgr = (function () {
       var msg;
       try { msg = JSON.parse(evt.data); } catch (_) { return; }
 
-      if (msg.type === 'deviceCode') {
+      if (msg.type === 'authorizationUrl') {
+        appendLine('Complete sign-in in your browser: ' + msg.data.url, 'system');
+        if (hintEl) hintEl.textContent = 'Complete sign-in in your browser. This window closes automatically when done.';
+        _api('POST', '/api/open-url', { url: msg.data.url })
+          .catch(function (e) { appendLine('Could not open browser: ' + e.message + '. Use the sign-in link above.', 'err'); });
+      } else if (msg.type === 'deviceCode') {
         renderDeviceCard(msg.data.url, msg.data.code);
       } else if (msg.type === 'start') {
         appendLine(msg.data, 'system');
@@ -578,6 +583,12 @@ var mcpMgr = (function () {
   // ── OAuth ─────────────────────────────────────────────────────────────────
 
   function oauthSignIn(serverId, authUrl) {
+    var status = _oauthStatus[serverId];
+    var discovery = status && status.authDiscovery;
+    if (discovery && discovery.authorizationEndpoint) {
+      openAuthModal(serverId);
+      return;
+    }
     // Open auth URL in system browser; user must manually paste token back.
     // A full OAuth callback server would need a redirect_uri registered with
     // the provider — for now open the URL and show a paste dialog.
@@ -669,7 +680,7 @@ var mcpMgr = (function () {
     } catch (e) {
       await loadServers();
       if (e.authRequired) {
-        if (e.authDiscovery && e.authDiscovery.deviceAuthorizationEndpoint) {
+        if (e.authDiscovery && (e.authDiscovery.deviceAuthorizationEndpoint || e.authDiscovery.authorizationEndpoint)) {
           openAuthModal(id);
           return;
         }

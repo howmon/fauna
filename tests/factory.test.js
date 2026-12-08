@@ -240,6 +240,18 @@ describe('Factory lifecycle', () => {
     expect(f.git.remoteHead).toHaveBeenCalled();
     expect(f.manager.get('p').usage.tokens).toBe(400);
   });
+  it('bounds and compacts evidence before idea synthesis and grading', async () => {
+    const f = fixture();
+    f.runtime.fetch.mockImplementation(async url => ({ url, title: 'Source', content: 'x'.repeat(5000) }));
+    await f.manager.configure('p', settings, 0);
+    await f.manager.research('p');
+    const ideas = f.runtime.call.mock.calls.find(([request]) => request.role === 'ideas')[0];
+    const gradeRequest = f.runtime.call.mock.calls.find(([request]) => request.role === 'grade')[0];
+    expect(ideas.input.sources.length).toBeLessThanOrEqual(18);
+    expect(ideas.input.sources.every(source => source.content.length <= 1200)).toBe(true);
+    expect(gradeRequest.input.idea.sources.every(source => source.content.length <= 800)).toBe(true);
+    expect(gradeRequest.input.idea.evidenceIds.length).toBeLessThanOrEqual(5);
+  });
   it('returns pending alignment items to Kanban and tests the repaired feature again', async () => {
     const f = fixture();
     await selected(f);
@@ -347,6 +359,20 @@ describe('Factory lifecycle', () => {
       status: 'selected', gradingAttempts: 0, gradingRetryAt: null, error: null,
     });
     expect(f.manager.get('p').features[0].state).toBe('queued');
+  });
+  it('does not automatically retry grading that was blocked by the daily token budget', async () => {
+    const f = fixture();
+    await f.manager.configure('p', settings, 0);
+    await f.manager.research('p');
+    const revision = f.manager.get('p').revision;
+    await f.manager.configure('p', { dailyTokens: 1000, maxCallTokens: 1000 }, revision);
+    await expect(f.manager.regrade('p', f.manager.get('p').ideas[0].id)).rejects.toThrow(/budget exhausted/);
+    const blocked = f.manager.get('p').ideas[0];
+    expect(blocked).toMatchObject({ status: 'grading_blocked', gradingRetryAt: null });
+    const callsBefore = f.runtime.call.mock.calls.length;
+    f.advance(24 * 3600000);
+    await f.manager.tick();
+    expect(f.runtime.call).toHaveBeenCalledTimes(callsBefore);
   });
   it('holds a missing grader and pauses repeated failing repairs without marking success', async () => {
     const f = fixture();
