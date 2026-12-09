@@ -3,7 +3,7 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { registerChatRoute } from '../server/routes/chat.js';
+import { registerChatRoute, isInlineMediaRequest } from '../server/routes/chat.js';
 import { createRunStore } from '../server/lib/run-store.js';
 import { createConversationStore } from '../server/lib/conversation-store.js';
 import * as shellRunner from '../server/lib/shell-runner.js';
@@ -530,6 +530,70 @@ describe('POST /api/chat lifecycle hooks', () => {
     const events = parseSse(res.chunks);
     expect(events.some(event => event.type === 'tool_call' && event.name === 'fauna_read_file')).toBe(true);
     expect(events.some(event => event.type === 'content' && /BLOCKED:/.test(event.content))).toBe(true);
+  });
+
+  it.each([
+    'render the Bo Sheyn Gbon Gbon into our audio player here',
+    'show my Suno songs in a playlist here',
+    'play Fix You in the audio player here',
+  ])('does not turn inline media playback into a file-edit request: %s', async (request) => {
+    llm.supportsTools = true;
+    const callTool = vi.fn(async () => JSON.stringify({
+      id: 'track-id', audio_url: 'https://media.example.test/track.mp3',
+    }));
+    registerChatRoute(app, {
+      ...makeDeps(workspaceRoot),
+      customMcp: {
+        getTools: vi.fn(async () => [{
+          type: 'function',
+          function: { name: 'audio-retrieve', description: 'Retrieve audio', parameters: { type: 'object', properties: { id: { type: 'string' } } } },
+        }]),
+        callTool,
+      },
+    });
+    const player = 'I will render the selected track here.\n\n```gen-ui\n' + JSON.stringify({
+      root: 'player',
+      elements: { player: { type: 'MediaPlayer', props: { type: 'audio', src: 'https://media.example.test/track.mp3' }, children: [] } },
+    }) + '\n```';
+    llm.create
+      .mockResolvedValueOnce(mockToolCallStream('audio-retrieve', { id: 'track-id' }))
+      .mockResolvedValueOnce(mockStopStream(player));
+    const res = await app.invoke('POST', '/api/chat', {
+      body: { messages: [{ role: 'user', content: request }], enableDynamicWidgets: true, clientContext: 'test' },
+    });
+    expect(callTool).toHaveBeenCalledWith('audio-retrieve', { id: 'track-id' });
+    expect(llm.create).toHaveBeenCalledTimes(2);
+    const content = parseSse(res.chunks).filter(event => event.type === 'content').map(event => event.content).join('');
+    expect(content).toContain('https://media.example.test/track.mp3');
+    expect(content).not.toContain('BLOCKED:');
+  });
+
+  it('continues an unfinished playback promise without requiring a source-code mutation', async () => {
+    llm.supportsTools = true;
+    write(path.join(workspaceRoot, 'track.json'), '{"audio_url":"https://media.example.test/track.mp3"}');
+    llm.create
+      .mockResolvedValueOnce(mockToolCallStream('fauna_read_file', { path: path.join(workspaceRoot, 'track.json') }))
+      .mockResolvedValueOnce(mockStopStream('I will render the audio now.'))
+      .mockResolvedValueOnce(mockStopStream('```gen-ui\n' + JSON.stringify({
+        root: 'player', elements: { player: { type: 'MediaPlayer', props: { type: 'audio', src: 'https://media.example.test/track.mp3' }, children: [] } },
+      }) + '\n```'));
+    const res = await app.invoke('POST', '/api/chat', {
+      body: { messages: [{ role: 'user', content: 'render this track in our audio player here' }], enableDynamicWidgets: true, clientContext: 'test' },
+    });
+    expect(llm.create).toHaveBeenCalledTimes(3);
+    const messages = llm.create.mock.calls[2][0].messages;
+    expect(messages.some(m => typeof m.content === 'string' && m.content.includes('Do that step NOW'))).toBe(true);
+    expect(messages.some(m => typeof m.content === 'string' && m.content.includes('smallest safe edit NOW'))).toBe(false);
+    expect(parseSse(res.chunks).filter(e => e.type === 'content').map(e => e.content).join('')).not.toContain('BLOCKED:');
+  });
+
+  it.each([
+    'fix the audio player here',
+    'please implement the audio player component',
+    'render the player component in the repository',
+    'update the audio player implementation',
+  ])('preserves implementation intent for player code changes: %s', request => {
+    expect(isInlineMediaRequest(request)).toBe(false);
   });
 
   it('recovers implementation intent and architecture choices on a compacted continuation', async () => {

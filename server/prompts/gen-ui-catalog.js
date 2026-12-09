@@ -177,6 +177,9 @@ Selection state is a snapshot of the chosen datum; updated chart data does not s
 ### Media rendering rules (CRITICAL)
 - If the user asks for movies, films, videos, songs, podcasts, episodes, trailers, a "watchlist", or "play X" — emit a **\`Playlist\`** gen-ui (or a single \`MediaPlayer\` for one item). NEVER render media as a \`Table\`, bulleted list of URLs, or raw markdown links.
 - For YouTube items, set \`src\` to the full \`https://www.youtube.com/watch?v=…\` URL (auto-embeds) and put the human title in \`title\`.
+- For audio/video, \`src\` MUST be the playable media URL returned by a tool (for example \`audio_url\`), not a provider's HTML song/share page. A Suno \`https://suno.com/song/<id>\` URL is NOT an audio stream. After library search/list, use the provider's advertised read-only audio retrieval tool (Suno: \`audio-retrieve\`, when available) for the selected track ID and use its returned playback URL verbatim. Never invent CDN URLs from IDs or artwork. Do not spend download credits or generate new audio just to play an existing track; ask first if a paid download is the only supported option.
+- If no playable URL is available, explain the missing source and offer a provider-page link via an \`open_url\` Button instead of emitting a broken player. If a signed playback URL expires, retrieve a fresh URL. Keep provider credentials in server-side tools; never embed access tokens or Authorization headers in gen-ui.
+- Rendering an existing track in the chat player is an inline response, not a request to edit application files.
 - For image galleries, use \`Playlist\` with \`type:"image"\` items, or a \`Carousel\` of \`Image\` children.
 - Keep prose (the intro sentence) BEFORE the gen-ui block, then the playlist as the final element.
 

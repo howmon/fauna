@@ -827,12 +827,50 @@ function _guiBuildMediaEl(src, type, opts) {
     iframe.setAttribute('frameborder', '0');
     return iframe;
   } else if (type === 'audio') {
+    var audioWrap = document.createElement('div');
     var audio = document.createElement('audio');
     audio.controls = true;
     audio.className = 'gui-player-audio';
-    if (src) audio.src = src;
     if (opts.autoplay) audio.autoplay = true;
-    return audio;
+    if (opts.onEnded) audio.addEventListener('ended', opts.onEnded);
+    var errorBox = document.createElement('div');
+    errorBox.className = 'gui-alert gui-alert-warning';
+    errorBox.setAttribute('role', 'status');
+    errorBox.hidden = true;
+    var errorText = document.createElement('p');
+    var resolveBtn = document.createElement('button');
+    resolveBtn.type = 'button';
+    resolveBtn.className = 'gui-btn';
+    resolveBtn.textContent = 'Find playable audio';
+    resolveBtn.addEventListener('click', function() {
+      _genUiDispatch('send_prompt', {
+        text: 'Retrieve a fresh playable audio URL for ' + (opts.alt || 'this track') +
+          ' using the connected provider\'s read-only retrieval tool, then render it in the audio player here. ' +
+          'Do not invent a CDN URL or use a paid download without asking. Original source: ' + src
+      });
+    });
+    errorBox.appendChild(errorText);
+    errorBox.appendChild(resolveBtn);
+    function showAudioError(message) {
+      errorText.textContent = message;
+      errorBox.hidden = false;
+    }
+    audio.addEventListener('error', function() {
+      showAudioError('Audio could not be loaded. The source may have expired, require sign-in, or not be a playable audio file.');
+    });
+    audio.addEventListener('loadedmetadata', function() { errorBox.hidden = true; });
+    if (/^https?:\/\/(?:www\.)?suno\.com\/song(?:\/|[?#]|$)/i.test(src || '')) {
+      audio.hidden = true;
+      showAudioError('This is a Suno song page, not an audio stream. Retrieve the track\'s playable audio URL to play it here.');
+    } else if (src) {
+      audio.src = src;
+    } else {
+      audio.hidden = true;
+      showAudioError('No playable audio URL was provided.');
+    }
+    audioWrap.appendChild(audio);
+    audioWrap.appendChild(errorBox);
+    return audioWrap;
   } else if (type === 'image') {
     var img = document.createElement('img');
     img.className = 'gui-player-image';
@@ -3364,6 +3402,7 @@ Selection state is a snapshot; updated data does not silently select a different
 \`\`\`
 
 ### Media type auto-detection (Playlist / MediaPlayer)
+- Audio/video \`src\` must be a tool-returned playable media URL, never an HTML song/share page. For Suno, retrieve the selected track's playback URL with the advertised read-only \`audio-retrieve\` tool after library search; \`https://suno.com/song/<id>\` is not audio. Never invent CDN URLs or spend download credits without approval. If playback is unavailable, explain why and offer an \`open_url\` Button to the provider page instead.
 - YouTube URL → \`youtube\` (embedded iframe, thumbnail auto-fetched)
 - \`.mp3 .wav .ogg .aac .m4a .flac\` → \`audio\`
 - \`.png .jpg .jpeg .gif .webp .svg\` → \`image\`

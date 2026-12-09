@@ -57,7 +57,7 @@ describe('chat.js result-guarantee guards', () => {
 
   it('write-intent regex covers rewrite/rebuild/regenerate/generate/scaffold/produce/draft', () => {
     // Extract the exact regex source for _writeIntentTurn and construct it.
-    const m = chatSource.match(/const\s+_writeIntentTurn\s*=\s*(\/[^\n]+\/i)\.test\(/);
+    const m = chatSource.match(/const\s+_writeIntentTurn\s*=\s*!_inlineMediaTurn\s*&&\s*(\/[^\n]+\/i)\.test\(/);
     expect(m, 'could not locate _writeIntentTurn regex').toBeTruthy();
     // eslint-disable-next-line no-new-func
     const re = new Function('return ' + m[1])();

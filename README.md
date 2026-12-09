@@ -109,6 +109,8 @@ Board runs check the account's live model availability before starting. They use
 
 HTTP MCP sign-in discovers provider OAuth metadata and supports device codes or browser authorization with dynamic public-client registration, PKCE, and an automatic loopback callback. Providers such as Suno work without token pasting. Browser sign-in requires HTTPS OAuth endpoints and a browser on the same machine; CIMD-only and pre-registered-client providers are not yet supported automatically.
 
+**Inline audio** — Ask Fauna to play an existing track in chat without triggering application-code edits. Playback requires the provider's actual audio URL, not a song/share webpage. Fauna is instructed to retrieve that URL through read-only provider tools without guessing CDN paths or spending download credits. The player explains missing or failed sources and offers **Find playable audio** to request a fresh URL.
+
 **Cloud sync** — Cross-device project / conversation / memory sync with login, encrypted vault, lock / unlock, push / pull, backfill, change-password, live event stream.
 
 **PCB / Circuit lab** — Beyond the inline circuit widget: schematic renderer, footprints, graph model, design-rule checks, SPICE simulation, symbol library, and harness adapter ([lib/circuit-*.js](lib)).

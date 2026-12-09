@@ -79,6 +79,15 @@ import { detectAutoVerifyCommand, resolveBrowserExtensionRoot, resolveVerificati
 import { buildTaskRequirements, TASK_FIDELITY_RULES } from '../lib/task-requirements.js';
 import { isUiChange, passedBrowserVerification } from '../../lib/browser-verification.js';
 
+export function isInlineMediaRequest(text) {
+  const request = String(text || '').trim();
+  if (/^(?:(?:please|can you|could you|would you)\s+)?(?:fix|implement|repair|patch|update|change|modify|edit|refactor|build|create)\b/i.test(request)
+    || /\b(?:source code|codebase|repository|implementation|component)\b/i.test(request)) return false;
+  return /\b(?:play|listen|render|show|display|embed)\b/i.test(request)
+    && /\b(?:audio|music|song|songs|track|tracks|playlist|podcast|video|media)\b/i.test(request)
+    && /\b(?:here|chat|player|playlist)\b/i.test(request);
+}
+
 // ── Tool-driven Decision Prompt bridge ────────────────────────────────────
 // Any tool (self-tool, agent tool, MCP tool) can pause the agent and
 // surface the Decision Prompt UI by returning a JSON payload shaped:
@@ -2511,7 +2520,8 @@ export function registerChatRoute(app, {
       // so the inspection-only and declared-work-without-mutation guards catch build-artifact
       // requests like "rewrite as a 30-page docx" that used to slip past the original verb list
       // (transcript: fauna-30-Page-Strategy-Report-Rewrite).
-      const _writeIntentTurn = /\b(?:fix|fixes|fixed|implement|(?:finish|complete)\s+(?:[\w-]+\s+){0,8}implementation|resolve|repair|patch|update|change|modify|edit|write|create|add|remove|delete|hide|replace|refactor|migrate|install|extract|port|integrate|copy|move|bring|build\s+out|make\s+(?:all|the|this)|proceed|rewrite|rebuild|regenerate|generate|scaffold|produce|draft|assemble|compose|render(?:\s+out)?)\b/i.test(
+      const _inlineMediaTurn = isInlineMediaRequest(_lastUserQuery);
+      const _writeIntentTurn = !_inlineMediaTurn && /\b(?:fix|fixes|fixed|implement|(?:finish|complete)\s+(?:[\w-]+\s+){0,8}implementation|resolve|repair|patch|update|change|modify|edit|write|create|add|remove|delete|hide|replace|refactor|migrate|install|extract|port|integrate|copy|move|bring|build\s+out|make\s+(?:all|the|this)|proceed|rewrite|rebuild|regenerate|generate|scaffold|produce|draft|assemble|compose|render(?:\s+out)?)\b/i.test(
         (!isolateContext && !isDelegation ? taskRequirements.intent : _lastUserQuery) || '',
       );
       let uiChangeDetected = (_writeIntentTurn || autonomousMode) && isUiChange(_lastUserQuery);
@@ -3980,7 +3990,7 @@ export function registerChatRoute(app, {
             allMessages.push({ role: 'assistant', content: assistantText });
             allMessages.push({ role: 'user', content: '[System: Do not offer and wait. Execute the action you just described now using the appropriate tools.]' });
             // keep continueLoop = true
-          } else if (toolCallCount > 0 && assistantText.trim() && halfStopNudgeCount < MAX_HALF_STOP_NUDGES && endsWithForwardPromise(assistantText) && !(!mutatingToolUsed && DECLARED_WORK_RE.test(assistantText)) && !/^\s*(?:BLOCKED|NEEDS-INPUT)\s*:/i.test(assistantText)) {
+          } else if (toolCallCount > 0 && assistantText.trim() && halfStopNudgeCount < MAX_HALF_STOP_NUDGES && endsWithForwardPromise(assistantText) && !(!mutatingToolUsed && !_inlineMediaTurn && DECLARED_WORK_RE.test(assistantText)) && !/^\s*(?:BLOCKED|NEEDS-INPUT)\s*:/i.test(assistantText)) {
             // Forward-promise stop: model said "I'll do X" / "Let me try Y" but never
             // actually called the tool. Nudge it to execute that promised step now.
             // Skip when the text is a mutation-artifact declaration AND no mutation
@@ -3994,6 +4004,7 @@ export function registerChatRoute(app, {
             // keep continueLoop = true
           } else if (
             !declaredWorkNudgeFired &&
+            !_inlineMediaTurn &&
             !mutatingToolUsed &&
             assistantText.trim() &&
             !/^\s*(?:BLOCKED|NEEDS-INPUT)\s*:/i.test(assistantText) &&
