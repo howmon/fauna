@@ -109,10 +109,7 @@ function renderStorePanel() {
   if (!panel) return;
 
   var embeddedInSettings = !!panel.closest('#settings-panel');
-  // The Agents page is a full app page with its own title strip + rail, so the
-  // floating close button is redundant there (and looks out of place).
-  var inPluginsPage = panel.classList.contains('plugins-app-panel') || !!panel.closest('#plugins-page-mount');
-  var hideClose = embeddedInSettings || inPluginsPage;
+  var hideClose = embeddedInSettings;
   var isReviewer = storeState.account && ['superadmin','admin','reviewer'].indexOf(storeState.account.role) !== -1;
 
   var headerHtml =

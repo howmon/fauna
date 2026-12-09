@@ -1,0 +1,252 @@
+import fs from 'node:fs';
+import vm from 'node:vm';
+import { describe, expect, it, vi } from 'vitest';
+
+const read = file => fs.readFileSync(new URL('../' + file, import.meta.url), 'utf8');
+const index = read('public/index.html');
+const artifacts = read('public/js/artifacts.js');
+const ui = read('public/js/ui.js');
+const store = read('public/js/agent-store.js');
+const runs = read('public/js/runs.js');
+const projects = read('public/js/projects.js');
+const features = read('public/js/features.js');
+
+function node(id, page) {
+  const classes = new Set();
+  return {
+    id, dataset: { page }, style: {}, children: [],
+    classList: {
+      add: (...names) => names.forEach(name => classes.add(name)),
+      remove: (...names) => names.forEach(name => classes.delete(name)),
+      contains: name => classes.has(name),
+      toggle(name, active) {
+        if (active) classes.add(name);
+        else classes.delete(name);
+      },
+    },
+    addEventListener: vi.fn(),
+    setAttribute: vi.fn(),
+    appendChild(child) {
+      if (child.parentNode) child.parentNode.children = child.parentNode.children.filter(item => item !== child);
+      child.parentNode = this;
+      this.children.push(child);
+    },
+  };
+}
+
+function runtime() {
+  const nodes = new Map([
+    'settings-panel', 'settings-content-col', 'settings-scroll', 'app-page', 'app-page-body', 'topbar-title', 'agent-store-panel',
+  ].map(id => [id, node(id)]));
+  const pages = ['general', 'plugins', 'mcp', 'developer'].map(page => node('page-' + page, page));
+  const buttons = pages.map(page => node('button-' + page.dataset.page, page.dataset.page));
+  const developerTabs = ['runs', 'dev-servers', 'health'].map(tab => {
+    const button = node('tab-' + tab);
+    button.dataset.developerTab = tab;
+    button.classList.toggle('active', tab === 'dev-servers');
+    return button;
+  });
+  const developerPanels = developerTabs.map(button => {
+    const panel = node('developer-' + button.dataset.developerTab);
+    panel.dataset.developerPanel = button.dataset.developerTab;
+    panel.hidden = button.dataset.developerTab !== 'dev-servers';
+    nodes.set(panel.id, panel);
+    return panel;
+  });
+  pages.forEach(page => nodes.get('settings-content-col').appendChild(page));
+  pages[1].appendChild(nodes.get('agent-store-panel'));
+  nodes.get('settings-panel').appendChild(nodes.get('settings-content-col'));
+  const context = {
+    window: {}, settingsOpen: false,
+    document: {
+      getElementById: id => nodes.get(id),
+      querySelector(selector) {
+        if (selector === '#settings-content-col .settings-scroll') return nodes.get('settings-scroll');
+        if (selector === '#settings-panel [data-developer-tab].active') return developerTabs.find(tab => tab.classList.contains('active'));
+        const collection = selector.includes('.settings-page[') ? pages : buttons;
+        return collection.find(item => selector.includes('data-page="' + item.dataset.page + '"'));
+      },
+      querySelectorAll(selector) {
+        if (selector.endsWith('.settings-page')) return pages;
+        if (selector.endsWith('[data-developer-tab]')) return developerTabs;
+        if (selector.endsWith('[data-developer-panel]')) return developerPanels;
+        return buttons;
+      },
+    },
+    setAppRailActive: vi.fn(),
+    loadSettingsState: vi.fn(),
+    renderRailFeaturesPage: vi.fn(),
+    renderPresetPicker: vi.fn(),
+    renderBackgroundModeToggle: vi.fn(),
+    renderFontPicker: vi.fn(),
+    renderChromaSlider: vi.fn(),
+    setInterval: vi.fn(setInterval),
+    clearInterval: vi.fn(clearInterval),
+    mcpMgr: { load: vi.fn() },
+    mcpBuiltinInit: vi.fn(() => { context.window._mcpBuiltinInterval = 17; }),
+    storeState: { open: false, view: 'browse', browseTab: 'store' },
+    renderStorePanel: vi.fn(),
+    loadStoreCategories: vi.fn(),
+    searchStoreAgents: vi.fn(),
+    loadUnreadCount: vi.fn(),
+    refreshStoreAccount: vi.fn(),
+    checkStoreSSOSection: vi.fn(),
+    closeTasksPanelPage: vi.fn(),
+    closeBoardPanelPage: vi.fn(),
+    renderRunsPage: vi.fn(),
+    renderHealthPage: vi.fn(),
+    renderDevServersPage: vi.fn(),
+    _renderDevServersList: vi.fn(),
+    _hookSettingsPageLoad: vi.fn(),
+  };
+  context._openAppPage = vi.fn((page, title) => {
+    context.window.__faunaCurrentPage = page;
+    nodes.get('app-page').dataset.page = page;
+    nodes.get('app-page').style.display = 'block';
+    nodes.get('topbar-title').textContent = title;
+    return nodes.get('app-page-body');
+  });
+  context.window = context;
+  vm.createContext(context);
+  vm.runInContext(index.slice(index.indexOf('  function openMcpServersPage()'), index.indexOf('  function mcpBuiltinInit()')), context);
+  vm.runInContext(artifacts.slice(artifacts.indexOf('function openPluginsPage('), artifacts.indexOf('function openHealthPage()')), context);
+  vm.runInContext(artifacts.slice(artifacts.indexOf('function openHealthPage()'), artifacts.indexOf('async function renderHealthPage()')), context);
+  vm.runInContext(artifacts.slice(artifacts.indexOf('function _closeReusableAppPages('), artifacts.indexOf('function _parkReusableAppPanels()')), context);
+  vm.runInContext(ui.slice(ui.indexOf('function closeSettingsPanelPage()'), ui.indexOf('window.closeSettingsPanelPage =')), context);
+  vm.runInContext(store.slice(store.indexOf('function openAgentStore()'), store.indexOf('function closeAgentStore()')), context);
+  vm.runInContext(runs.slice(0, runs.indexOf('async function renderRunsPage(')), context);
+  vm.runInContext(projects.match(/function openPortsDashboard\(\) \{[\s\S]*?\n\}/)[0], context);
+  vm.runInContext(projects.match(/function _applyDevServerSnapshot\(servers\) \{[\s\S]*?\n\}/)[0], context);
+  return { context, nodes, pages, buttons, developerTabs, developerPanels };
+}
+
+describe('Settings integration navigation', () => {
+  it('initializes appearance and feature controls when opening or returning to General', () => {
+    const { context, pages, buttons } = runtime();
+    const renderers = [
+      context.renderRailFeaturesPage, context.renderPresetPicker, context.renderBackgroundModeToggle,
+      context.renderFontPicker, context.renderChromaSlider,
+    ];
+    context.openSettingsPage('general');
+    renderers.forEach(render => expect(render).toHaveBeenCalledOnce());
+    expect(pages[0].classList.contains('active')).toBe(true);
+    expect(buttons[0].classList.contains('active')).toBe(true);
+    context.switchSettingsPage('plugins', buttons[1]);
+    context.switchSettingsPage('general', buttons[0]);
+    renderers.forEach(render => expect(render).toHaveBeenCalledTimes(2));
+  });
+
+  it('opens MCP in Settings and stops status polling when changing settings pages', () => {
+    const { context, nodes, pages, buttons } = runtime();
+    nodes.get('settings-scroll').scrollTop = 250;
+    context.openMcpServersPage();
+    expect(nodes.get('settings-scroll').scrollTop).toBe(0);
+    expect(context._openAppPage).toHaveBeenCalledWith('settings', 'Settings');
+    expect(nodes.get('settings-panel').parentNode.id).toBe('app-page-body');
+    expect(pages[2].parentNode.id).toBe('settings-content-col');
+    expect(pages[2].classList.contains('active')).toBe(true);
+    expect(buttons[2].classList.contains('active')).toBe(true);
+    expect(context.setAppRailActive).toHaveBeenLastCalledWith('settings');
+    expect(context.mcpMgr.load).toHaveBeenCalledOnce();
+    expect(context.mcpBuiltinInit).toHaveBeenCalledOnce();
+    context.switchSettingsPage('general', buttons[0]);
+    expect(context.clearInterval).toHaveBeenCalledWith(17);
+    expect(context.window._mcpBuiltinInterval).toBeNull();
+    expect(pages[2].classList.contains('active')).toBe(false);
+    expect(pages[0].classList.contains('active')).toBe(true);
+  });
+
+  it('keeps Agents and the Agent Store mounted in Settings for existing entry points', () => {
+    const { context, nodes, pages, buttons } = runtime();
+    nodes.get('settings-scroll').scrollTop = 250;
+    const panel = context.openPluginsPage();
+    expect(nodes.get('settings-scroll').scrollTop).toBe(0);
+    expect(panel).toBe(nodes.get('agent-store-panel'));
+    expect(panel.parentNode).toBe(pages[1]);
+    expect(context._openAppPage).toHaveBeenCalledWith('settings', 'Settings');
+    expect(pages[1].classList.contains('active')).toBe(true);
+    expect(buttons[1].classList.contains('active')).toBe(true);
+    expect(nodes.get('settings-content-col').classList.contains('plugins-active')).toBe(true);
+    expect(context.renderStorePanel).toHaveBeenCalledOnce();
+    expect(context.storeState.open).toBe(true);
+    context.renderStorePanel.mockClear();
+    context.openAgentStore();
+    expect(context.renderStorePanel).toHaveBeenCalledOnce();
+    expect(context.storeState.browseTab).toBe('myagents');
+    expect(panel.parentNode).toBe(pages[1]);
+    context.switchSettingsPage('general', buttons[0]);
+    expect(context.storeState.open).toBe(false);
+    expect(nodes.get('settings-content-col').classList.contains('plugins-active')).toBe(false);
+  });
+
+  it('cleans up MCP polling and Agent Store visibility when leaving Settings', () => {
+    const { context, nodes } = runtime();
+    context.openMcpServersPage();
+    context._closeReusableAppPages('home');
+    expect(context.clearInterval).toHaveBeenCalledWith(17);
+    expect(context.window._mcpBuiltinInterval).toBeNull();
+    expect(context.settingsOpen).toBe(false);
+    expect(nodes.get('settings-panel').classList.contains('open')).toBe(false);
+    context.openPluginsPage();
+    expect(context.storeState.open).toBe(true);
+    context._closeReusableAppPages('conversations');
+    expect(context.storeState.open).toBe(false);
+  });
+
+  it('routes existing developer entry points into their matching Settings views and cleans up run polling', () => {
+    vi.useFakeTimers();
+    try {
+      const { context, pages, buttons, developerTabs, developerPanels } = runtime();
+      vm.runInContext(features.slice(features.indexOf('// Hook into the existing switchSettingsPage function'), features.indexOf('// ── Self-tool event handlers')), context);
+      vi.advanceTimersByTime(100);
+      context.openRunsPage();
+      expect(context._openAppPage).toHaveBeenLastCalledWith('settings', 'Settings');
+      expect(pages[3].classList.contains('active')).toBe(true);
+      expect(buttons[3].classList.contains('active')).toBe(true);
+      expect(developerPanels.map(panel => panel.hidden)).toEqual([false, true, true]);
+      expect(developerTabs[0].setAttribute).toHaveBeenLastCalledWith('aria-pressed', 'true');
+      expect(context.renderRunsPage).toHaveBeenCalledOnce();
+      vi.advanceTimersByTime(3000);
+      expect(context.renderRunsPage).toHaveBeenLastCalledWith(true);
+      context.openHealthPage();
+      expect(developerPanels.map(panel => panel.hidden)).toEqual([true, true, false]);
+      expect(context.renderHealthPage).toHaveBeenCalledOnce();
+      expect(context._runsRefreshTimer).toBeNull();
+      vi.advanceTimersByTime(3000);
+      expect(context.renderRunsPage).toHaveBeenCalledTimes(2);
+      context.openPortsDashboard();
+      expect(developerPanels.map(panel => panel.hidden)).toEqual([true, false, true]);
+      expect(context.renderDevServersPage).toHaveBeenCalledOnce();
+      context.openRunsPage();
+      context.switchSettingsPage('general', buttons[0]);
+      expect(context._runsRefreshTimer).toBeNull();
+      expect(vi.getTimerCount()).toBe(0);
+      context.openRunsPage();
+      context.window.__faunaCurrentPage = '';
+      vi.advanceTimersByTime(3000);
+      expect(context._runsRefreshTimer).toBeNull();
+      expect(vi.getTimerCount()).toBe(0);
+      context.openRunsPage();
+      context._closeReusableAppPages('home');
+      expect(context._runsRefreshTimer).toBeNull();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps developer server snapshots live only while the server view is visible', () => {
+    const { context, buttons } = runtime();
+    const servers = [{ status: 'running' }];
+    context.openPortsDashboard();
+    context._applyDevServerSnapshot(servers);
+    expect(context._renderDevServersList).toHaveBeenCalledWith(servers);
+    context._renderDevServersList.mockClear();
+    context.openHealthPage();
+    context._applyDevServerSnapshot(servers);
+    expect(context._renderDevServersList).not.toHaveBeenCalled();
+    context.switchSettingsPage('general', buttons[0]);
+    context._applyDevServerSnapshot(servers);
+    expect(context._renderDevServersList).not.toHaveBeenCalled();
+  });
+});

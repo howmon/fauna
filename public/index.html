@@ -84,11 +84,7 @@
       <button class="app-rail-btn" data-rail-page="tests" onclick="openTestsPage()" title="Tests" aria-label="Tests"><i class="ti ti-flask"></i></button>
       <button class="app-rail-btn" data-rail-page="automations" onclick="toggleTasksPanel()" title="Automations" aria-label="Automations"><i class="ti ti-bolt"></i></button>
       <button class="app-rail-btn" data-rail-page="board" onclick="toggleBoardPanel()" title="Board" aria-label="Board"><i class="ti ti-layout-kanban"></i></button>
-      <button class="app-rail-btn" data-rail-page="plugins" onclick="openPluginsPage()" title="Agents" aria-label="Agents"><i class="ti ti-robot"></i></button>
       <button class="app-rail-btn" data-rail-page="prompt-studio" onclick="openPromptStudioPage()" title="Prompt Studio" aria-label="Prompt Studio"><i class="ti ti-braces"></i></button>
-      <button class="app-rail-btn" data-rail-page="mcp" onclick="openMcpServersPage()" title="MCP Servers" aria-label="MCP Servers"><i class="ti ti-plug"></i></button>
-      <button class="app-rail-btn" data-rail-page="health" onclick="openHealthPage()" title="Health" aria-label="Health"><i class="ti ti-activity-heartbeat"></i></button>
-      <button class="app-rail-btn" data-rail-page="runs" onclick="openRunsPage()" title="Runs" aria-label="Runs"><i class="ti ti-timeline-event"></i></button>
       <button class="app-rail-btn" data-rail-page="recordings" onclick="openRecordingsPage()" title="Recordings" aria-label="Recordings"><i class="ti ti-player-record"></i></button>
       <button class="app-rail-btn app-rail-overflow-btn" id="app-rail-overflow-btn" onclick="toggleAppRailOverflow(event)" title="More" aria-label="More" aria-haspopup="true" style="display:none"><i class="ti ti-dots"></i></button>
     </div>
@@ -697,12 +693,6 @@
       <button class="settings-nav-item active" data-page="general" onclick="switchSettingsPage('general',this)">
         <i class="ti ti-adjustments"></i> General
       </button>
-      <button class="settings-nav-item" data-page="appearance" onclick="switchSettingsPage('appearance',this)">
-        <i class="ti ti-palette"></i> Appearance
-      </button>
-      <button class="settings-nav-item" data-page="features" onclick="switchSettingsPage('features',this)">
-        <i class="ti ti-layout-sidebar"></i> Features
-      </button>
       <button class="settings-nav-item" data-page="auth" onclick="switchSettingsPage('auth',this)">
         <i class="ti ti-key"></i> Authentication
       </button>
@@ -717,6 +707,12 @@
       </button>
       <button class="settings-nav-item" data-page="playbook" onclick="switchSettingsPage('playbook',this)">
         <i class="ti ti-notebook"></i> Playbook
+      </button>
+      <button class="settings-nav-item" data-page="plugins" onclick="switchSettingsPage('plugins',this)">
+        <i class="ti ti-robot"></i> Agents
+      </button>
+      <button class="settings-nav-item" data-page="mcp" onclick="switchSettingsPage('mcp',this)">
+        <i class="ti ti-plug"></i> MCP Servers
       </button>
       <button class="settings-nav-item" data-page="browser" onclick="switchSettingsPage('browser',this)">
         <i class="ti ti-world-www"></i> Browser use
@@ -736,8 +732,8 @@
       <button class="settings-nav-item" data-page="permissions" onclick="switchSettingsPage('permissions',this)">
         <i class="ti ti-shield-lock"></i> Permissions
       </button>
-      <button class="settings-nav-item" data-page="dev-servers" onclick="switchSettingsPage('dev-servers',this);renderDevServersPage()">
-        <i class="ti ti-server"></i> Dev Servers <span id="settings-dev-servers-count" class="topbar-menu-badge" style="display:none;margin-left:auto">0</span>
+      <button class="settings-nav-item" data-page="developer" onclick="switchSettingsPage('developer',this)">
+        <i class="ti ti-code"></i> Developer tools <span id="settings-dev-servers-count" class="topbar-menu-badge" style="display:none;margin-left:auto">0</span>
       </button>
       <button class="settings-nav-item" data-page="help" onclick="switchSettingsPage('help',this)">
         <i class="ti ti-help-circle"></i> Help &amp; Reference
@@ -860,10 +856,6 @@
         Adds an &quot;Export conversation&quot; action (topbar menu + per-conv download icon) that saves the full transcript, tool calls, settings, and recent debug log as a JSON file for troubleshooting.
       </div>
     </div>
-  </div>
-
-  <!-- ── Appearance ─────────────────────────────────────────────── -->
-  <div class="settings-page" data-page="appearance">
     <div class="settings-page-title">Appearance</div>
     <div class="settings-section">
       <div class="settings-section-title">Color theme</div>
@@ -900,10 +892,6 @@
       </div>
       <div class="settings-hint">Switch between dark and light mode. Each color theme has both.</div>
     </div>
-  </div>
-
-  <!-- ── Features (rail navigation) ─────────────────────────────── -->
-  <div class="settings-page" data-page="features">
     <div class="settings-page-title">Features</div>
 
     <div class="settings-section">
@@ -1272,7 +1260,10 @@
 
   <!-- ── MCP Servers ────────────────────────────────────────────── -->
   <div class="settings-page" data-page="mcp" id="settings-page-mcp">
-    <div class="settings-page-title">MCP Servers</div>
+    <div class="settings-page-title">
+      <span>MCP Servers</span>
+      <button class="settings-row-btn" type="button" onclick="mcpMgr.showForm(null)"><i class="ti ti-plus"></i> Add server</button>
+    </div>
 
     <!-- ── Built-in Servers ────────────────────────────────────── -->
     <div class="settings-section">
@@ -1788,18 +1779,46 @@ Examples:
     </div>
   </div>
 
-  <!-- ── Dev Servers ─────────────────────────────────────────── -->
-  <div class="settings-page" data-page="dev-servers">
-    <div class="settings-page-title" style="display:flex;align-items:center;gap:10px">
-      <span>Dev Servers</span>
-      <button class="settings-row-btn" style="margin-left:auto;padding:4px 10px;font-size:11.5px" onclick="renderDevServersPage()"><i class="ti ti-refresh"></i> Refresh</button>
+  <!-- ── Developer tools ─────────────────────────────────────── -->
+  <div class="settings-page" data-page="developer">
+    <div class="settings-page-title">Developer tools</div>
+    <div class="auth-tabs" role="group" aria-label="Developer tools views">
+      <button type="button" class="auth-tab" data-developer-tab="runs" aria-pressed="false" aria-controls="developer-runs" onclick="switchDeveloperToolsTab('runs')">Runs</button>
+      <button type="button" class="auth-tab active" data-developer-tab="dev-servers" aria-pressed="true" aria-controls="developer-dev-servers" onclick="switchDeveloperToolsTab('dev-servers')">Dev Servers</button>
+      <button type="button" class="auth-tab" data-developer-tab="health" aria-pressed="false" aria-controls="developer-health" onclick="switchDeveloperToolsTab('health')">Health</button>
     </div>
-    <div class="settings-section">
-      <div class="settings-hint" style="margin-bottom:12px">Long-running dev/preview servers Fauna spawned via shell commands (npm run dev, vite, next dev, php -S, uvicorn, …). Manage them here so ports don’t pile up.</div>
-      <div id="dev-servers-list">
-        <div style="padding:24px;text-align:center;color:var(--fau-text-muted);font-size:13px">Loading…</div>
+    <section id="developer-runs" class="developer-panel" data-developer-panel="runs" aria-label="Runs" hidden>
+      <div class="settings-page-title">
+        <span>Runs</span>
+        <button class="settings-row-btn" type="button" onclick="renderRunsPage()"><i class="ti ti-refresh"></i> Refresh</button>
       </div>
-    </div>
+      <input id="runs-filter" class="runs-filter" type="search" placeholder="Filter runs" aria-label="Filter runs" oninput="renderRunsPage()">
+      <div id="runs-summary" class="runs-summary"></div>
+      <div class="runs-workspace">
+        <div id="runs-list" class="runs-list"></div>
+        <div id="run-trace" class="run-trace"><div class="runs-empty">Select a run to inspect its trace.</div></div>
+      </div>
+    </section>
+    <section id="developer-dev-servers" class="developer-panel" data-developer-panel="dev-servers" aria-label="Dev Servers">
+      <div class="settings-page-title">
+        <span>Dev Servers</span>
+        <button class="settings-row-btn" type="button" onclick="renderDevServersPage()"><i class="ti ti-refresh"></i> Refresh</button>
+      </div>
+      <div class="settings-section">
+        <div class="settings-hint" style="margin-bottom:12px">Long-running dev/preview servers Fauna spawned via shell commands (npm run dev, vite, next dev, php -S, uvicorn, …). Manage them here so ports don’t pile up.</div>
+        <div id="dev-servers-list">
+          <div style="padding:24px;text-align:center;color:var(--fau-text-muted);font-size:13px">Loading…</div>
+        </div>
+      </div>
+    </section>
+    <section id="developer-health" class="developer-panel" data-developer-panel="health" aria-label="Health" hidden>
+      <div class="settings-page-title">
+        <span>Health</span>
+        <button class="settings-row-btn" type="button" onclick="renderHealthPage()"><i class="ti ti-refresh"></i> Refresh</button>
+      </div>
+      <div class="settings-hint">Live capability checks for Fauna integrations, backends, and local tools.</div>
+      <div id="health-page-content" class="health-page-content"></div>
+    </section>
   </div>
 
   <!-- ── Permissions ───────────────────────────────────────────── -->
@@ -1826,54 +1845,31 @@ Examples:
     else openSettingsPage('general');
   }
 
-  function _parkMcpServersPage() {
-    var page = document.getElementById('settings-page-mcp');
-    if (!page || !page._mcpHome) return;
-    page.classList.remove('active', 'mcp-app-page-content');
-    var parent = page._mcpHome.parent || document.querySelector('#settings-content-col .settings-scroll');
-    if (!parent) return;
-    if (page._mcpHome.next && page._mcpHome.next.parentNode === parent) parent.insertBefore(page, page._mcpHome.next);
-    else parent.appendChild(page);
-  }
-
-  function _parkPluginsPage() {
-    var panel = document.getElementById('agent-store-panel');
-    if (!panel || !panel._pluginsHome) return;
-    var parent = panel._pluginsHome.parent || document.querySelector('.settings-plugin-shell');
-    if (!parent) return;
-    panel.classList.remove('plugins-app-panel');
-    if (panel._pluginsHome.next && panel._pluginsHome.next.parentNode === parent) parent.insertBefore(panel, panel._pluginsHome.next);
-    else parent.appendChild(panel);
-  }
-
   function openMcpServersPage() {
-    var body = typeof _openAppPage === 'function' ? _openAppPage('mcp', 'MCP Servers') : null;
-    var page = document.getElementById('settings-page-mcp');
-    if (!body || !page) return;
-    if (!page._mcpHome) page._mcpHome = { parent: page.parentNode, next: page.nextSibling };
-    body.innerHTML =
-      '<div class="mcp-page-shell">' +
-        '<div class="mcp-page-header">' +
-          '<div>' +
-            '<div class="home-kicker"><span></span>Tool protocol</div>' +
-            '<h1>MCP Servers</h1>' +
-            '<p>Manage built-in and custom Model Context Protocol servers available to Fauna.</p>' +
-          '</div>' +
-          '<button class="proj-action-btn" onclick="mcpMgr&&mcpMgr.showForm(null)"><i class="ti ti-plus"></i> Add server</button>' +
-        '</div>' +
-        '<div id="mcp-page-mount"></div>' +
-      '</div>';
-    var mount = document.getElementById('mcp-page-mount');
-    if (mount) mount.appendChild(page);
-    page.classList.add('active', 'mcp-app-page-content');
-    if (typeof setAppRailActive === 'function') setAppRailActive('mcp');
-    if (typeof mcpMgr !== 'undefined') mcpMgr.load();
-    if (typeof mcpBuiltinInit === 'function') mcpBuiltinInit();
+    openSettingsPage('mcp');
   }
 
-  function openSettingsPage(page) {
-    if (page === 'mcp') { openMcpServersPage(); return; }
-    if (page === 'plugins') { openPluginsPage(); return; }
+  function openDeveloperTools(tab) {
+    openSettingsPage('developer', { developerTab: tab });
+    return document.querySelector('#settings-panel .settings-page[data-page="developer"]');
+  }
+
+  function switchDeveloperToolsTab(tab) {
+    if (typeof stopRunsRefresh === 'function') stopRunsRefresh();
+    document.querySelectorAll('#settings-panel [data-developer-tab]').forEach(function(btn) {
+      var active = btn.dataset.developerTab === tab;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', String(active));
+    });
+    document.querySelectorAll('#settings-panel [data-developer-panel]').forEach(function(panel) {
+      panel.hidden = panel.dataset.developerPanel !== tab;
+    });
+    if (tab === 'runs' && typeof startRunsRefresh === 'function') startRunsRefresh();
+    if (tab === 'dev-servers' && typeof renderDevServersPage === 'function') renderDevServersPage();
+    if (tab === 'health' && typeof renderHealthPage === 'function') renderHealthPage();
+  }
+
+  function openSettingsPage(page, opts) {
     var panel = document.getElementById('settings-panel');
     if (panel && !panel._settingsPersistGuard) {
       panel._settingsPersistGuard = true;
@@ -1884,8 +1880,7 @@ Examples:
         window.__faunaSettingsInteractionUntil = Date.now() + 1200;
       }, true);
     }
-    var pageId = page === 'plugins' ? 'plugins' : 'settings';
-    var body = typeof _openAppPage === 'function' ? _openAppPage(pageId, page === 'plugins' ? 'Agents' : 'Settings') : null;
+    var body = typeof _openAppPage === 'function' ? _openAppPage('settings', 'Settings') : null;
     if (body && panel) {
       body.innerHTML = '';
       body.appendChild(panel);
@@ -1896,17 +1891,17 @@ Examples:
       if (typeof loadSettingsState === 'function') loadSettingsState();
     }
     var btn = document.querySelector('#settings-panel .settings-nav-item[data-page="' + page + '"]');
-    switchSettingsPage(page, btn);
+    switchSettingsPage(page, btn, opts);
   }
 
-  function switchSettingsPage(page, btn) {
-    if (typeof setAppRailActive === 'function') setAppRailActive(page === 'plugins' ? 'plugins' : 'settings');
+  function switchSettingsPage(page, btn, opts) {
+    if (typeof stopRunsRefresh === 'function') stopRunsRefresh();
+    if (typeof setAppRailActive === 'function') setAppRailActive('settings');
     var shellPage = document.getElementById('app-page');
-    if (shellPage && shellPage.style.display !== 'none' && (shellPage.dataset.page === 'settings' || shellPage.dataset.page === 'plugins')) {
-      shellPage.dataset.page = page === 'plugins' ? 'plugins' : 'settings';
+    if (shellPage && shellPage.style.display !== 'none' && shellPage.dataset.page === 'settings') {
       var titleEl = document.getElementById('topbar-title');
       if (titleEl) {
-        titleEl.textContent = page === 'plugins' ? 'Agents' : 'Settings';
+        titleEl.textContent = 'Settings';
         titleEl.title = titleEl.textContent;
       }
     }
@@ -1915,10 +1910,42 @@ Examples:
     });
     var contentCol = document.getElementById('settings-content-col');
     if (contentCol) contentCol.classList.toggle('plugins-active', page === 'plugins');
+    if (contentCol) contentCol.classList.toggle('developer-active', page === 'developer');
+    if (page === 'mcp' || page === 'plugins' || page === 'developer') {
+      var scroll = document.querySelector('#settings-content-col .settings-scroll');
+      if (scroll) scroll.scrollTop = 0;
+    }
     document.querySelectorAll('#settings-panel .settings-nav-item').forEach(function(b) {
       b.classList.remove('active');
     });
     if (btn) btn.classList.add('active');
+    if (window._mcpBuiltinInterval) {
+      clearInterval(window._mcpBuiltinInterval);
+      window._mcpBuiltinInterval = null;
+    }
+    if (typeof storeState !== 'undefined') storeState.open = page === 'plugins';
+    if (page === 'developer') {
+      var activeTab = document.querySelector('#settings-panel [data-developer-tab].active');
+      switchDeveloperToolsTab((opts && opts.developerTab) || (activeTab && activeTab.dataset.developerTab) || 'dev-servers');
+    }
+    if (page === 'mcp') {
+      if (typeof mcpMgr !== 'undefined') mcpMgr.load();
+      if (typeof mcpBuiltinInit === 'function') mcpBuiltinInit();
+    }
+    if (page === 'plugins') {
+      var storePanel = document.getElementById('agent-store-panel');
+      if (storePanel) {
+        storePanel.style.display = 'flex';
+        storePanel.classList.add('open');
+      }
+      if (!(opts && opts.skipStoreRender) && typeof renderStorePanel === 'function') {
+        renderStorePanel();
+        if (typeof loadStoreCategories === 'function') loadStoreCategories();
+        if (typeof searchStoreAgents === 'function') searchStoreAgents();
+        if (typeof loadUnreadCount === 'function') loadUnreadCount();
+        if (typeof refreshStoreAccount === 'function') refreshStoreAccount();
+      }
+    }
     if (page === 'account') {
       if (typeof renderStoreAccountSettings === 'function') renderStoreAccountSettings();
       if (typeof refreshStoreAccount === 'function') refreshStoreAccount().then(function() {
@@ -1937,17 +1964,15 @@ Examples:
     if (page === 'about') {
       _refreshFaunaUpdateStatus();
     }
-    if (page === 'features') {
+    if (page === 'general') {
       if (typeof renderRailFeaturesPage === 'function') renderRailFeaturesPage();
-    }
-    if (page === 'permissions') {
-      if (typeof refreshPermissions === 'function') refreshPermissions();
-    }
-    if (page === 'appearance') {
       if (typeof renderPresetPicker === 'function') renderPresetPicker();
       if (typeof renderBackgroundModeToggle === 'function') renderBackgroundModeToggle();
       if (typeof renderFontPicker === 'function') renderFontPicker();
       if (typeof renderChromaSlider === 'function') renderChromaSlider();
+    }
+    if (page === 'permissions') {
+      if (typeof refreshPermissions === 'function') refreshPermissions();
     }
     if (page === 'help') {
       // Move help content into the settings page on first open
@@ -3345,7 +3370,7 @@ Examples:
       <p>Agents are AI personas with custom system prompts, tools, and permissions. Type <strong>@agent-name</strong> in the input box to activate one. An autocomplete dropdown appears as you type.</p>
       <p>Once an agent is active, a badge appears in the top bar showing its name. Press <kbd>Esc</kbd> (with an empty input) to deactivate the current agent.</p>
       <h3 class="help-h3">Agent Store</h3>
-      <p>Open the Agent Store (<kbd>Ctrl/Cmd+Shift+P</kbd>) to browse, install, and manage agents from the registry. Installed agents appear as chips in the sidebar.</p>
+      <p>Open <strong>Settings → Agents</strong> or use <kbd>Ctrl/Cmd+Shift+P</kbd> to browse the Agent Store, install, and manage agents from the registry. Installed agents appear as chips in the sidebar.</p>
       <h3 class="help-h3">Create an agent from chat</h3>
       <p>Ask the AI to "create an agent for…" and it will emit a structured agent definition. An <strong>Open in Agent Builder</strong> card will appear in the response — click it to pre-fill the builder with the generated config.</p>
     </section>
@@ -3490,7 +3515,7 @@ Examples:
       <p>Two integration modes are available:</p>
       <dl class="help-dl">
         <dt>Figma MCP (recommended)</dt>
-        <dd>Connects via the Model Context Protocol. The AI gets live read and write access to your Figma file — components, layers, variables, and more. Enable it from the <strong>MCP Servers</strong> rail page by clicking the <strong>Figma MCP</strong> row (or from the top-bar + menu).</dd>
+        <dd>Connects via the Model Context Protocol. The AI gets live read and write access to your Figma file — components, layers, variables, and more. Enable it from <strong>Settings → MCP Servers</strong> by clicking the <strong>Figma MCP</strong> row (or from the top-bar + menu).</dd>
         <dt>FaunaMCP Plugin</dt>
         <dd>A Figma plugin bundled with this app that runs a local relay. The AI writes <code>figma-exec</code> blocks containing Figma Plugin API JavaScript; the plugin executes them inside Figma. Use <strong>Figma Plugin Setup</strong> (plug icon in sidebar) to install it.</dd>
       </dl>

@@ -6387,9 +6387,10 @@ function _applyDevServerSnapshot(servers) {
     settingsCnt.textContent = active.length;
     settingsCnt.style.display = active.length ? '' : 'none';
   }
-  // Re-render dev-servers page if open
-  var pageEl = document.querySelector('#settings-panel .settings-page[data-page="dev-servers"]');
-  if (pageEl && pageEl.classList.contains('active')) _renderDevServersList(servers);
+  // Re-render the developer tools server list while its view is visible.
+  var pageEl = document.querySelector('#settings-panel .settings-page[data-page="developer"]');
+  var serverPanel = document.getElementById('developer-dev-servers');
+  if (pageEl && pageEl.classList.contains('active') && serverPanel && !serverPanel.hidden) _renderDevServersList(servers);
   var widgetList = document.getElementById('dev-servers-widget-list');
   if (widgetList) _renderDevServersList(servers, widgetList);
 }
@@ -6586,16 +6587,8 @@ function _renderDevServersList(runs, hostOverride) {
 }
 
 // Backwards-compat alias — anything still calling openPortsDashboard() now
-// routes the user into Settings → Dev Servers.
+// routes the user into Settings → Developer tools → Dev Servers.
 function openPortsDashboard() {
-  if (typeof toggleSettings === 'function') {
-    var panel = document.getElementById('settings-panel');
-    if (panel && !panel.classList.contains('open')) toggleSettings();
-  }
-  if (typeof switchSettingsPage === 'function') {
-    var btn = document.querySelector('#settings-panel .settings-nav-item[data-page="dev-servers"]');
-    switchSettingsPage('dev-servers', btn);
-  }
-  renderDevServersPage();
+  openDeveloperTools('dev-servers');
 }
 

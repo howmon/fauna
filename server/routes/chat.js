@@ -2012,7 +2012,7 @@ export function registerChatRoute(app, {
           // would block the AI turn forever waiting for stdout to close.
           // Detach them, register with the global Dev Servers registry, and
           // return immediately so the AI can move on. The user manages the
-          // process from Settings → Dev Servers.
+          // process from Settings → Developer tools → Dev Servers.
           if (isDevServerCommand(command)) {
             const requestedPort = requestedDevServerPort(inspectedCommand);
             if (requestedPort && await isTcpPortListening(requestedPort)) {
@@ -2048,10 +2048,10 @@ export function registerChatRoute(app, {
             const verified = startup.status === 'running';
             const failed   = startup.status === 'exited' || startup.status === 'stopped';
             const note = verified
-              ? `Dev server is running${startup.port ? ` on port ${startup.port}` : ''}. Manage it from Settings → Dev Servers.`
+              ? `Dev server is running${startup.port ? ` on port ${startup.port}` : ''}. Manage it from Settings → Developer tools → Dev Servers.`
               : failed
                 ? `Dev server failed to start${startup.tail?.length ? ': ' + startup.tail.at(-1) : '.'}`
-                : 'Dev server launched but readiness not confirmed within 30 s — check Settings → Dev Servers for live status.';
+                : 'Dev server launched but readiness not confirmed within 30 s — check Settings → Developer tools → Dev Servers for live status.';
             try { send({ type: 'tool_output', output: note + '\n', stream: 'stdout' }); } catch (_) {}
             return JSON.stringify({
               ok: !failed,

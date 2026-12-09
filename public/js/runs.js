@@ -12,21 +12,24 @@ function _runDuration(run) {
 }
 
 function openRunsPage() {
-  var body = typeof _openAppPage === 'function' ? _openAppPage('runs', 'Runs') : null;
-  if (!body) return;
-  body.innerHTML = '<div class="runs-shell">' +
-    '<header class="runs-header"><div><div class="home-kicker"><span></span>Execution traces</div><h1>Runs</h1></div>' +
-    '<div class="runs-actions"><input id="runs-filter" class="runs-filter" type="search" placeholder="Filter runs" aria-label="Filter runs" oninput="renderRunsPage()">' +
-    '<button class="settings-row-btn" type="button" onclick="renderRunsPage()" title="Refresh"><i class="ti ti-refresh"></i> Refresh</button></div></header>' +
-    '<div id="runs-summary" class="runs-summary"></div>' +
-    '<div class="runs-workspace"><div id="runs-list" class="runs-list"></div><div id="run-trace" class="run-trace"><div class="runs-empty">Select a run to inspect its trace.</div></div></div>' +
-    '</div>';
+  openDeveloperTools('runs');
+}
+
+function startRunsRefresh() {
+  stopRunsRefresh();
   renderRunsPage();
-  clearInterval(_runsRefreshTimer);
   _runsRefreshTimer = setInterval(function() {
-    if (window.__faunaCurrentPage !== 'runs') return clearInterval(_runsRefreshTimer);
+    if (window.__faunaCurrentPage !== 'settings') {
+      stopRunsRefresh();
+      return;
+    }
     renderRunsPage(true);
   }, 3000);
+}
+
+function stopRunsRefresh() {
+  if (_runsRefreshTimer) clearInterval(_runsRefreshTimer);
+  _runsRefreshTimer = null;
 }
 
 async function renderRunsPage(silent) {

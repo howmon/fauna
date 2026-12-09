@@ -408,8 +408,9 @@ function _hookSettingsPageLoad(page) {
     if (typeof switchSettingsPage === 'function' && switchSettingsPage !== _hookedSwitchSettings) {
       var original = switchSettingsPage;
       _hookedSwitchSettings = function(page, btn) {
-        original(page, btn);
+        var result = original.apply(this, arguments);
         _hookSettingsPageLoad(page);
+        return result;
       };
       window.switchSettingsPage = _hookedSwitchSettings;
       clearInterval(interval);

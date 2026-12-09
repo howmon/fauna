@@ -8,7 +8,7 @@
 // "home"). Any rail item not present in a saved config is treated as a new
 // item and appended (visible) so future features surface by default.
 //
-// The Settings ▸ Features page and an in-rail long-press drag interaction both
+// Settings ▸ General ▸ Features and an in-rail long-press drag interaction both
 // read/write this same config through applyRailConfig().
 
 (function () {
@@ -21,7 +21,7 @@
   var PINNED_TOP = 'home';
 
   // By default every managed feature is visible. Users can hide/reorder them
-  // from Settings ▸ Features or from the rail context menu.
+  // from Settings ▸ General ▸ Features or from the rail context menu.
   var DEFAULT_VISIBLE = null;
   var OLD_DEFAULT_VISIBLE = ['conversations', 'board'];
 
@@ -192,7 +192,7 @@
     renderRailFeaturesPage();
   }
 
-  // ── Settings ▸ Features page ─────────────────────────────────────────────
+  // ── Settings ▸ General ▸ Features ────────────────────────────────────────
   function renderRailFeaturesPage() {
     var mount = document.getElementById('rail-features-list');
     if (!mount) return;

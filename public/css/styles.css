@@ -7328,6 +7328,10 @@ textarea.builder-find-active {
 }
 #settings-panel #agent-store-panel.open { right: auto; }
 #settings-panel #agent-store-panel .store-body { padding: 18px; }
+#settings-panel #agent-store-panel .store-search-bar { flex-wrap: wrap; }
+#settings-panel #agent-store-panel .store-search-wrap { min-width: 0; flex-basis: 200px; }
+#settings-panel #agent-store-panel .store-search-input { min-width: 0; }
+#settings-panel #agent-store-panel .store-cat-select { max-width: 100%; }
 #plugins-page-mount #agent-store-panel {
   position: static;
   right: auto;
@@ -10707,7 +10711,8 @@ mark.find-hit.find-hit-active {
   width: 100%;
   box-sizing: border-box;
 }
-#settings-content-col.plugins-active .settings-scroll {
+#settings-content-col.plugins-active .settings-scroll,
+#settings-content-col.developer-active .settings-scroll {
   max-width: none;
   width: 100%;
   box-sizing: border-box;
@@ -10731,6 +10736,21 @@ mark.find-hit.find-hit-active {
   flex: 1;
   min-height: 0;
   display: flex;
+}
+
+.settings-page[data-page="developer"] { container-type: inline-size; }
+.developer-panel:not([hidden]) { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+.developer-panel .runs-summary { margin: 0; }
+.developer-panel #dev-servers-list { overflow-x: auto; }
+@container (max-width: 700px) {
+  .developer-panel .runs-summary { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .developer-panel .runs-summary > div { padding: 12px 10px; }
+  .developer-panel .runs-workspace { grid-template-columns: minmax(0, 1fr); }
+  .developer-panel .runs-list { max-height: 260px; border-right: 0; border-bottom: 1px solid var(--fau-border); }
+  .developer-panel .run-trace-header { flex-direction: column; }
+  .developer-panel .runs-actions { flex-wrap: wrap; }
+  .developer-panel .health-summary-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .developer-panel .health-check-grid { grid-template-columns: minmax(0, 1fr); }
 }
 
 .settings-page-title {
@@ -11357,6 +11377,20 @@ body.proj-sp-hub-open .project-hub-header > span[style] { display: none; }
 }
 .mcp-endpoint-copy:hover { background: var(--fau-surface3, var(--fau-surface2)); }
 .mcp-inline-toggle:hover { border-color: var(--accent); color: var(--accent); }
+
+#settings-page-mcp { container-type: inline-size; }
+@container (max-width: 560px) {
+  #settings-page-mcp .mcp-builtin-row {
+    display: grid;
+    grid-template-columns: 32px minmax(0, 1fr);
+    align-items: start;
+  }
+  #settings-page-mcp .mcp-builtin-status { grid-column: 2; flex-wrap: wrap; }
+  #settings-page-mcp .mcp-builtin-info .settings-row-btn { white-space: normal; }
+  #settings-page-mcp .mcp-server-row { flex-wrap: wrap; }
+  #settings-page-mcp .mcp-row-name { min-width: 0; flex: 1; overflow-wrap: anywhere; }
+  #settings-page-mcp .mcp-row-cmd { flex-basis: 100%; }
+}
 
 /* ── Automations Panel — Two-Panel Layout ─────────────────────────────── */
 .tasks-panel-body { display: none; } /* no longer used — nav col + content col handle layout */

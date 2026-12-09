@@ -128,7 +128,7 @@ export function registerShellExecRoutes(app, {
           ? `Dev server is running${startup.port ? ` on port ${startup.port}` : ''}. Manage it from the Running dev servers indicator.`
           : failed
             ? `Dev server failed during startup${startup.tail.length ? `: ${startup.tail.at(-1)}` : '.'}`
-            : 'Dev server launched in the background, but readiness is not yet verified. Check Settings → Dev Servers.';
+            : 'Dev server launched in the background, but readiness is not yet verified. Check Settings → Developer tools → Dev Servers.';
         // IMPORTANT: do NOT call removeAllListeners('data') on stdout/stderr
         // here — the registry already attached its own listeners to sniff the
         // port and stream tail buffer. Stripping them would (a) blind the

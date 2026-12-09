@@ -1281,13 +1281,7 @@ function reconcileDevServerPills(servers) {
 // topbar dev-server manager.
 function openDevServerPill(regId) {
   var openManager = function() {
-    try {
-      if (typeof switchPage === 'function') switchPage('settings');
-      setTimeout(function() {
-        var nav = document.querySelector('[data-page="dev-servers"]');
-        if (nav && typeof nav.click === 'function') nav.click();
-      }, 50);
-    } catch (_) {}
+    openPortsDashboard();
   };
   if (!regId) { openManager(); return; }
   fetch('/api/dev-servers')

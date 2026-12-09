@@ -127,7 +127,7 @@ function renderBackgroundModeToggle() {
   }
 }
 
-// Build / refresh the preset swatch grid in Settings → Appearance.
+// Build / refresh the preset swatch grid in Settings → General → Appearance.
 function renderPresetPicker() {
   var grid = document.getElementById('preset-grid');
   if (!grid) return;
@@ -170,7 +170,7 @@ function applyFont(font) {
   renderFontPicker();
 }
 
-// Build / refresh the font picker grid in Settings → Appearance.
+// Build / refresh the font picker grid in Settings → General → Appearance.
 function renderFontPicker() {
   var grid = document.getElementById('font-grid');
   if (!grid) return;
@@ -512,6 +512,12 @@ function toggleSettings() {
 }
 
 function closeSettingsPanelPage() {
+  if (typeof stopRunsRefresh === 'function') stopRunsRefresh();
+  if (window._mcpBuiltinInterval) {
+    clearInterval(window._mcpBuiltinInterval);
+    window._mcpBuiltinInterval = null;
+  }
+  if (typeof storeState !== 'undefined') storeState.open = false;
   if (!settingsOpen) return;
   settingsOpen = false;
   var panel = document.getElementById('settings-panel');

@@ -573,7 +573,7 @@ function getCapabilitiesContext() {
     '',
     '### Dev server lifecycle',
     '- `npm run dev`, `vite`, `next dev`, `php -S`, `uvicorn`, `flask run`, `nodemon`, etc. are AUTO-DETECTED as long-running dev servers. When you call `fauna_shell_exec` with one, Fauna detaches it into the background, registers it in the global Dev Servers registry, and returns IMMEDIATELY with `{ ok:true, backgrounded:true }`. Do NOT wait for it, do NOT try to kill it after starting, and do NOT loop polling for output — just proceed to the next plan step.',
-    '- The user manages these processes from **Settings → Dev Servers** (Open / Restart / Stop). They are listed by command, folder, and detected port.',
+    '- The user manages these processes from **Settings → Developer tools → Dev Servers** (Open / Restart / Stop). They are listed by command, folder, and detected port.',
     '- For one-shot smoke tests (curl, fetch), prefer a separate `fauna_shell_exec` with a real command that finishes — do NOT chain off the backgrounded dev server\'s stdout.',
     '',
     '### Completion summary style',

@@ -107,6 +107,12 @@ Board runs check the account's live model availability before starting. They use
 
 **MCP everywhere** — Wire arbitrary **custom MCP servers** (OAuth, logs, start/stop). Fauna also exposes itself at `/mcp` so other agents can call its tools. Auto-detects Figma Dev Mode MCP (3845) and shared [faunaMCP](https://github.com/howmon/faunaMCP) (3341 / 3335).
 
+Manage integrations under **Settings → MCP Servers**. **Settings → Agents** contains Agent Store, My Agents, and My Skills, including install, review, and publish workflows. These screens no longer occupy the main navigation rail; existing agent-store shortcuts still open them in Settings.
+
+Appearance and navigation feature controls are under **Settings → General**.
+
+**Settings → Developer tools** brings together Runs (including execution traces and exports), Dev Servers, and Health. Runs and Health no longer occupy the main navigation rail.
+
 HTTP MCP sign-in discovers provider OAuth metadata and supports device codes or browser authorization with dynamic public-client registration, PKCE, and an automatic loopback callback. Providers such as Suno work without token pasting. Browser sign-in requires HTTPS OAuth endpoints and a browser on the same machine; CIMD-only and pre-registered-client providers are not yet supported automatically.
 
 **Inline audio** — Ask Fauna to play an existing track in chat without triggering application-code edits. Playback requires the provider's actual audio URL, not a song/share webpage. Fauna is instructed to retrieve that URL through read-only provider tools without guessing CDN paths or spending download credits. The player explains missing or failed sources and offers **Find playable audio** to request a fresh URL.

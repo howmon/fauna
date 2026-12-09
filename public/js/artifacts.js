@@ -767,7 +767,6 @@ function _closeReusableAppPages(nextPageId) {
   if (nextPageId !== 'automations' && typeof closeTasksPanelPage === 'function') closeTasksPanelPage();
   if (nextPageId !== 'board' && typeof closeBoardPanelPage === 'function') closeBoardPanelPage();
   if (nextPageId !== 'settings' && typeof closeSettingsPanelPage === 'function') closeSettingsPanelPage();
-  if (nextPageId !== 'mcp' && window._mcpBuiltinInterval) { clearInterval(window._mcpBuiltinInterval); window._mcpBuiltinInterval = null; }
 }
 
 function _parkReusableAppPanels() {
@@ -777,14 +776,12 @@ function _parkReusableAppPanels() {
       document.body.appendChild(el);
     }
   });
-  if (typeof _parkMcpServersPage === 'function') _parkMcpServersPage();
-  if (typeof _parkPluginsPage === 'function') _parkPluginsPage();
 }
 
 function closeAppPage(opts) {
   opts = opts || {};
   var page = document.getElementById('app-page');
-  if (!opts.force && page && (page.dataset.page === 'settings' || page.dataset.page === 'plugins')) {
+  if (!opts.force && page && page.dataset.page === 'settings') {
     var holdUntil = Number(window.__faunaSettingsInteractionUntil || 0);
     if (holdUntil && Date.now() < holdUntil) return;
   }
@@ -832,61 +829,12 @@ window._openOverlayStrip = _openOverlayStrip;
 window._closeOverlayStrip = _closeOverlayStrip;
 
 function openPluginsPage(opts) {
-  opts = opts || {};
-  var body = typeof _openAppPage === 'function' ? _openAppPage('plugins', 'Agents') : null;
-  var panel = document.getElementById('agent-store-panel');
-  if (!body || !panel) return null;
-  if (!panel._pluginsHome) panel._pluginsHome = { parent: panel.parentNode, next: panel.nextSibling };
-  body.innerHTML =
-    '<div class="plugins-page-shell">' +
-      '<div class="plugins-page-header">' +
-        '<div>' +
-          '<div class="home-kicker"><span></span>Agent workspace</div>' +
-          '<h1>Agents</h1>' +
-          '<p>Browse, install, publish, and manage Fauna agents.</p>' +
-        '</div>' +
-      '</div>' +
-      '<div id="plugins-page-mount"></div>' +
-    '</div>';
-  var mount = document.getElementById('plugins-page-mount');
-  if (mount) mount.appendChild(panel);
-  panel.style.display = 'flex';
-  panel.classList.add('open', 'plugins-app-panel');
-  if (typeof setAppRailActive === 'function') setAppRailActive('plugins');
-  if (!opts.skipStoreRender && typeof renderStorePanel === 'function') {
-    if (typeof storeState !== 'undefined') {
-      storeState.open = true;
-      storeState.view = storeState.view || 'browse';
-      storeState.browseTab = storeState.browseTab || 'myagents';
-    }
-    renderStorePanel();
-    if (typeof loadStoreCategories === 'function') loadStoreCategories();
-    if (typeof searchStoreAgents === 'function') searchStoreAgents();
-    if (typeof loadUnreadCount === 'function') loadUnreadCount();
-    if (typeof refreshStoreAccount === 'function') refreshStoreAccount();
-  }
-  return panel;
+  openSettingsPage('plugins', opts);
+  return document.getElementById('agent-store-panel');
 }
 
 function openHealthPage() {
-  var body = typeof _openAppPage === 'function' ? _openAppPage('health', 'Health') : null;
-  if (!body) return null;
-  body.innerHTML =
-    '<div class="health-page-shell">' +
-      '<div class="health-page-header">' +
-        '<div>' +
-          '<div class="home-kicker"><span></span>Diagnostics</div>' +
-          '<h1>Health</h1>' +
-          '<p>Live capability checks for Fauna integrations, backends, and local tools.</p>' +
-        '</div>' +
-        '<button class="settings-row-btn" type="button" onclick="renderHealthPage()"><i class="ti ti-refresh"></i> Refresh</button>' +
-      '</div>' +
-      '<div id="health-page-content" class="health-page-content">' +
-        '<div class="health-loading"><i class="ti ti-loader-2"></i> Checking capabilities...</div>' +
-      '</div>' +
-    '</div>';
-  renderHealthPage();
-  return body;
+  return openDeveloperTools('health');
 }
 
 async function renderHealthPage() {
