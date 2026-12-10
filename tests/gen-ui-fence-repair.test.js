@@ -36,4 +36,14 @@ describe('gen-ui fence recovery', () => {
     expect(repairOrphanedGenUiFences(prose)).toBe(prose);
     expect(repairOrphanedGenUiFences(unclosed)).toBe(unclosed);
   });
+
+  it('splits adjacent special fences from concatenated model rounds', () => {
+    const joined = `\`\`\`suggestions\n["Next"]\n\`\`\`\`\`\`reasoning-summary\n- Continued\n\`\`\`\n\n\`\`\`gen-ui\n${json}\n\`\`\``;
+    const repaired = repairOrphanedGenUiFences(joined);
+    const tokens = marked.lexer(repaired).filter(token => token.type === 'code');
+
+    expect(repaired).toContain('```\n\n```reasoning-summary');
+    expect(tokens.map(token => token.lang)).toEqual(['suggestions', 'reasoning-summary', 'gen-ui']);
+    expect(tokens[2].text).toBe(json);
+  });
 });

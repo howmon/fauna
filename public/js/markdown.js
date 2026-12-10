@@ -205,7 +205,11 @@ function stripPublicReasoningSummaryBlocks(text) {
 }
 
 function repairOrphanedGenUiFences(text) {
-  return String(text || '').replace(
+  var repaired = String(text || '').replace(
+    /`{6}(?=(?:reasoning-summary|gen[-_]ui|suggestions)\b)/gi,
+    '```\n\n```'
+  );
+  return repaired.replace(
     /(^|\n)([ \t]*)(gen[-_]ui)[ \t]*\r?\n(?=[ \t]*\{[\s\S]*?\}[ \t]*\r?\n[ \t]*`{3,}[ \t]*(?=\n|$))/gi,
     '$1$2```gen-ui\n'
   );

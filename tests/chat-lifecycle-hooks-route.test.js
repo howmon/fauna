@@ -584,7 +584,9 @@ describe('POST /api/chat lifecycle hooks', () => {
     const messages = llm.create.mock.calls[2][0].messages;
     expect(messages.some(m => typeof m.content === 'string' && m.content.includes('Do that step NOW'))).toBe(true);
     expect(messages.some(m => typeof m.content === 'string' && m.content.includes('smallest safe edit NOW'))).toBe(false);
-    expect(parseSse(res.chunks).filter(e => e.type === 'content').map(e => e.content).join('')).not.toContain('BLOCKED:');
+    const content = parseSse(res.chunks).filter(e => e.type === 'content').map(e => e.content).join('');
+    expect(content).not.toContain('BLOCKED:');
+    expect(content).toContain('I will render the audio now.\n\n```gen-ui');
   });
 
   it.each([

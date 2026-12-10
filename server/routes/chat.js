@@ -2350,7 +2350,7 @@ export function registerChatRoute(app, {
 
       let halfStopNudgeCount = 0; // Codex-style: re-prompt model if it asks the user to continue mid-task
       let prevPreamble = '';       // narration emitted on the previous tool-call iteration
-      let needsContentBoundary = false; // separate narrated tool rounds in the persisted assistant turn
+      let emittedContentThisRequest = false; // separate model rounds in the persisted assistant turn
       let narrationRepeats = 0;    // consecutive iterations with near-identical preamble
       let narrationNudgeFired = false; // only inject the coaching nudge once per request
       let toolsLockedForFinalResponse = false;
@@ -3061,11 +3061,11 @@ export function registerChatRoute(app, {
         let emittedTextThisIteration = false;
         const sendContent = (text) => {
           if (!text) return;
-          if (!emittedTextThisIteration && needsContentBoundary) {
+          if (!emittedTextThisIteration && emittedContentThisRequest) {
             send({ type: 'content', content: '\n\n' });
-            needsContentBoundary = false;
           }
           emittedTextThisIteration = true;
+          emittedContentThisRequest = true;
           send({ type: 'content', content: text });
         };
 
@@ -3218,7 +3218,6 @@ export function registerChatRoute(app, {
           // same explanation ("the built-in browser is getting blocked, let me
           // try X instead") every loop without making progress.
           const preambleForCtx = (typeof assistantText === 'string' ? assistantText : '').trim();
-          if (preambleForCtx) needsContentBoundary = true;
           allMessages.push({ role: 'assistant', content: preambleForCtx || null, tool_calls: calls });
 
           // Narration-repetition guard: if the preamble is very similar to the
