@@ -1,9 +1,9 @@
 // Tasks list screen — shows all tasks with live status updates
 
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   View, Text, StyleSheet, FlatList, TouchableOpacity, RefreshControl,
-  useColorScheme, Alert,
+  useColorScheme, Alert, AppState,
 } from 'react-native';
 import { dark, light, spacing, radius } from '../lib/theme';
 import * as api from '../lib/api';
@@ -36,25 +36,41 @@ export default function TasksScreen({ navigation }: Props) {
   const colors = STATUS_COLORS(t);
   const [tasks, setTasks] = useState<any[]>([]);
   const [refreshing, setRefreshing] = useState(false);
+  const [connectionError, setConnectionError] = useState('');
+  const requestVersion = useRef(0);
+  const reconnect = useRef(() => {});
 
   const fetchTasks = useCallback(async () => {
+    const version = ++requestVersion.current;
     try {
       const data = await api.getTasks();
+      if (version !== requestVersion.current) return;
       setTasks(Array.isArray(data) ? data : []);
-    } catch {}
+    } catch (error) {
+      if (version === requestVersion.current) setConnectionError(error instanceof Error ? error.message : 'Unable to load tasks.');
+    }
   }, []);
 
   useEffect(() => {
     fetchTasks();
-    // Subscribe to live updates
-    const unsub = api.streamTasks((evt) => {
-      if (evt.event === 'connected') {
-        fetchTasks();
-      } else {
-        fetchTasks(); // Re-fetch on any task event
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const connect = () => api.streamTasks(evt => {
+      if (evt.event === 'connection_error') {
+        setConnectionError(`${evt.error || 'Task connection lost.'} ${evt.retrying ? 'Reconnecting…' : 'Reconnect in Settings.'}`);
+        return;
       }
+      if (evt.event === 'ready') setConnectionError('');
+      if (!timer) timer = setTimeout(() => { timer = null; fetchTasks(); }, 300);
     });
-    return unsub;
+    let unsub = connect();
+    reconnect.current = () => { unsub(); setConnectionError(''); unsub = connect(); };
+    const appState = AppState.addEventListener('change', state => {
+      unsub();
+      if (timer) { clearTimeout(timer); timer = null; }
+      requestVersion.current++;
+      if (state === 'active') { fetchTasks(); reconnect.current(); }
+    });
+    return () => { requestVersion.current++; reconnect.current = () => {}; unsub(); appState.remove(); if (timer) clearTimeout(timer); };
   }, [fetchTasks]);
 
   // Refresh on focus
@@ -65,6 +81,7 @@ export default function TasksScreen({ navigation }: Props) {
 
   const onRefresh = async () => {
     setRefreshing(true);
+    reconnect.current();
     await fetchTasks();
     setRefreshing(false);
   };
@@ -110,6 +127,7 @@ export default function TasksScreen({ navigation }: Props) {
 
   return (
     <View style={[s.container, { backgroundColor: t.bg }]}>
+      {connectionError ? <Text accessibilityRole="alert" style={{ color: t.error, padding: spacing.md }}>{connectionError}</Text> : null}
       <FlatList
         data={tasks}
         keyExtractor={(item) => item.id}

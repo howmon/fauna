@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
@@ -35,6 +35,29 @@ it('scopes extension verification from real manifests without exempting web or m
 });
 
 describe('browser backend routing', () => {
+  it.each([
+    [{ id: 'desktop-chat' }, null, true],
+    [{ id: 'desktop-chat', _streaming: true }, null, false],
+    [{ id: 'desktop-chat' }, 'other-chat', false],
+  ])('accepts authorized background browsing without interrupting desktop replies: %j, %s', async (conversation, conversationId, allowed) => {
+    let handler, resolveResult;
+    const reply = new Promise(resolve => { resolveResult = resolve; });
+    const execute = vi.fn(async () => ({ ok: true, title: 'News' }));
+    const context = vm.createContext({
+      window: { faunaApp: { onBrowserTool: callback => { handler = callback; } } },
+      getConv: () => conversation,
+      executeBrowserAction: execute,
+      executeExtAction: execute,
+      fetch: async (_url, options) => { resolveResult(JSON.parse(options.body).result); },
+    });
+    const start = source.indexOf("if (typeof window !== 'undefined' && window.faunaApp?.onBrowserTool)");
+    const end = source.indexOf('// ── Site crawler', start);
+    vm.runInContext(source.slice(start, end), context);
+    handler({ callId: 'fixture-call', conversationId, args: { action: 'navigate', url: 'https://example.test/news' } });
+    expect((await reply).ok).toBe(allowed);
+    expect(execute).toHaveBeenCalledTimes(allowed ? 1 : 0);
+    if (allowed) expect(execute).toHaveBeenCalledWith(expect.objectContaining({ forceInternal: true }));
+  });
   it('gives extension blocks precedence over internal legacy blocks', () => {
     const functionStart = source.indexOf('function extractAndRenderBrowserActions');
     const extensionGuard = source.indexOf("container.querySelectorAll('code.language-browser-ext-action", functionStart);

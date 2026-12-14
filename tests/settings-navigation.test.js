@@ -11,6 +11,75 @@ const runs = read('public/js/runs.js');
 const projects = read('public/js/projects.js');
 const features = read('public/js/features.js');
 
+describe('Telegram Settings token field', () => {
+  function telegramSettings(data) {
+    const nodes = new Map([
+      'telegram-status', 'telegram-enabled', 'telegram-users', 'telegram-shell', 'telegram-browser',
+      'telegram-token', 'telegram-token-toggle', 'telegram-token-help', 'telegram-management', 'telegram-files', 'telegram-save',
+    ].map(id => [id, { value: '', type: 'password', setAttribute: vi.fn() }]));
+    const context = {
+      document: { getElementById: id => nodes.get(id) },
+      fetch: vi.fn(async () => ({ ok: true, json: async () => ({
+        enabled: false, allowedUserIds: [], permissions: {}, encryptedStorage: true, ...data,
+      }) })),
+    };
+    vm.runInNewContext(ui.slice(ui.indexOf('async function loadTelegramSettings()'), ui.indexOf('async function loadSettingsState()')), context);
+    return { context, nodes };
+  }
+
+  it('asks for a BotFather token on first setup instead of claiming one is saved', async () => {
+    const { context, nodes } = telegramSettings({});
+    await context.loadTelegramSettings();
+    expect(nodes.get('telegram-token').disabled).toBe(false);
+    expect(nodes.get('telegram-token').placeholder).toBe('Paste the bot token from @BotFather');
+    expect(nodes.get('telegram-token-help').textContent).toContain('/newbot');
+    expect(nodes.get('telegram-status').textContent).toContain('No bot token saved yet');
+  });
+
+  it('explains that a saved token can be kept and lets users inspect only their new input', async () => {
+    const { context, nodes } = telegramSettings({ credentialId: 'cred-test' });
+    await context.loadTelegramSettings();
+    expect(nodes.get('telegram-token-help').textContent).toContain('Leave this field blank to keep it');
+    expect(nodes.get('telegram-token').value).toBe('');
+    nodes.get('telegram-token').value = '123:fake_test_only';
+    context.toggleTelegramTokenVisibility();
+    expect(nodes.get('telegram-token').type).toBe('text');
+    expect(nodes.get('telegram-token-toggle').setAttribute).toHaveBeenLastCalledWith('aria-label', 'Hide bot token');
+    context.toggleTelegramTokenVisibility();
+    expect(nodes.get('telegram-token').type).toBe('password');
+  });
+
+  it.each([{ environmentToken: true }, { encryptedStorage: false }])('disables ineffective token entry for %j', async data => {
+    const { context, nodes } = telegramSettings(data);
+    nodes.get('telegram-token').value = '123:fake_test_only';
+    await context.loadTelegramSettings();
+    expect(nodes.get('telegram-token').disabled).toBe(true);
+    expect(nodes.get('telegram-token-toggle').disabled).toBe(true);
+    expect(nodes.get('telegram-token').value).toBe('');
+    expect(nodes.get('telegram-token-help').textContent).toContain('FAUNA_TELEGRAM_BOT_TOKEN');
+  });
+  it('requires a separate explicit desktop checkbox for unattended management and saves the grant', async () => {
+    const { context, nodes } = telegramSettings({});
+    await context.loadTelegramSettings();
+    expect(nodes.get('telegram-management').checked).toBe(false);
+    nodes.get('telegram-management').checked = true;
+    await context.saveTelegramSettings();
+    const options = context.fetch.mock.calls.find(([, options]) => options?.method === 'PUT')[1];
+    expect(JSON.parse(options.body).permissions.management).toBe(true);
+    expect(index).toContain('without per-action approval');
+    expect(index).toContain('aria-describedby="telegram-management-help"');
+  });
+  it('keeps file delivery off until its separate desktop checkbox is enabled', async () => {
+    const { context, nodes } = telegramSettings({});
+    await context.loadTelegramSettings();
+    expect(nodes.get('telegram-files').checked).toBe(false);
+    nodes.get('telegram-files').checked = true;
+    await context.saveTelegramSettings();
+    const options = context.fetch.mock.calls.find(([, options]) => options?.method === 'PUT')[1];
+    expect(JSON.parse(options.body).permissions).toMatchObject({ files: true, management: false, shell: false });
+  });
+});
+
 function node(id, page) {
   const classes = new Set();
   return {

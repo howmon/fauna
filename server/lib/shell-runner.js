@@ -7,6 +7,7 @@
 // {ok, exitCode, stdout, stderr, killed} record.
 
 import os from 'os';
+import path from 'path';
 import { spawn } from 'child_process';
 import { isCommandSafe } from '../../permission-guard.js';
 import { testRunRegistry } from './test-run-registry.js';
@@ -52,7 +53,7 @@ export function runShell({
 
   timeoutMs = effectiveShellTimeout(command, timeoutMs);
 
-  const workDir = cwd || os.homedir();
+  const workDir = cwd === '~' ? os.homedir() : cwd?.startsWith('~/') ? path.join(os.homedir(), cwd.slice(2)) : cwd || os.homedir();
   const env = {
     ...process.env,
     ...(augmentedPath ? { PATH: augmentedPath } : {}),

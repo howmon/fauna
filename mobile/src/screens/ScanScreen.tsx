@@ -50,7 +50,7 @@ export default function ScanScreen({ onConnected }: Props) {
         api.configure(host, port, token);
       }
       const ok = await api.verifyConnection();
-      if (!ok) throw new Error('Connection failed — server rejected auth');
+      if (!ok) throw new Error('Unable to verify Fauna. Check the pairing token and address. LAN connections require a network listener; otherwise enable Remote Access in desktop Settings and scan its new QR.');
       await saveConnection({ host, port, token, serverName: name, tunnelUrl });
       setStatusMsg('Connected!');
       onConnected();

@@ -75,6 +75,24 @@ describe('structured chat tool activity descriptors', () => {
       ok: true, bytes: 1200, totalLines: 80, content: 'private source content', truncated: false,
     }))).toEqual({ status: 'completed', summary: '11 lines · 1,200 bytes' });
   });
+  it('emits live-web evidence only for successful readable HTTP page extraction, not navigation or screenshots', () => {
+    const result = { ok: true, url: 'https://www.cnn.com/', text: 'Current coverage. https://www.cnn.com/world' };
+    expect(buildToolActivityResult('fauna_browser', { action: 'extract' }, JSON.stringify(result))).toMatchObject({
+      status: 'completed', webEvidence: { url: 'https://www.cnn.com/', urls: ['https://www.cnn.com/', 'https://www.cnn.com/world'] },
+    });
+    for (const action of ['navigate', 'screenshot']) {
+      expect(buildToolActivityResult('fauna_browser', { action }, result)).not.toHaveProperty('webEvidence');
+    }
+    for (const invalid of [
+      { ...result, ok: false, error: 'Browser busy' },
+      { ...result, text: '' },
+      { ...result, url: 'file:///private/news.html' },
+      { ...result, url: 'about:blank' },
+      { ...result, text: '\n\n### Page links: none found' },
+    ]) {
+      expect(buildToolActivityResult('fauna_browser', { action: 'extract' }, invalid)).not.toHaveProperty('webEvidence');
+    }
+  });
 
   it('clamps read counts and refuses unconfirmed patch success', () => {
     expect(buildToolActivityResult('fauna_read_file', { startLine: 90, endLine: 200 }, JSON.stringify({

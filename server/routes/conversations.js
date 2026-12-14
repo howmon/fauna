@@ -50,6 +50,8 @@ export function registerConversationRoutes(app, deps) {
       try { client.write(`data: ${data}\n\n`); } catch (_) {}
     }
   }
+  store.subscribe?.(event => sendConversationEvent(event.type, event.type === 'upsert'
+    ? { conversation: event.conversation } : { id: event.id }));
 
   // ── Memory extraction (Phase 1) ────────────────────────────────────
   // Debounce per conversation: while edits stream in, we coalesce to a
@@ -174,7 +176,7 @@ export function registerConversationRoutes(app, deps) {
     try {
       const incoming = { ...(req.body || {}), id: req.params.id };
       const conv = await store.put(req.params.id, incoming);
-      sendConversationEvent('upsert', { conversation: conv });
+      if (!store.subscribe) sendConversationEvent('upsert', { conversation: conv });
       // Push to Fauna Cloud if the user is logged in. No-op otherwise.
       // The projectId travels with the journal entry so the engine can
       // group pending pushes by project and honor per-project exclusions.
@@ -222,7 +224,7 @@ export function registerConversationRoutes(app, deps) {
         createdAt: now,
         updatedAt: now,
       });
-      sendConversationEvent('upsert', { conversation: fork });
+      if (!store.subscribe) sendConversationEvent('upsert', { conversation: fork });
       try { syncEngine.enqueueChange('conversation', fork.id, 'upsert', { projectId: fork.projectId }); } catch (_) {}
       res.status(201).json({ ok: true, conversation: fork });
     } catch (error) {
@@ -234,7 +236,7 @@ export function registerConversationRoutes(app, deps) {
   app.delete('/api/conversations/:id', async (req, res) => {
     try {
       const deleted = await store.del(req.params.id);
-      sendConversationEvent('delete', { id: req.params.id });
+      if (!store.subscribe) sendConversationEvent('delete', { id: req.params.id });
       // `deleted` carries the prior record; use its projectId so the
       // tombstone is still attributable for status grouping and so an
       // excluded project's delete never leaves the device.

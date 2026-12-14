@@ -31,6 +31,11 @@ describe('shell-runner', () => {
   });
 
   describe('runShell()', () => {
+    it('expands a home shorthand cwd instead of reporting a missing shell executable', async () => {
+      const result = await runShell({ command: 'pwd', cwd: '~', shellBin: SHELL_BIN, isWin: IS_WIN });
+      expect(result.ok).toBe(true);
+      expect(fs.realpathSync(result.stdout.trim())).toBe(fs.realpathSync(os.homedir()));
+    });
     it('captures stdout from a simple command', async () => {
       const result = await runShell({
         command: 'echo hello-world',

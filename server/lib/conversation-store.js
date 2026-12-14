@@ -308,15 +308,36 @@ function createSplitBackend({ configDir, legacyDualWrite = null }) {
 //      Set FAUNA_CONV_STORAGE=single to revert to the old behavior.
 export function createConversationStore({ configDir, mode } = {}) {
   const resolved = (mode || process.env.FAUNA_CONV_STORAGE || 'split-only').toLowerCase();
+  let backend;
   if (resolved === 'split-only') {
-    return createSplitBackend({ configDir, legacyDualWrite: null });
-  }
-  if (resolved === 'split') {
+    backend = createSplitBackend({ configDir, legacyDualWrite: null });
+  } else if (resolved === 'split') {
     const legacy = createLegacyBackend({ configDir });
-    return createSplitBackend({ configDir, legacyDualWrite: legacy });
+    backend = createSplitBackend({ configDir, legacyDualWrite: legacy });
+  } else {
+    backend = createLegacyBackend({ configDir });
   }
-  // 'single' → legacy single-file behavior (compatibility/downgrade path).
-  return createLegacyBackend({ configDir });
+  const listeners = new Set();
+  function publish(event) {
+    for (const listener of listeners) {
+      try { listener(event); }
+      catch (error) { console.warn('[conversations] change subscriber failed:', error.message); }
+    }
+  }
+  return {
+    ...backend,
+    subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
+    async put(id, value) {
+      const conversation = await backend.put(id, value);
+      publish({ type: 'upsert', conversation });
+      return conversation;
+    },
+    async del(id) {
+      const deleted = await backend.del(id);
+      if (deleted) publish({ type: 'delete', id });
+      return deleted;
+    },
+  };
 }
 
 // ── One-time migration: legacy → split ────────────────────────────────────

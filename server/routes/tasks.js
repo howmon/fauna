@@ -39,7 +39,7 @@ export function registerTaskRoutes(app, deps) {
     }
   });
 
-  app.get('/api/tasks/stream', (req, res) => {
+  function openTaskStream(req, res, taskId) {
     const _o = req.headers.origin;
     if (_o && /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(_o)) {
       res.setHeader('Access-Control-Allow-Origin', _o);
@@ -50,8 +50,22 @@ export function registerTaskRoutes(app, deps) {
     res.setHeader('Connection', 'keep-alive');
     res.flushHeaders?.();
     sendTaskEvent(res, { event: 'ready' });
-    const unsubscribe = subscribe('*', evt => sendTaskEvent(res, evt));
-    req.on('close', unsubscribe);
+    const unsubscribe = subscribe(taskId || '*', evt => sendTaskEvent(res, evt));
+    const heartbeat = setInterval(() => res.write(': heartbeat\n\n'), 15000);
+    heartbeat.unref?.();
+    req.on('close', () => {
+      clearInterval(heartbeat);
+      unsubscribe();
+    });
+  }
+
+  app.get('/api/tasks/stream', (req, res) => {
+    openTaskStream(req, res);
+  });
+
+  app.get('/api/tasks/:id/stream', (req, res) => {
+    if (!getTask(req.params.id)) return res.status(404).json({ error: 'Task not found' });
+    openTaskStream(req, res, req.params.id);
   });
 
   app.get('/api/tasks/:id', (req, res) => {

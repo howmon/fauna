@@ -32,6 +32,7 @@ import { GEN_UI_CATALOG_PROMPT, GEN_UI_DYNAMIC_ENABLED_HINT, GEN_UI_SHORT_HINT }
 import { FAUNA_CORE_GUIDELINES, FAUNA_FRONTEND_QUALITY } from '../prompts/core-guidelines.js';
 import { computeContextFlags, computeToolFlags, filterToolSchemas } from '../prompts/context-gating.js';
 import { SELF_TOOL_DEFS, DYNAMIC_WIDGET_TOOL_DEFS, executeSelfTool, isSelfTool, getActivePlanForConv, listSkillsOnDisk } from '../../self-tools.js';
+import { TELEGRAM_MANAGEMENT_TOOL, isTelegramManagementMutation } from '../lib/telegram-management.js';
 import { compressToolOutput } from '../lib/compress-tool-output.js';
 import { stashOutput } from '../lib/tool-output-cache.js';
 import { runShell, formatShellResultForLLM, isUnboundedRecursiveSearch, annotateRegistryBlock } from '../lib/shell-runner.js';
@@ -78,6 +79,7 @@ import { projectCapabilities } from '../lib/capability-projection.js';
 import { detectAutoVerifyCommand, resolveBrowserExtensionRoot, resolveVerificationRoot, validationCommandKeys } from '../../lib/verification-command.js';
 import { buildTaskRequirements, TASK_FIDELITY_RULES } from '../lib/task-requirements.js';
 import { isUiChange, passedBrowserVerification } from '../../lib/browser-verification.js';
+import { browserWebEvidence } from '../../lib/web-evidence.js';
 
 export function isInlineMediaRequest(text) {
   const request = String(text || '').trim();
@@ -377,6 +379,13 @@ export function buildToolActivityResult(toolName, args = {}, result) {
   if (parsed && parsed.ok === false) {
     return { status: 'failed', summary: String(parsed.error || 'Tool failed').slice(0, 500) };
   }
+  if (toolName === 'fauna_browser' && args.action === 'extract') {
+    const webEvidence = browserWebEvidence(args, parsed);
+    return {
+      status: 'completed', summary: webEvidence ? `Read ${webEvidence.url}` : 'No readable live page content',
+      ...(webEvidence ? { webEvidence } : {}),
+    };
+  }
   if (toolName === 'fauna_read_file' && parsed) {
     const start = Math.max(1, Number(args.startLine) || 1);
     const totalLines = Math.max(0, Number(parsed.totalLines) || 0);
@@ -622,6 +631,8 @@ export function registerChatRoute(app, {
   shellProcs = null,
   runStore = null,
   conversationStore = null,
+  resolveTelegramManagement = () => null,
+  resolveTelegramBrowser = () => false,
 }) {
   // ── File-edit undo ledger ─────────────────────────────────────────────
   // Stores old file contents from the most recent AI turn per conversation
@@ -830,6 +841,8 @@ export function registerChatRoute(app, {
         toolPolicy: bodyToolPolicy = null,
         selectedFigmaFileKeys = [], runId: requestedRunId = null } = req.body;
     const isCLI = clientContext === 'cli';
+    const telegramManagement = resolveTelegramManagement(req);
+    const telegramBrowserAllowed = resolveTelegramBrowser(req) === true;
     const isolateContext = isolatedContext === true || clientContext === 'automation-generator';
     const isProjectSearch = clientContext === 'project-search';
 
@@ -843,6 +856,8 @@ export function registerChatRoute(app, {
       try { _projectRecord = getProject(projectId) || null; } catch (_) {}
       _projectAutonomous = !!_projectRecord?.autonomousMode;
     }
+    const projectBrowserDenied = bodyHeadlessTask && _projectRecord
+      && !_projectRecord.permissions?.browser && !telegramBrowserAllowed;
     let projectSearchScope = null;
     if (isProjectSearch) {
       const rejectProjectSearch = (error) => {
@@ -2141,8 +2156,7 @@ export function registerChatRoute(app, {
         // Used by fauna_browser to run webview-driven actions inside the same
         // assistant turn (no markdown round-trip).
         callClientTool: (name, args, { timeoutMs = CLIENT_TOOL_TIMEOUT_MS } = {}) => {
-          if (name === 'browser' && (!browserEnabled || noTools
-            || (bodyHeadlessTask && _projectRecord && !_projectRecord.permissions?.browser))) {
+          if (name === 'browser' && (!browserEnabled || noTools || projectBrowserDenied)) {
             return Promise.reject(new Error('Browser permission is disabled for this task'));
           }
           const nativeWindow = bodyHeadlessTask && name === 'browser'
@@ -2169,7 +2183,7 @@ export function registerChatRoute(app, {
             if (upstreamAbort.signal.aborted) { onAbort(); return; }
             upstreamAbort.signal.addEventListener('abort', onAbort, { once: true });
             if (nativeWindow) nativeWindow.webContents.send('fauna:browser-tool', {
-              callId, name, args, conversationId: req.body?.conversationId || null,
+              callId, name, args, conversationId: telegramBrowserAllowed ? null : req.body?.conversationId || null,
             });
             else send({ type: 'client_tool_pending', callId, name, args });
           });
@@ -2268,6 +2282,9 @@ export function registerChatRoute(app, {
         }
       }
 
+      if (telegramManagement && !noTools && !isProjectSearch) {
+        mcpTools = [...(mcpTools || []).filter(tool => (tool.function?.name || tool.name) !== 'fauna_manage'), TELEGRAM_MANAGEMENT_TOOL];
+      }
       if (Array.isArray(mcpTools) && mcpTools.length && !noTools && effectiveToolPolicy && effectiveToolPolicy.source && effectiveToolPolicy.source !== 'default') {
         const _beforePolicyCount = mcpTools.length;
         mcpTools = filterToolsByPolicy(mcpTools, effectiveToolPolicy);
@@ -2279,11 +2296,13 @@ export function registerChatRoute(app, {
       if (durableRunId && runStore) {
         const capabilitySnapshot = projectCapabilities({
           model: llmCapabilities,
-          projectPermissions: _projectRecord?.permissions || {},
+          projectPermissions: telegramBrowserAllowed
+            ? { ..._projectRecord?.permissions, browser: true }
+            : _projectRecord?.permissions || {},
           agentPermissions: req.body?.agentPermissions || {},
           requested: {
             noTools,
-            browser: !!req.body?.usePlaywrightMCP,
+            browser: browserEnabled && (telegramBrowserAllowed || !!req.body?.usePlaywrightMCP),
             figma: !!useFigmaMCP,
             mcp: customMcp !== null,
           },
@@ -2475,6 +2494,10 @@ export function registerChatRoute(app, {
       let qaRan = false;
       let qaResultSummary = null;
       let codeMutationUsed = false;
+      let managementToolUsed = false;
+      let managementMutationUsed = false;
+      let managementFailed = false;
+      let managementFailureMessage = '';
       let verificationFailures = 0;
       let deployRan = false;
       let deployResultSummary = null;
@@ -2521,7 +2544,8 @@ export function registerChatRoute(app, {
       // requests like "rewrite as a 30-page docx" that used to slip past the original verb list
       // (transcript: fauna-30-Page-Strategy-Report-Rewrite).
       const _inlineMediaTurn = isInlineMediaRequest(_lastUserQuery);
-      const _writeIntentTurn = !_inlineMediaTurn && /\b(?:fix|fixes|fixed|implement|(?:finish|complete)\s+(?:[\w-]+\s+){0,8}implementation|resolve|repair|patch|update|change|modify|edit|write|create|add|remove|delete|hide|replace|refactor|migrate|install|extract|port|integrate|copy|move|bring|build\s+out|make\s+(?:all|the|this)|proceed|rewrite|rebuild|regenerate|generate|scaffold|produce|draft|assemble|compose|render(?:\s+out)?)\b/i.test(
+      // Isolated tool-free requests classify text; implementation words in their input are data.
+      const _writeIntentTurn = !(isolateContext && noTools) && !_inlineMediaTurn && /\b(?:fix|fixes|fixed|implement|(?:finish|complete)\s+(?:[\w-]+\s+){0,8}implementation|resolve|repair|patch|update|change|modify|edit|write|create|add|remove|delete|hide|replace|refactor|migrate|install|extract|port|integrate|copy|move|bring|build\s+out|make\s+(?:all|the|this)|proceed|rewrite|rebuild|regenerate|generate|scaffold|produce|draft|assemble|compose|render(?:\s+out)?)\b/i.test(
         (!isolateContext && !isDelegation ? taskRequirements.intent : _lastUserQuery) || '',
       );
       let uiChangeDetected = (_writeIntentTurn || autonomousMode) && isUiChange(_lastUserQuery);
@@ -3324,6 +3348,10 @@ export function registerChatRoute(app, {
                   result = typeof rpcResult === 'string' ? rpcResult : JSON.stringify(rpcResult);
                 }
               }
+              else if (toolName === 'fauna_manage') {
+                if (!telegramManagement) result = JSON.stringify({ ok: false, error: 'Unattended Fauna management is not authorized for this request. Enable it on the desktop.' });
+                else result = JSON.stringify(await telegramManagement.execute(args, upstreamAbort.signal));
+              }
               // Route to custom MCP servers discovered from Settings -> Custom Servers.
               else if (toolName !== 'fauna_browser' && customMcpToolNames.has(toolName) && customMcp?.callTool) {
                 result = await withTimeout(
@@ -3464,6 +3492,11 @@ export function registerChatRoute(app, {
               }
               const activityResult = buildToolActivityResult(toolName, args, toolContent);
               if (activityResult.status === 'failed') toolFailed = true;
+              if (toolName === 'fauna_manage' && toolFailed) managementFailureMessage = activityResult.summary || 'Fauna management was not authorized.';
+              if (toolName === 'fauna_manage' && !toolFailed && isTelegramManagementMutation(args.action)) {
+                managementMutationUsed = true;
+                mutatingToolUsed = true;
+              }
               if (toolFailed && toolName === 'fauna_shell_exec' && _isValidationShellCommand(args?.command)) {
                 validationToolUsed = false;
                 qaRan = false;
@@ -3582,6 +3615,7 @@ export function registerChatRoute(app, {
               }
             } catch (e) {
               toolFailed = true;
+              if (toolName === 'fauna_manage') managementFailureMessage = scrubSecrets(String(e.message || 'Fauna management failed')).text.slice(0, 500);
               if (!res.writableEnded) {
                 send({
                   type: 'tool_activity_result',
@@ -3594,6 +3628,7 @@ export function registerChatRoute(app, {
               allMessages.push({ role: 'tool', tool_call_id: tc.id, content: `Error: ${e.message}` });
               figma.log('✗ ' + toolName + ': ' + e.message, 'err');
             } finally {
+              if (toolName === 'fauna_manage' && toolFailed) managementFailed = true;
               clearInterval(toolProgressTimer);
               const elapsedMs = Math.max(0, Date.now() - toolStartedAt);
               const elapsedSeconds = Math.round(elapsedMs / 1000);
@@ -3618,6 +3653,7 @@ export function registerChatRoute(app, {
           for (const tc of calls) {
             if (upstreamAbort.signal.aborted) break;
             const toolName = tc.function.name;
+            if (toolName === 'fauna_manage') managementToolUsed = true;
             toolCallCount++;
 
             if (requiresUserActionThisTurn) {
@@ -3735,8 +3771,9 @@ export function registerChatRoute(app, {
           const recoveryTool = !requiresUserActionThisTurn && _writeIntentTurn && !mutatingToolUsed
             && !mutationRecoveryAttempted && llmSupports.tools
             && (silentBursts >= 4 || narrationRepeats >= 2 || templateRepeats >= 2)
-            ? ['fauna_apply_patch', 'fauna_write_file'].find(name =>
-                mcpTools?.some(tool => tool.function?.name === name)) : null;
+            ? (managementToolUsed && !codeMutationUsed
+              ? (!managementFailed && telegramManagement ? 'fauna_manage' : null)
+              : ['fauna_apply_patch', 'fauna_write_file'].find(name => mcpTools?.some(tool => tool.function?.name === name))) : null;
           if (recoveryTool) {
             mutationRecoveryAttempted = true;
             forceToolChoice = recoveryTool;
@@ -3744,7 +3781,9 @@ export function registerChatRoute(app, {
             narrationRepeats = 0;
             templateRepeats = 0;
             console.log('[chat] inspection loop detected — forcing one concrete mutation attempt');
-            allMessages.push({ role: 'user', content: '[System: You have repeatedly inspected files without implementing the requested change. Editing tools are still available. Apply the smallest safe change now using the selected mutation tool and the source you already read, then run focused validation. Do not repeat the investigation or claim that tools are unavailable.]' });
+            allMessages.push({ role: 'user', content: recoveryTool === 'fauna_manage'
+              ? '[System: You repeatedly inspected Fauna management information without making the requested change. Execute the requested native fauna_manage operation, or report the exact blocker. Do not edit project files or bypass permissions with shell HTTP requests.]'
+              : '[System: You have repeatedly inspected files without implementing the requested change. Editing tools are still available. Apply the smallest safe change now using the selected mutation tool and the source you already read, then run focused validation. Do not repeat the investigation or claim that tools are unavailable.]' });
           } else if (continueLoop && silentBursts >= 7) {
             console.log('[chat] silent-burst guard tripped at ' + silentBursts + ' silent iterations — stopping loop');
             allMessages.push({ role: 'user', content: '[System: You have run ' + (silentBursts + 1) + ' tool-call rounds in a row without producing any visible response. Stop calling tools NOW. Give the user a brief honest prose summary of what you investigated, what you found, what (if anything) you fixed, and the next concrete step. If the gen-ui catalog is loaded, finish with one compact completion card reflecting the same verified status. Do not make more tool calls.]' });
@@ -3851,7 +3890,22 @@ export function registerChatRoute(app, {
           // host in control until an edit/command mutation lands or the model
           // gives a real blocker; do the same here instead of accepting an
           // investigation-only final answer.
-          } else if (_writeIntentTurn && toolCallCount > 0 && !mutatingToolUsed && inspectionOnlyNudges < MAX_INSPECTION_ONLY_NUDGES && !/^\s*(?:BLOCKED|NEEDS-INPUT)\s*:/i.test(assistantText || '')) {
+          } else if (managementFailed && !codeMutationUsed) {
+            send({ type: 'error', code: 'telegram_management_failed', error: managementFailureMessage || 'A Fauna management action failed. Check resource permissions and desktop sign-in.' });
+            send({ type: 'done', finish_reason: 'management_failed' });
+            continueLoop = false;
+          } else if (_writeIntentTurn && managementToolUsed && !managementMutationUsed && !managementFailed && !codeMutationUsed
+            && inspectionOnlyNudges < MAX_INSPECTION_ONLY_NUDGES && !/^\s*(?:BLOCKED|NEEDS-INPUT)\s*:/i.test(assistantText || '')) {
+            inspectionOnlyNudges++;
+            forceToolChoice = 'fauna_manage';
+            allMessages.push({ role: 'assistant', content: assistantText || '' });
+            allMessages.push({ role: 'user', content: '[System: You only discovered or read Fauna management information, but the user requested a change. Execute the requested native fauna_manage action, or explain the exact blocker. Do not edit project files or use shell HTTP calls as a substitute for changing Fauna settings.]' });
+          } else if (_writeIntentTurn && managementToolUsed && !managementMutationUsed && !codeMutationUsed
+            && inspectionOnlyNudges >= MAX_INSPECTION_ONLY_NUDGES && !/^\s*(?:BLOCKED|NEEDS-INPUT)\s*:/i.test(assistantText || '')) {
+            send({ type: 'error', code: 'telegram_management_failed', error: 'Fauna only inspected management information; no requested change was completed. Try a more specific request.' });
+            send({ type: 'done', finish_reason: 'management_incomplete' });
+            continueLoop = false;
+          } else if (_writeIntentTurn && (!managementToolUsed || codeMutationUsed) && toolCallCount > 0 && !mutatingToolUsed && inspectionOnlyNudges < MAX_INSPECTION_ONLY_NUDGES && !/^\s*(?:BLOCKED|NEEDS-INPUT)\s*:/i.test(assistantText || '')) {
             inspectionOnlyNudges++;
             console.log('[chat] write-intent inspection-only stop detected — forcing first concrete edit (' + inspectionOnlyNudges + '/' + MAX_INSPECTION_ONLY_NUDGES + ')');
             allMessages.push({ role: 'assistant', content: assistantText || '' });
@@ -3925,7 +3979,7 @@ export function registerChatRoute(app, {
                 allMessages.push({ role: 'user', content: '[System: Completion verification FAILED. Command: `' + verificationCommand + '`. Output:\n' + result.slice(0, 8000) + '\nFix the failure and retry. Do not claim DONE: or TASK_COMPLETE until the check passes. If this is an environmental blocker, respond BLOCKED: with the actual error.]' });
               }
             }
-          } else if (_writeIntentTurn && mutatingToolUsed && !validationToolUsed && validationRequiredNudges < MAX_VALIDATION_REQUIRED_NUDGES && !/^\s*(?:BLOCKED|NEEDS-INPUT)\s*:/i.test(assistantText || '')) {
+          } else if (_writeIntentTurn && (!managementMutationUsed || codeMutationUsed) && mutatingToolUsed && !validationToolUsed && validationRequiredNudges < MAX_VALIDATION_REQUIRED_NUDGES && !/^\s*(?:BLOCKED|NEEDS-INPUT)\s*:/i.test(assistantText || '')) {
             validationRequiredNudges++;
             console.log('[chat] write-intent mutation without validation detected — forcing focused validation (' + validationRequiredNudges + '/' + MAX_VALIDATION_REQUIRED_NUDGES + ')');
             allMessages.push({ role: 'assistant', content: assistantText || '' });
@@ -3941,12 +3995,12 @@ export function registerChatRoute(app, {
           } else if (completionRequested && browserVerificationRequired && !passedBrowserVerification(browserVerification)) {
             runtimeVerificationNudges++;
             if (extensionRoot || runtimeVerificationNudges > MAX_RUNTIME_VERIFICATION_NUDGES || noTools || !browserEnabled
-              || (bodyHeadlessTask && ((_projectRecord && !_projectRecord.permissions?.browser)
+              || (bodyHeadlessTask && (projectBrowserDenied
                 || !nativeBrowserWindow(getMainWindows() || [])))) {
               const unavailable = extensionRoot
                 ? 'The required live browser-extension E2E cannot run in the in-app webview. Extension tests/build do not prove behavior in the installed extension runtime.'
                 : noTools ? 'Tool execution is disabled in this session.'
-                : (!browserEnabled || (bodyHeadlessTask && _projectRecord && !_projectRecord.permissions?.browser))
+                : (!browserEnabled || projectBrowserDenied)
                   ? 'Browser permission is disabled for this task.'
                   : bodyHeadlessTask && !nativeBrowserWindow(getMainWindows() || [])
                     ? 'No native Fauna renderer is attached; external/headless Playwright cannot replace the in-app browser.'
@@ -3954,7 +4008,7 @@ export function registerChatRoute(app, {
               const error = 'Completion blocked: mandatory in-app browser verification did not pass. '
                 + (unavailable || browserVerification?.error || 'Run a relevant UI interaction journey with DOM assertions and console checks after the latest edit; screenshots/navigation alone are not E2E.');
               qaResultSummary = { ...(qaResultSummary || {}), ok: false, browser: browserVerification || { ok: false, error } };
-              send({ type: 'error', error });
+              send({ type: 'error', code: 'browser_verification_failed', error });
               send({ type: 'task_result', status: 'BLOCKED', content: error, verification: qaResultSummary });
               send({ type: 'done', finish_reason: 'browser_verification_failed', verification: qaResultSummary });
               continueLoop = false;
@@ -4003,6 +4057,7 @@ export function registerChatRoute(app, {
             // keep continueLoop = true
           } else if (
             !declaredWorkNudgeFired &&
+            (!managementToolUsed || codeMutationUsed) &&
             !_inlineMediaTurn &&
             !mutatingToolUsed &&
             assistantText.trim() &&

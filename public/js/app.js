@@ -142,24 +142,29 @@ function _startConversationRealtimeSync() {
     var source = new EventSource(_convStreamUrl);
     window._conversationEvents = source;
     var timer = null;
+    var pending = new Map();
     source.onmessage = function(evt) {
       try {
         var msg = JSON.parse(evt.data || '{}');
-        if (msg.type === 'ready') return;
+        if (msg.type === 'ready') { _hydrateChangedServerConvs(); return; }
+        pending.set(msg.id || (msg.conversation && msg.conversation.id) || msg.type, msg);
         if (timer) clearTimeout(timer);
         timer = setTimeout(function() {
-          if (msg.type === 'upsert' && msg.conversation) {
-            _hydrateServerConvs([msg.conversation]);
-            return;
-          }
-          if (msg.type === 'delete' && msg.id) {
-            state.conversations = state.conversations.filter(function(conv) { return conv.id !== msg.id; });
-            if (typeof purgeConvDom === 'function') purgeConvDom(msg.id);
-            saveConversations();
-            renderConvList();
-            return;
-          }
-          _hydrateServerConvs();
+          pending.forEach(function(msg) {
+            if (msg.type === 'upsert' && msg.conversation) {
+              _hydrateServerConvs([msg.conversation]);
+              return;
+            }
+            if (msg.type === 'delete' && msg.id) {
+              state.conversations = state.conversations.filter(function(conv) { return conv.id !== msg.id; });
+              if (typeof purgeConvDom === 'function') purgeConvDom(msg.id);
+              saveConversations();
+              renderConvList();
+              return;
+            }
+            _hydrateServerConvs();
+          });
+          pending.clear();
         }, 120);
       } catch (_) {}
     };

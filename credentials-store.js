@@ -124,6 +124,10 @@ function listCredentials() {
   return _load().map(_meta);
 }
 
+export function isCredentialEncryptionAvailable() {
+  return !!_getSafeStorage();
+}
+
 function getCredentialMeta(id) {
   const e = _load().find(x => x.id === id);
   return e ? _meta(e) : null;

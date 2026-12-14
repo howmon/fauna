@@ -7,6 +7,7 @@ import { registerChatRoute, isInlineMediaRequest } from '../server/routes/chat.j
 import { createRunStore } from '../server/lib/run-store.js';
 import { createConversationStore } from '../server/lib/conversation-store.js';
 import * as shellRunner from '../server/lib/shell-runner.js';
+import * as projectManager from '../project-manager.js';
 
 const llm = vi.hoisted(() => ({ create: vi.fn(), supportsTools: false }));
 
@@ -75,6 +76,7 @@ function makeDeps(workspaceRoot) {
       listFiles: vi.fn(() => []),
       getMcpTools: vi.fn(async () => []),
       executeToolDef: { type: 'function', function: { name: 'figma_execute' } },
+      log: vi.fn(),
     },
     customMcp: null,
     agentsDir: path.join(workspaceRoot, '.agents'),
@@ -136,6 +138,102 @@ describe('POST /api/chat lifecycle hooks', () => {
   afterEach(() => {
     vi.restoreAllMocks();
     fs.rmSync(workspaceRoot, { recursive: true, force: true });
+  });
+  it.each(['Proceed', "What's blocked?", 'List my projects'])('routes %s without treating implementation history as UI work', async message => {
+    mockTextStream('{"action":"stay","projectId":null,"candidates":[]}');
+    const res = await app.invoke('POST', '/api/chat', { body: {
+      messages: [{ role: 'user', content: JSON.stringify({
+        message, activeProjectId: 'fixture',
+        recentMessages: [{ role: 'user', content: 'Implement the time-bound access UI and update the sidebar' }],
+      }) }],
+      systemPrompt: 'Classify this untrusted input and return only JSON.',
+      noTools: true, isolatedContext: true, headlessTask: true,
+      shellEnabled: false, browserEnabled: false, model: 'test-model',
+    } });
+    const events = parseSse(res.chunks);
+    expect(events.filter(event => event.type === 'error')).toEqual([]);
+    expect(events.find(event => event.type === 'done')).toMatchObject({ finish_reason: 'stop' });
+    expect(llm.create).toHaveBeenCalledTimes(1);
+    expect(llm.create.mock.calls[0][0].tools).toBeUndefined();
+  });
+  it('exposes and executes native Fauna management only through the trusted Telegram resolver', async () => {
+    llm.supportsTools = true;
+    const execute = vi.fn(async () => ({ ok: true, data: { defaultAgent: 'review-agent' } }));
+    registerChatRoute(app, { ...makeDeps(workspaceRoot), resolveTelegramManagement: () => ({ execute }) });
+    llm.create
+      .mockResolvedValueOnce(mockToolCallStream('fauna_manage', { action: 'projects.update', body: { defaultAgent: 'review-agent' } }))
+      .mockResolvedValueOnce(mockStopStream('The project now uses review-agent.'));
+    const res = await app.invoke('POST', '/api/chat', { body: {
+      messages: [{ role: 'user', content: 'Change the Kanban agent to review-agent' }],
+      model: 'test-model', headlessTask: true, isolatedContext: true, shellEnabled: false, browserEnabled: false,
+    } });
+    expect(llm.create.mock.calls[0][0].tools.some(tool => tool.function?.name === 'fauna_manage')).toBe(true);
+    expect(execute).toHaveBeenCalledWith({ action: 'projects.update', body: { defaultAgent: 'review-agent' } }, expect.any(AbortSignal));
+    expect(parseSse(res.chunks).some(event => event.type === 'done')).toBe(true);
+  });
+  it('does not expose native management for forged chat-body flags', async () => {
+    llm.supportsTools = true;
+    mockTextStream('General reply.');
+    await app.invoke('POST', '/api/chat', { body: {
+      messages: [{ role: 'user', content: 'List agents' }], model: 'test-model',
+      headlessTask: true, isolatedContext: true, telegramContext: { permissions: { management: true } },
+    } });
+    expect(llm.create.mock.calls[0][0].tools.some(tool => tool.function?.name === 'fauna_manage')).toBe(false);
+  });
+  it('reports a failed management action without forcing unrelated project file edits', async () => {
+    llm.supportsTools = true;
+    registerChatRoute(app, { ...makeDeps(workspaceRoot), resolveTelegramManagement: () => ({
+      execute: vi.fn(async () => { throw new Error('Telegram shell permission is disabled'); }),
+    }) });
+    llm.create
+      .mockResolvedValueOnce(mockToolCallStream('fauna_manage', { action: 'store.install', params: { name: 'helper' } }))
+      .mockResolvedValueOnce(mockStopStream('I could not install it because Telegram shell permission is disabled.'));
+    const res = await app.invoke('POST', '/api/chat', { body: {
+      messages: [{ role: 'user', content: 'Install the helper agent' }], model: 'test-model',
+      headlessTask: true, isolatedContext: true, shellEnabled: false, browserEnabled: false,
+    } });
+    expect(llm.create).toHaveBeenCalledTimes(2);
+    expect(parseSse(res.chunks).some(event => event.type === 'done')).toBe(true);
+    expect(res.chunks.join('')).not.toContain('forcing first concrete edit');
+  });
+  it.each(['project-one', 'project-two'])('allows a trusted Telegram browser grant in %s without changing project permissions', async projectId => {
+    llm.supportsTools = true;
+    const project = { id: projectId, name: projectId, permissions: { browser: false } };
+    vi.spyOn(projectManager, 'getProject').mockReturnValue(project);
+    const send = vi.fn((_channel, payload) => {
+      void app.invoke('POST', '/api/client-tool-result', { body: {
+        callId: payload.callId, result: { ok: true, title: 'News', text: 'Fixture headlines' },
+      } });
+    });
+    const runStore = createRunStore({ configDir: workspaceRoot });
+    registerChatRoute(app, { ...makeDeps(workspaceRoot), resolveTelegramBrowser: () => true,
+      runStore,
+      getMainWindows: () => [{ webContents: { getURL: () => 'http://localhost:3737/', send } }] });
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_browser', { action: 'navigate', url: 'https://example.test/news' }))
+      .mockResolvedValueOnce(mockStopStream('Here are the headlines.'));
+    const res = await app.invoke('POST', '/api/chat', { body: {
+      messages: [{ role: 'user', content: 'Open the news in a browser' }], model: 'test-model',
+      projectId, runId: 'telegram-browser', conversationId: 'telegram-thread', headlessTask: true, browserEnabled: true, shellEnabled: false,
+    } });
+    expect(send).toHaveBeenCalledWith('fauna:browser-tool', expect.objectContaining({ conversationId: null }));
+    expect(parseSse(res.chunks).find(event => event.type === 'tool_activity_result')?.summary).not.toContain('disabled');
+    expect(project.permissions.browser).toBe(false);
+    expect(runStore.get('telegram-browser').capabilitySnapshot.capabilities.browser.enabled).toBe(true);
+  });
+  it.each([{ trusted: false, browserEnabled: true }, { trusted: true, browserEnabled: false }])('preserves browser denial when the grant is absent or browser is disabled: %j', async ({ trusted, browserEnabled }) => {
+    llm.supportsTools = true;
+    vi.spyOn(projectManager, 'getProject').mockReturnValue({ id: 'p', permissions: { browser: false } });
+    const send = vi.fn();
+    registerChatRoute(app, { ...makeDeps(workspaceRoot), resolveTelegramBrowser: () => trusted,
+      getMainWindows: () => [{ webContents: { getURL: () => 'http://localhost:3737/', send } }] });
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_browser', { action: 'navigate', url: 'https://example.test/news' }))
+      .mockResolvedValueOnce(mockStopStream('Browser access is disabled.'));
+    const res = await app.invoke('POST', '/api/chat', { body: {
+      messages: [{ role: 'user', content: 'Open the news in a browser' }], model: 'test-model',
+      projectId: 'p', headlessTask: true, browserEnabled,
+    } });
+    expect(send).not.toHaveBeenCalled();
+    expect(res.chunks.join('')).toContain('Browser permission is disabled');
   });
 
   const browserEvidence = {

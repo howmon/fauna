@@ -2,6 +2,7 @@
 // Connects over LAN using the host + token obtained via QR pairing
 
 import { EventEmitter } from './events';
+import { connectTaskStream, type TaskEvent } from './task-stream';
 
 let _baseUrl = '';
 let _token = '';
@@ -189,6 +190,10 @@ export async function getTask(id: string) {
   return apiGet(`/api/tasks/${id}`);
 }
 
+export async function getTaskLive(id: string) {
+  return apiGet(`/api/tasks/${id}/live`);
+}
+
 export async function createTask(task: any) {
   return apiPost('/api/tasks', task);
 }
@@ -214,63 +219,13 @@ export async function steerTask(id: string, message: string) {
 }
 
 // SSE stream for live task updates
-export function streamTasks(onEvent: (evt: any) => void): () => void {
-  const controller = new AbortController();
-
-  fetch(`${_baseUrl}/api/tasks/stream`, {
-    headers: headers(),
-    signal: controller.signal,
-  })
-    .then(async (res) => {
-      const reader = res.body?.getReader();
-      if (!reader) return;
-      const decoder = new TextDecoder();
-      let buffer = '';
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split('\n');
-        buffer = lines.pop() || '';
-        for (const line of lines) {
-          if (!line.startsWith('data: ')) continue;
-          try { onEvent(JSON.parse(line.slice(6))); } catch {}
-        }
-      }
-    })
-    .catch(() => {});
-
-  return () => controller.abort();
+export function streamTasks(onEvent: (evt: TaskEvent) => void): () => void {
+  return connectTaskStream(`${_baseUrl}/api/tasks/stream`, _token, onEvent);
 }
 
 // Single task SSE stream
-export function streamTask(id: string, onEvent: (evt: any) => void): () => void {
-  const controller = new AbortController();
-
-  fetch(`${_baseUrl}/api/tasks/${id}/stream`, {
-    headers: headers(),
-    signal: controller.signal,
-  })
-    .then(async (res) => {
-      const reader = res.body?.getReader();
-      if (!reader) return;
-      const decoder = new TextDecoder();
-      let buffer = '';
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split('\n');
-        buffer = lines.pop() || '';
-        for (const line of lines) {
-          if (!line.startsWith('data: ')) continue;
-          try { onEvent(JSON.parse(line.slice(6))); } catch {}
-        }
-      }
-    })
-    .catch(() => {});
-
-  return () => controller.abort();
+export function streamTask(id: string, onEvent: (evt: TaskEvent) => void): () => void {
+  return connectTaskStream(`${_baseUrl}/api/tasks/${encodeURIComponent(id)}/stream`, _token, onEvent);
 }
 
 // ── Pairing ───────────────────────────────────────────────────────────────

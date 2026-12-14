@@ -554,8 +554,17 @@ async function loadMobilePairQR() {
   try {
     var res = await fetch('/api/mobile/pair');
     var data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Unable to load pairing information');
     var url = data.primaryQr;
-    if (!url) { status.textContent = 'No network interfaces found'; return; }
+    _updateTunnelBtn(!!data.tunnelUrl, data.tunnelUrl);
+    if (!url) {
+      var previousQr = document.getElementById('mobile-qr-img');
+      if (previousQr) previousQr.remove();
+      canvas.style.display = 'none';
+      status.textContent = 'Fauna is listening on this computer only. Remote pairing is unavailable.';
+      info.textContent = 'Enable Remote Access for an authenticated task-only tunnel, or use Telegram below without an inbound port. LAN pairing requires an explicitly configured network listener.';
+      return;
+    }
     // Use server-generated QR data URL (works offline in Electron)
     if (data.qrImage) {
       // Replace canvas with img if needed
@@ -585,7 +594,7 @@ async function loadMobilePairQR() {
     // Update tunnel button state
     _updateTunnelBtn(!!data.tunnelUrl, data.tunnelUrl);
   } catch (e) {
-    status.textContent = 'Failed to load pairing info';
+    status.textContent = 'Failed to load pairing info: ' + e.message;
   }
 }
 
@@ -606,7 +615,7 @@ function _updateTunnelBtn(active, url) {
   if (label) label.textContent = active ? 'Disable Remote Access' : 'Enable Remote Access';
   if (status) {
     status.style.display = active ? 'block' : 'none';
-    status.textContent = active ? 'Tunnel active: ' + url : '';
+    status.textContent = active ? 'Authenticated task-only tunnel active: ' + url : '';
   }
 }
 
@@ -630,6 +639,79 @@ async function toggleTunnel() {
     alert('Tunnel error: ' + e.message);
     _updateTunnelBtn(false);
   }
+}
+
+async function loadTelegramSettings() {
+  var status = document.getElementById('telegram-status');
+  if (!status) return;
+  try {
+    var res = await fetch('/api/telegram');
+    var data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Unable to load Telegram settings');
+    document.getElementById('telegram-enabled').checked = data.enabled;
+    document.getElementById('telegram-users').value = data.allowedUserIds.join(', ');
+    document.getElementById('telegram-shell').checked = !!data.permissions.shell;
+    document.getElementById('telegram-browser').checked = !!data.permissions.browser;
+    document.getElementById('telegram-management').checked = data.permissions.management === true;
+    document.getElementById('telegram-files').checked = data.permissions.files === true;
+    var token = document.getElementById('telegram-token');
+    var tokenToggle = document.getElementById('telegram-token-toggle');
+    var tokenHelp = document.getElementById('telegram-token-help');
+    token.disabled = !!data.environmentToken || !data.encryptedStorage;
+    tokenToggle.disabled = token.disabled;
+    token.placeholder = data.environmentToken ? 'Token supplied by the server environment' :
+      data.credentialId ? 'Paste a new bot token to replace the saved token' : 'Paste the bot token from @BotFather';
+    tokenHelp.textContent = data.environmentToken ? 'Fauna is using FAUNA_TELEGRAM_BOT_TOKEN. Change it in the server environment and restart Fauna to replace it.' :
+      !data.encryptedStorage ? 'Encrypted storage is unavailable. Use the desktop app, or set FAUNA_TELEGRAM_BOT_TOKEN before starting Fauna.' :
+      data.credentialId ? 'A bot token is already saved securely. Leave this field blank to keep it, or paste a replacement from @BotFather.' :
+      'In Telegram, send /newbot to @BotFather, then paste the bot token it gives you. This is not your Telegram password.';
+    if (token.disabled) token.value = '';
+    status.textContent = (data.running ? 'Connected to @' + data.bot : data.enabled ? 'Enabled but disconnected' : 'Disabled') +
+      (data.error ? '. ' + data.error : '') +
+      (data.environmentToken ? '. Using environment bot token.' : data.credentialId ? '. Bot token saved in the encrypted credential vault.' : '. No bot token saved yet.');
+  } catch (error) { status.textContent = error.message; }
+}
+
+function toggleTelegramTokenVisibility() {
+  var token = document.getElementById('telegram-token');
+  var button = document.getElementById('telegram-token-toggle');
+  var show = token.type === 'password';
+  token.type = show ? 'text' : 'password';
+  button.textContent = show ? 'Hide' : 'Show';
+  button.setAttribute('aria-pressed', String(show));
+  button.setAttribute('aria-label', show ? 'Hide bot token' : 'Show bot token');
+}
+
+async function saveTelegramSettings() {
+  var status = document.getElementById('telegram-status');
+  var button = document.getElementById('telegram-save');
+  var token = document.getElementById('telegram-token');
+  button.disabled = true;
+  status.textContent = 'Applying Telegram settings...';
+  try {
+    var res = await fetch('/api/telegram', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        token: token.value.trim(),
+        enabled: document.getElementById('telegram-enabled').checked,
+        allowedUserIds: document.getElementById('telegram-users').value.split(/[,\s]+/).filter(Boolean),
+        permissions: {
+          shell: document.getElementById('telegram-shell').checked,
+          browser: document.getElementById('telegram-browser').checked,
+          management: document.getElementById('telegram-management').checked,
+          files: document.getElementById('telegram-files').checked,
+        },
+      }),
+    });
+    var data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Unable to apply Telegram settings');
+    token.value = '';
+    if (token.type !== 'password') toggleTelegramTokenVisibility();
+    await loadTelegramSettings();
+  } catch (error) {
+    status.textContent = 'Unable to apply settings: ' + error.message;
+  } finally { button.disabled = false; }
 }
 
 async function loadSettingsState() {
@@ -687,6 +769,7 @@ async function loadSettingsState() {
   checkAuth();
   loadProviderStatus();
   loadMobilePairQR();
+  loadTelegramSettings();
   loadEnterpriseAuthStatus();
   loadWorkiqStatus();
 }async function checkAuth() {

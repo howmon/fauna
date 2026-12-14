@@ -3,10 +3,11 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import {
   View, Text, StyleSheet, ScrollView, TouchableOpacity, TextInput,
-  Alert, useColorScheme, RefreshControl,
+  Alert, useColorScheme, RefreshControl, AppState,
 } from 'react-native';
 import { dark, light, spacing, radius } from '../lib/theme';
 import * as api from '../lib/api';
+import type { TaskEvent } from '../lib/task-stream';
 
 interface Props {
   route: any;
@@ -21,40 +22,88 @@ export default function TaskDetailScreen({ route, navigation }: Props) {
   const [events, setEvents] = useState<any[]>([]);
   const [steerMsg, setSteerMsg] = useState('');
   const [refreshing, setRefreshing] = useState(false);
+  const [connectionError, setConnectionError] = useState('');
+  const [liveReasoning, setLiveReasoning] = useState<any[]>([]);
+  const [interrupted, setInterrupted] = useState(false);
+  const requestVersion = useRef(0);
+  const reconnect = useRef(() => {});
   const scrollRef = useRef<ScrollView>(null);
 
   const fetchTask = useCallback(async () => {
+    const version = ++requestVersion.current;
     try {
-      const data = await api.getTask(taskId);
+      const [data, live] = await Promise.all([api.getTask(taskId), api.getTaskLive(taskId)]);
+      if (version !== requestVersion.current) return;
       setTask(data);
+      setInterrupted(live.interrupted || (data.status === 'running' && !live.running));
+      setLiveReasoning(live.reasoning || []);
       navigation.setOptions({ title: data.title || taskId });
-    } catch {}
+    } catch (error) {
+      if (version === requestVersion.current) setConnectionError(error instanceof Error ? error.message : 'Unable to load task.');
+    }
   }, [taskId, navigation]);
 
   useEffect(() => {
-    fetchTask();
-    const unsub = api.streamTask(taskId, (evt) => {
+    let active = true;
+    let refreshTimer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleRefresh = () => {
+      if (refreshTimer) return;
+      refreshTimer = setTimeout(() => { refreshTimer = null; if (active) fetchTask(); }, 300);
+    };
+    const onEvent = (evt: TaskEvent) => {
+      if (!active) return;
+      if (evt.event === 'connection_error') {
+        setConnectionError(`${evt.error || 'Task connection lost.'} ${evt.retrying ? 'Reconnecting…' : 'Reconnect in Settings or refresh this task.'}`);
+        return;
+      }
+      if (evt.event === 'ready') {
+        setConnectionError('');
+        fetchTask();
+        return;
+      }
       if (evt.event === 'step' || evt.event === 'content' || evt.event === 'tool_call' || evt.event === 'reasoning') {
         setEvents((prev) => [...prev.slice(-100), evt]);
         setTimeout(() => scrollRef.current?.scrollToEnd({ animated: true }), 50);
       }
-      if (evt.event === 'done' || evt.event === 'failed' || evt.event === 'stopped') {
+      if (['started', 'completed', 'done', 'failed', 'stopped', 'paused'].includes(evt.event)) {
         fetchTask();
+        scheduleRefresh();
       }
+      if (evt.event === 'reasoning' || evt.event === 'step') scheduleRefresh();
       if (evt.event === 'progress') {
         setTask((prev: any) => prev ? { ...prev, _running: { ...prev._running, ...evt } } : prev);
       }
+    };
+    fetchTask();
+    let unsub = api.streamTask(taskId, onEvent);
+    reconnect.current = () => { unsub(); setConnectionError(''); unsub = api.streamTask(taskId, onEvent); };
+    const appState = AppState.addEventListener('change', state => {
+      unsub();
+      requestVersion.current++;
+      if (refreshTimer) { clearTimeout(refreshTimer); refreshTimer = null; }
+      if (state === 'active') {
+        fetchTask();
+        reconnect.current();
+      }
     });
-    return unsub;
+    return () => {
+      active = false;
+      requestVersion.current++;
+      reconnect.current = () => {};
+      unsub();
+      appState.remove();
+      if (refreshTimer) clearTimeout(refreshTimer);
+    };
   }, [taskId, fetchTask]);
 
   const onRefresh = async () => {
     setRefreshing(true);
+    reconnect.current();
     await fetchTask();
     setRefreshing(false);
   };
 
-  const isRunning = task?.status === 'running' || !!task?._running;
+  const isRunning = !!task?._running;
 
   async function handleRun() {
     try {
@@ -105,13 +154,14 @@ export default function TaskDetailScreen({ route, navigation }: Props) {
   if (!task) {
     return (
       <View style={[s.container, { backgroundColor: t.bg }]}>
-        <Text style={[s.loading, { color: t.textDim }]}>Loading…</Text>
+        <Text style={[s.loading, { color: t.textDim }]}>{connectionError || 'Loading…'}</Text>
+        <TouchableOpacity onPress={onRefresh}><Text style={[s.loading, { color: t.teal }]}>Retry</Text></TouchableOpacity>
       </View>
     );
   }
 
   const result = task.result;
-  const reasoning = task.result?.reasoning || [];
+  const reasoning = liveReasoning.length ? liveReasoning : task.result?.reasoning || [];
   const lastSteps = reasoning.slice(-15);
   const statusColor = task.status === 'completed' ? t.success
     : task.status === 'failed' ? t.error
@@ -120,6 +170,8 @@ export default function TaskDetailScreen({ route, navigation }: Props) {
 
   return (
     <View style={[s.container, { backgroundColor: t.bg }]}>
+      {connectionError ? <Text accessibilityRole="alert" style={{ color: t.error, padding: spacing.md }}>{connectionError}</Text> : null}
+      {interrupted ? <Text accessibilityRole="alert" style={{ color: t.warn, padding: spacing.md }}>This task was interrupted on the desktop. Review its partial results before running it again.</Text> : null}
       <ScrollView
         ref={scrollRef}
         style={s.scroll}

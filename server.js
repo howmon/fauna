@@ -76,6 +76,8 @@ import { registerUtilityRoutes } from './server/routes/utilities.js';
 import { registerProviderRoutes } from './server/routes/providers.js';
 import { registerLLMRoutes } from './server/routes/llm.js';
 import { registerMobileRoutes } from './server/routes/mobile.js';
+import { registerTelegramRoutes } from './server/routes/telegram.js';
+import { createTelegramManagement } from './server/lib/telegram-management.js';
 import { registerEnterpriseStubRoutes } from './server/routes/enterprise.js';
 import { registerAuthRoutes } from './server/routes/auth.js';
 import { createExtBridge } from './server/bridges/ext.js';
@@ -418,7 +420,22 @@ registerGitHubRoutes(app, {
 });
 
 registerProviderRoutes(app, { faunaConfigDir: FAUNA_CONFIG_DIR });
-registerMobileRoutes(app, { faunaConfigDir: FAUNA_CONFIG_DIR, port: PORT });
+const mobileRoutes = registerMobileRoutes(app, { faunaConfigDir: FAUNA_CONFIG_DIR, port: PORT });
+const telegramManagement = createTelegramManagement({
+  port: PORT,
+  onTaskStarted: ({ taskId, userId }) => telegramBridge.trackTask(taskId, userId),
+});
+const telegramBridge = registerTelegramRoutes(app, {
+  configDir: FAUNA_CONFIG_DIR,
+  tasks: { createTask, getTask, updateTask, runTask, stopTask, steerTask, isTaskRunning, subscribe },
+  projects: { getProject, getAllProjects },
+  conversationStore: _sharedConversationStore, port: PORT, getModel: () => _activeModel,
+  management: telegramManagement,
+  cancelRun: id => {
+    const run = _sharedRunStore.get(id);
+    if (run && !['completed', 'failed', 'cancelled'].includes(run.status)) _sharedRunStore.enqueueControl(id, 'cancel');
+  },
+});
 registerGenUiShareRoutes(app, { faunaConfigDir: FAUNA_CONFIG_DIR, port: PORT, appDir: __dirname });
 registerEnterpriseStubRoutes(app);
 registerAuthRoutes(app);
@@ -631,6 +648,8 @@ const playwrightMcp = registerPlaywrightMcpRoutes(app, {
   runtimeDir: FAUNA_CONFIG_DIR,
 });
 registerChatRoute(app, {
+  resolveTelegramManagement: req => telegramManagement.resolve(req),
+  resolveTelegramBrowser: req => telegramManagement.resolveBrowser(req),
   registerBackgroundBrowser: callback => { factoryBrowser = callback; },
   conversationStore: _sharedConversationStore,
   figma,
@@ -911,10 +930,19 @@ export function startServer(port) {
       });
     } catch (e) { console.warn('[server] seedDefaults failed:', e?.message || e); }
     initBotManager();
+    if (telegramBridge.status().enabled) {
+      telegramBridge.start().catch(error => console.warn('[telegram] startup failed:', error.message));
+    }
+    server.on('close', () => {
+      mobileRoutes.stop();
+      telegramBridge.stop().catch(error => console.warn('[telegram] shutdown failed:', error.message));
+    });
     server.on('error', reject);
 
     // Clean up MCP child process and Figma timers on exit
     function fullCleanup() {
+      mobileRoutes.stop();
+      telegramBridge.stop().catch(error => console.warn('[telegram] shutdown failed:', error.message));
       factory.stop();
       // Figma bridge: cancel reconnect, close WS, kill MCP child
       figma.cleanup();
