@@ -51,7 +51,7 @@ export function registerConversationRoutes(app, deps) {
     }
   }
   store.subscribe?.(event => sendConversationEvent(event.type, event.type === 'upsert'
-    ? { conversation: event.conversation } : { id: event.id }));
+    ? { conversation: event.conversation } : { id: event.id, ...(event.run ? { run: event.run, revision: event.revision } : {}) }));
 
   // ── Memory extraction (Phase 1) ────────────────────────────────────
   // Debounce per conversation: while edits stream in, we coalesce to a
@@ -151,7 +151,7 @@ export function registerConversationRoutes(app, deps) {
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('Connection', 'keep-alive');
     res.flushHeaders?.();
-    res.write(`data: ${JSON.stringify({ type: 'ready', ts: Date.now() })}\n\n`);
+    res.write(`data: ${JSON.stringify({ type: 'ready', activeRuns: store.getActiveRuns?.() || [], ts: Date.now() })}\n\n`);
     conversationSseClients.add(res);
     const keepalive = setInterval(() => {
       try { res.write(`: keepalive ${Date.now()}\n\n`); } catch (_) {}
@@ -160,6 +160,17 @@ export function registerConversationRoutes(app, deps) {
       clearInterval(keepalive);
       conversationSseClients.delete(res);
     });
+  });
+
+  app.post('/api/conversations/:id/stop', (req, res) => {
+    const runId = req.body?.runId;
+    if (typeof runId !== 'string' || !/^[a-zA-Z0-9_.-]{1,200}$/.test(runId)) {
+      return res.status(400).json({ error: 'A valid run ID is required' });
+    }
+    if (!store.cancelRun(req.params.id, runId)) {
+      return res.status(409).json({ error: 'This remote run is no longer active' });
+    }
+    res.json({ ok: true });
   });
 
   app.get('/api/conversations/:id', async (req, res) => {

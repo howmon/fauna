@@ -21,7 +21,8 @@ export function registerTelegramRoutes(app, { configDir, tasks, projects, conver
         catch { throw new TelegramConversationError('Fauna returned an unreadable installed-agent catalog.'); }
         const agents = result?.agents;
         if (!Array.isArray(agents)) throw new TelegramConversationError('Fauna returned an invalid installed-agent catalog.');
-        return agents.map(agent => ({ name: agent.name, displayName: agent.displayName, description: agent.description }))
+        return agents.map(agent => ({ name: agent.name, displayName: agent.displayName, description: agent.description,
+          ...(agent.permissions ? { permissions: agent.permissions } : {}) }))
           .filter(agent => typeof agent.name === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,179}$/.test(agent.name));
       },
     }) : undefined,

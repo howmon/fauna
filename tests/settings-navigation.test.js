@@ -15,7 +15,7 @@ describe('Telegram Settings token field', () => {
   function telegramSettings(data) {
     const nodes = new Map([
       'telegram-status', 'telegram-enabled', 'telegram-users', 'telegram-shell', 'telegram-browser',
-      'telegram-token', 'telegram-token-toggle', 'telegram-token-help', 'telegram-management', 'telegram-files', 'telegram-save', 'telegram-disable',
+      'telegram-token', 'telegram-token-toggle', 'telegram-token-help', 'telegram-management', 'telegram-files', 'telegram-inherit-conversation', 'telegram-save', 'telegram-disable',
     ].map(id => [id, { value: '', type: 'password', setAttribute: vi.fn() }]));
     const context = {
       document: { getElementById: id => nodes.get(id) },
@@ -23,7 +23,7 @@ describe('Telegram Settings token field', () => {
         enabled: false, allowedUserIds: [], permissions: {}, encryptedStorage: true, ...data,
       }) })),
     };
-    vm.runInNewContext(ui.slice(ui.indexOf('async function loadTelegramSettings()'), ui.indexOf('async function loadSettingsState()')), context);
+    vm.runInNewContext(ui.slice(ui.indexOf('function updateTelegramPermissionMode()'), ui.indexOf('async function loadSettingsState()')), context);
     return { context, nodes };
   }
 
@@ -34,6 +34,19 @@ describe('Telegram Settings token field', () => {
     expect(nodes.get('telegram-token').placeholder).toBe('Paste the bot token from @BotFather');
     expect(nodes.get('telegram-token-help').textContent).toContain('/newbot');
     expect(nodes.get('telegram-status').textContent).toContain('No bot token saved yet');
+  });
+  it('requires a desktop opt-in, saves shared mode and preserves the separate grant switches', async () => {
+    const { context, nodes } = telegramSettings({ permissions: { shell: false, browser: true } });
+    await context.loadTelegramSettings();
+    expect(nodes.get('telegram-inherit-conversation').checked).toBe(false);
+    expect(nodes.get('telegram-shell').disabled).toBe(false);
+    nodes.get('telegram-inherit-conversation').checked = true;
+    context.updateTelegramPermissionMode();
+    expect(nodes.get('telegram-shell').disabled).toBe(true);
+    expect(nodes.get('telegram-browser').disabled).toBe(true);
+    await context.saveTelegramSettings();
+    const options = context.fetch.mock.calls.find(([, options]) => options?.method === 'PUT')[1];
+    expect(JSON.parse(options.body).permissions).toMatchObject({ inheritConversation: true, shell: false, browser: true });
   });
   it('disables the saved bridge without submitting unsaved token or permission edits', async () => {
     const { context, nodes } = telegramSettings({ enabled: true });

@@ -88,6 +88,32 @@ describe('desktop-authorized Telegram management', () => {
     expect(manager.resolveBrowser(second.req)).toBe(false);
     expect(manager.resolveBrowser(authorize({ browser: false }).req)).toBe(false);
   });
+  it('resolves inherited execution grants only from a live internal token, never forged body flags', () => {
+    const controller = new AbortController();
+    const permissions = { inheritConversation: true, shell: false, browser: false, figma: false, management: false };
+    const profile = { shell: false, fileRead: ['/selected-project'] };
+    const authorization = manager.issue({ userId: '7', projectId: 'p', permissions, agentPermissions: profile, signal: controller.signal });
+    const req = { ip: '127.0.0.1', get: name => authorization.headers[name], body: {
+      shellEnabled: true, browserEnabled: true, useFigmaMCP: true, agentPermissions: { shell: true },
+    } };
+    profile.shell = true;
+    permissions.shell = true;
+    expect(manager.resolveConversationPermissions(req)).toMatchObject({
+      shell: false, browser: false, figma: false, agentPermissions: { shell: false, fileRead: ['/selected-project'] },
+    });
+    expect(manager.resolve(req)).toBeNull();
+    expect(manager.resolveBrowser(req)).toBe(false);
+    expect(manager.resolveConversationPermissions({ ...req, ip: '192.0.2.1' })).toBeNull();
+    expect(manager.resolveConversationPermissions({ ...req, get: () => 'forged' })).toBeNull();
+    controller.abort();
+    expect(manager.resolveConversationPermissions(req)).toBeNull();
+    const second = manager.issue({ userId: '7', permissions, signal: signal() });
+    const secondReq = { ip: '127.0.0.1', get: name => second.headers[name] };
+    expect(manager.resolveConversationPermissions(secondReq).shell).toBe(true);
+    second.dispose();
+    expect(manager.resolveConversationPermissions(secondReq)).toBeNull();
+    expect(manager.resolveConversationPermissions(authorize({ browser: true }).req)).toBeNull();
+  });
   it('changes the Kanban agent through the project API and persists the exact installed agent slug', async () => {
     const { context } = authorize();
     const result = await context.execute({ action: 'projects.update', body: { defaultAgent: 'review-agent' } }, signal());

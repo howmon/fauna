@@ -816,7 +816,7 @@ async function sendMessage(opts) {
   } // new user turn clears prior execution gates
   if (conv._streaming) {
     // Safety: if streaming flag is stale (>90s), force reset
-    if (Date.now() - (conv._streamingStart || 0) > 90000) {
+    if (!conv._remoteRun && Date.now() - (conv._streamingStart || 0) > 90000) {
       dbg('⚠ streaming flag stale — force reset', 'warn');
       conv._streaming = false;
       conv._autoFeedDepth = 0;
@@ -3012,6 +3012,18 @@ function showContextSummary(convId) {
 function stopGeneration() {
   var conv = getConv(state.currentId);
   if (!conv) return;
+  if (conv._remoteRun && conv._activeRunId) {
+    conv._remoteRun.label = 'Stopping generation';
+    ensureStreamingPlaceholder(conv);
+    fetch('/api/conversations/' + encodeURIComponent(conv.id) + '/stop', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ runId: conv._activeRunId }),
+    }).then(function(response) {
+      if (!response.ok) throw new Error('Unable to stop the Telegram run');
+    }).catch(function(error) { console.warn('[chat] remote cancellation failed:', error.message); showToast(error.message); });
+    setBusy(true);
+    return;
+  }
   var stoppedShell = 0;
   if (typeof stopActiveShellWorkForCurrentConversation === 'function') {
     stoppedShell = stopActiveShellWorkForCurrentConversation() || 0;

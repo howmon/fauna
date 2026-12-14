@@ -6,8 +6,8 @@
 //   POST /api/fauna/check-update   — compares local git SHA / build-info.sha
 //                                    against the selected channel
 //   POST /api/fauna/install-update — updates from origin/main in dev/git
-//                                    checkouts; packaged builds rebuild from
-//                                    the main branch source zip.
+//                                    checkouts; packaged Stable installs release
+//                                    artifacts, while Beta rebuilds main locally.
 
 import fs from 'fs';
 import path from 'path';

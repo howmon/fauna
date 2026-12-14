@@ -67,6 +67,29 @@ describe('task requirements', () => {
     expect(result.intent).toBe('Explain how to fix the current provider configuration.');
     expect(result.readOnly).toBe(true);
   });
+  it('keeps the original deliverable and source when follow-ups refine its output location', () => {
+    const goal = 'Create an audio script for the book and generate audio for each chapter and attach it here.';
+    const messages = [
+      { role: 'user', content: goal },
+      { role: 'assistant', content: 'Found /projects/book/manuscript.md; produced only part of Chapter 1.' },
+      { role: 'user', content: 'Attach it here' },
+      { role: 'user', content: 'Do it again and save it in the book folder and attach it here' },
+      { role: 'user', content: 'Use downloads folder' },
+    ];
+    const refinement = buildTaskRequirements(messages);
+    expect(refinement.intent).toContain(goal);
+    expect(refinement.intent).toContain('Use downloads folder');
+    expect(refinement.state).toMatchObject({ refinement: true, continuation: false });
+    const continuation = buildTaskRequirements([...messages, { role: 'user', content: 'Proceed' }]);
+    expect(continuation.intent).toContain(goal);
+    expect(continuation.intent).toContain('Do it again');
+    expect(continuation.intent).toContain('Use downloads folder');
+    const newTopic = buildTaskRequirements([...messages, { role: 'user', content: 'Explain how DNS works.' }]);
+    expect(newTopic.intent).toBe('Explain how DNS works.');
+    expect(newTopic.readOnly).toBe(true);
+    expect(buildTaskRequirements([...messages, { role: 'user', content: 'Create a new login screen.' }]).intent)
+      .toBe('Create a new login screen.');
+  });
 
   it('pins the active goal when numerous decisions exceed the retention limit', () => {
     const result = buildTaskRequirements([

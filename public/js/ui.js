@@ -641,6 +641,12 @@ async function toggleTunnel() {
   }
 }
 
+function updateTelegramPermissionMode() {
+  var shared = document.getElementById('telegram-inherit-conversation').checked;
+  document.getElementById('telegram-shell').disabled = shared;
+  document.getElementById('telegram-browser').disabled = shared;
+}
+
 async function loadTelegramSettings() {
   var status = document.getElementById('telegram-status');
   if (!status) return;
@@ -655,6 +661,8 @@ async function loadTelegramSettings() {
     document.getElementById('telegram-browser').checked = !!data.permissions.browser;
     document.getElementById('telegram-management').checked = data.permissions.management === true;
     document.getElementById('telegram-files').checked = data.permissions.files === true;
+    document.getElementById('telegram-inherit-conversation').checked = data.permissions.inheritConversation === true;
+    updateTelegramPermissionMode();
     var token = document.getElementById('telegram-token');
     var tokenToggle = document.getElementById('telegram-token-toggle');
     var tokenHelp = document.getElementById('telegram-token-help');
@@ -706,6 +714,7 @@ async function saveTelegramSettings() {
           browser: document.getElementById('telegram-browser').checked,
           management: document.getElementById('telegram-management').checked,
           files: document.getElementById('telegram-files').checked,
+          inheritConversation: document.getElementById('telegram-inherit-conversation').checked,
         },
       }),
     });

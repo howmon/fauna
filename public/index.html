@@ -1419,11 +1419,13 @@
           </div>
           <div id="telegram-users-help" class="settings-hint" style="margin-top:6px">Your personal numeric ID, not your @username or the bot's ID. A trusted Telegram user-ID lookup bot can show it; never send that bot your token. To authorize other people, add their IDs separated by commas.</div>
         </div>
+        <label class="settings-check-row" style="display:flex;margin:12px 0"><input id="telegram-inherit-conversation" type="checkbox" aria-describedby="telegram-inherit-help" onchange="updateTelegramPermissionMode()"> Use conversation and agent permissions</label>
+        <div id="telegram-inherit-help" class="settings-hint">Authorize every listed Telegram user to use the selected conversation and agent's shell, browser, Figma, file and network permissions without asking again for already granted access. Without an agent, normal desktop chat shell and browser access apply. Conversation restrictions still apply. Other configured tools remain available; this is not an OS sandbox. Agent changes affect the next request. Turning this off and saving stops active replies. OS permissions and sign-in remain desktop-only; unattended management and Telegram attachments still require their separate switches.</div>
         <label class="settings-check-row" style="display:flex;margin:8px 0"><input id="telegram-shell" type="checkbox"> Allow shell commands without per-command approval</label>
         <label class="settings-check-row" style="display:flex;margin:8px 0"><input id="telegram-browser" type="checkbox" aria-describedby="telegram-browser-help"> Allow browser actions without per-action approval</label>
         <div id="telegram-browser-help" class="settings-hint">Allow listed Telegram users to use the native Fauna browser in conversations across all projects. This does not change project or Kanban permissions. The browser will not interrupt an active desktop reply. Task runs still use their own permissions.</div>
         <label class="settings-check-row" style="display:flex;margin:12px 0"><input id="telegram-management" type="checkbox" aria-describedby="telegram-management-help"> Allow unattended Fauna management</label>
-        <div id="telegram-management-help" class="settings-hint">Authorize every listed user to manage Kanban cards and agents, create/edit/delete agents and projects, install store agents, and manage MCPs, skills, desktop tasks, runs, preferences and dev servers without per-action approval. Destructive changes and installations can affect this computer. Credentials, sign-in and Telegram authorization stay desktop-only. Shell and browser access still require their separate switches.</div>
+        <div id="telegram-management-help" class="settings-hint">Authorize every listed user to manage Kanban cards and agents, create/edit/delete agents and projects, install store agents, and manage MCPs, skills, desktop tasks, runs, preferences and dev servers without per-action approval. Destructive changes and installations can affect this computer. Credentials, sign-in and Telegram authorization stay desktop-only. Shell and browser access use the selected permission mode.</div>
         <label class="settings-check-row" style="display:flex;margin:12px 0"><input id="telegram-files" type="checkbox" aria-describedby="telegram-files-help"> Allow requested file attachments</label>
         <div id="telegram-files-help" class="settings-hint">Allow listed users to request individual files from this computer as Telegram attachments, including finished documents, and match filename words in a folder they explicitly name. Searches are not recursive and do not read file contents. Files leave this computer and pass through Telegram. Limit: 20 MB per file. Credentials, protected configuration and folders are blocked. This permission is separate from shell and management access.</div>
         <div class="settings-hint">Conversations and tasks use Fauna's configured AI and tools. These switches restrict shell and browser access, not all other tools. Only authorize people you trust with this computer. Messages, project context, and results pass through Telegram; avoid sensitive data. Review AI results in Fauna.</div>
@@ -1798,7 +1800,7 @@ Examples:
       <div class="settings-row" style="margin-bottom:10px">
         <div>
           <label for="fauna-update-beta">Beta updates</label>
-          <div class="settings-hint" style="margin-top:2px;font-size:10.5px">Track GitHub main and build updates locally. Stable installs published releases automatically.</div>
+          <div class="settings-hint" style="margin-top:2px;font-size:10.5px">Track GitHub main and build locally with Node.js/npm. On macOS, Beta builds are locally signed, not publisher-notarized; approval may be required. Stable uses published releases.</div>
         </div>
         <label class="settings-toggle">
           <input type="checkbox" id="fauna-update-beta" onchange="_setFaunaUpdateChannel(this.checked ? 'beta' : 'stable')">
@@ -2771,7 +2773,7 @@ Examples:
     var channel = data && data.channel || data && data.job && data.job.channel || 'stable';
     if (betaToggle) betaToggle.checked = channel === 'beta';
     if (channelHint) channelHint.textContent = channel === 'beta'
-      ? 'Beta channel · GitHub main updates require a local Node.js build.'
+      ? 'Beta channel · Local Node.js/npm build. On macOS, locally signed and not publisher-notarized; approval may be required.'
       : 'Stable channel · published GitHub releases install automatically.';
     if (!el) return;
     var job = data && data.job;

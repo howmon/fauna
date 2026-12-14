@@ -318,6 +318,9 @@ export function createConversationStore({ configDir, mode } = {}) {
     backend = createLegacyBackend({ configDir });
   }
   const listeners = new Set();
+  const activeRuns = new Map();
+  const runCancellations = new Map();
+  let runRevision = 0;
   function publish(event) {
     for (const listener of listeners) {
       try { listener(event); }
@@ -326,6 +329,23 @@ export function createConversationStore({ configDir, mode } = {}) {
   }
   return {
     ...backend,
+    getActiveRuns() { return [...activeRuns.values()]; },
+    cancelRun(id, runId) {
+      if (activeRuns.get(id)?.run.runId !== runId || !runCancellations.has(id)) return false;
+      runCancellations.get(id)();
+      return true;
+    },
+    publishRun(id, run, cancel) {
+      const event = { type: 'run', id, revision: ++runRevision, run: { ...run } };
+      if (run.status === 'running') {
+        activeRuns.set(id, event);
+        if (cancel) runCancellations.set(id, cancel);
+      } else {
+        activeRuns.delete(id);
+        runCancellations.delete(id);
+      }
+      publish(event);
+    },
     subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
     async put(id, value) {
       const conversation = await backend.put(id, value);

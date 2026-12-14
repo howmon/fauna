@@ -1,13 +1,15 @@
 // Tests for lib/self-updater.js — covers the pure logic (parsing,
 // state-machine transitions, path derivation). The network + spawn
-// orchestration is wrapped in createSelfUpdater() and exercised in
-// integration only — we don't unit-test that because it would mean
-// mocking https + child_process + fs at three different layers.
+// orchestration tests use real temporary files with fake network/process
+// boundaries; no installed app, keychain, or release service is touched.
 
-import { describe, it, expect } from 'vitest';
+import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import crypto from 'node:crypto';
+import { EventEmitter } from 'node:events';
+import { spawn, execSync } from 'child_process';
 import {
   parseGithubRepo,
   findAppBundlePath,
@@ -18,6 +20,157 @@ import {
   nextUpdateState,
   INITIAL_STATE,
 } from '../lib/self-updater.js';
+
+vi.mock('child_process', () => ({ spawn: vi.fn(), execSync: vi.fn() }));
+
+describe.runIf(process.platform === 'darwin')('macOS update orchestration', () => {
+  let root, installedApp, userData;
+  const bytes = Buffer.from('original synthetic installer fixture');
+  const publisher = 'TESTTEAM01';
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    root = fs.mkdtempSync(path.join(os.tmpdir(), 'fauna-mac-update-'));
+    installedApp = path.join(root, "installed $ app's", 'Fauna.app');
+    userData = path.join(root, 'user-data');
+    fs.mkdirSync(installedApp, { recursive: true });
+    fs.writeFileSync(path.join(installedApp, 'original.txt'), 'original installed app');
+    vi.mocked(execSync).mockReturnValue('/usr/bin/npm\n');
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  function updater({ rejectSignature = false, stagedTeam = publisher, bundleId = 'com.fauna.app' } = {}) {
+    const app = {
+      getPath: () => userData, getVersion: () => '2.2.5',
+      getAppPath: () => path.join(installedApp, 'Contents', 'Resources', 'app.asar'),
+      quit: vi.fn(),
+    };
+    vi.stubGlobal('fetch', vi.fn(async url => {
+      if (String(url).includes('/commits/main')) return new Response(JSON.stringify({ sha: 'b'.repeat(40) }));
+      if (String(url).includes('/releases?')) return new Response(JSON.stringify([{
+        tag_name: 'v2.2.6', assets: [{
+          name: process.arch === 'arm64' ? 'Fauna-2.2.6-arm64.dmg' : 'Fauna-2.2.6.dmg',
+          browser_download_url: 'https://github.com/howmon/fauna/releases/download/v2.2.6/fixture.dmg',
+          digest: 'sha256:' + crypto.createHash('sha256').update(bytes).digest('hex'),
+        }],
+      }]));
+      return new Response(bytes);
+    }));
+    vi.mocked(spawn).mockImplementation((command, args, opts = {}) => {
+      const child = new EventEmitter();
+      child.stdout = new EventEmitter();
+      child.stderr = new EventEmitter();
+      child.unref = vi.fn();
+      queueMicrotask(() => {
+        if (command === 'unzip') fs.mkdirSync(path.join(userData, 'self-update', 'fauna-main'), { recursive: true });
+        if (args.includes('electron-builder')) fs.mkdirSync(path.join(opts.cwd, 'dist',
+          process.arch === 'arm64' ? 'mac-arm64' : 'mac', 'Fauna.app'), { recursive: true });
+        if (command === '/usr/bin/hdiutil' && args[0] === 'attach') {
+          fs.mkdirSync(path.join(args[args.indexOf('-mountpoint') + 1], 'Fauna.app'), { recursive: true });
+        }
+        if (command === '/usr/bin/ditto') fs.cpSync(args[0], args[1], { recursive: true });
+        if (command === '/usr/libexec/PlistBuddy') child.stdout.emit('data', Buffer.from(bundleId + '\n'));
+        if (command === '/usr/bin/codesign' && args[0] === '-dv') {
+          child.stderr.emit('data', Buffer.from('TeamIdentifier=' + (args.at(-1) === installedApp ? 'not set' : stagedTeam) + '\n'));
+        }
+        const failed = rejectSignature && command === '/usr/bin/codesign' && args[0] === '--verify';
+        if (failed) child.stderr.emit('data', Buffer.from('signature rejected'));
+        child.emit('close', failed ? 1 : 0);
+      });
+      return child;
+    });
+    return createSelfUpdater({
+      app, log: () => {}, packageJson: {
+        version: '2.2.5', repository: { url: 'https://github.com/howmon/fauna.git' },
+        // electron-builder removes the build field from packaged metadata.
+        updateBundleId: 'com.fauna.app', updateSigningTeamId: publisher,
+      },
+    });
+  }
+
+  it('builds Beta for this architecture without publisher credentials and preserves replacement rollback', async () => {
+    vi.stubEnv('CSC_LINK', 'synthetic certificate input that must not be forwarded');
+    vi.stubEnv('CSC_KEY_PASSWORD', 'synthetic signing input');
+    const update = updater();
+    update.setChannel('beta');
+    await update.checkForUpdates();
+    expect((await update.installUpdate()).phase).toBe('complete');
+    const build = vi.mocked(spawn).mock.calls.find(([, args]) => args.includes('electron-builder'));
+    expect(build[1]).toEqual(['exec', '--', 'electron-builder', '--mac', '--' + process.arch,
+      '--dir', '--publish', 'never', '-c.mac.identity=-']);
+    expect(build[2].env.SKIP_NOTARIZE).toBe('1');
+    expect(build[2].env.CSC_IDENTITY_AUTO_DISCOVERY).toBe('false');
+    expect(build[2].env.CSC_LINK).toBeUndefined();
+    expect(build[2].env.CSC_KEY_PASSWORD).toBeUndefined();
+    expect(vi.mocked(spawn).mock.calls.some(([, args]) => args.join(' ') === 'run prepare:relay')).toBe(true);
+    const script = fs.readFileSync(path.join(userData, 'self-update', 'install-mac.sh'), 'utf8');
+    expect(script).toContain('.update-backup');
+    expect(script).toContain('if /usr/bin/ditto');
+    expect(script).not.toContain('xattr');
+    expect(script).toContain("installed $ app'\\''s/Fauna.app");
+    expect(fs.existsSync(path.join(userData, 'self-update', 'installed.json'))).toBe(false);
+    expect(fs.readFileSync(path.join(installedApp, 'original.txt'), 'utf8')).toBe('original installed app');
+  });
+
+  it.each([
+    { rejectSignature: true, error: 'signature rejected' },
+    { bundleId: 'com.wrong.app', error: 'bundle identifier' },
+  ])('does not replace the app or record a commit when local bundle verification fails: $error', async ({ error, ...options }) => {
+    const update = updater(options);
+    update.setChannel('beta');
+    await update.checkForUpdates();
+    const result = await update.installUpdate();
+    expect(result.phase).toBe('error');
+    expect(result.error).toContain(error);
+    expect(vi.mocked(spawn).mock.calls.some(([, , opts]) => opts?.detached)).toBe(false);
+    expect(fs.existsSync(path.join(userData, 'self-update', 'installed.json'))).toBe(false);
+    expect(fs.readFileSync(path.join(installedApp, 'original.txt'), 'utf8')).toBe('original installed app');
+  });
+
+  it.each([true, false])('runs the generated replacement transaction only against fixtures, successful copy: %s', async success => {
+    const update = updater();
+    update.setChannel('beta');
+    await update.checkForUpdates();
+    await update.installUpdate();
+    const builtApp = path.join(userData, 'self-update', 'source', 'dist',
+      process.arch === 'arm64' ? 'mac-arm64' : 'mac', 'Fauna.app');
+    if (success) fs.writeFileSync(path.join(builtApp, 'new.txt'), 'updated app fixture');
+    else fs.rmSync(builtApp, { recursive: true });
+    const scriptPath = path.join(userData, 'self-update', 'install-mac.sh');
+    const { execFileSync } = await vi.importActual('child_process');
+    execFileSync('/bin/zsh', ['-n', scriptPath], { stdio: 'pipe' });
+    // Exercise the real copy/rollback transaction, never the app launcher.
+    const controlledScript = fs.readFileSync(scriptPath, 'utf8')
+      .replace(/^sleep 2$/m, ':')
+      .replace(/^\s*open .*$/gm, '  :');
+    const controlledPath = scriptPath + '.fixture';
+    fs.writeFileSync(controlledPath, controlledScript);
+    const run = () => execFileSync('/bin/zsh', ['-f', controlledPath], { stdio: 'pipe' });
+    if (success) run();
+    else expect(run).toThrow();
+    if (!success) expect(fs.readFileSync(scriptPath + '.log', 'utf8')).toContain('restoring the previous app');
+    expect(fs.existsSync(path.join(installedApp, 'original.txt'))).toBe(!success);
+    expect(fs.existsSync(path.join(installedApp, 'new.txt'))).toBe(success);
+    expect(fs.existsSync(installedApp + '.update-backup')).toBe(false);
+    const marker = path.join(userData, 'self-update', 'installed.json');
+    expect(fs.existsSync(marker)).toBe(success);
+    if (success) expect(JSON.parse(fs.readFileSync(marker, 'utf8')).installedSha).toBe('b'.repeat(40));
+  });
+
+  it.each([publisher, 'OTHERTEAM1'])('verifies the pinned Stable publisher when the installed Beta app is ad-hoc signed: %s', async stagedTeam => {
+    const update = updater({ stagedTeam });
+    await update.checkForUpdates();
+    const result = await update.installUpdate();
+    expect(result.phase).toBe(stagedTeam === publisher ? 'complete' : 'error');
+    if (stagedTeam !== publisher) expect(result.error).toContain('expected publisher');
+    expect(vi.mocked(spawn).mock.calls.some(([, args]) => args.includes('electron-builder'))).toBe(false);
+    expect(vi.mocked(spawn).mock.calls.some(([, , opts]) => opts?.detached)).toBe(stagedTeam === publisher);
+  });
+});
 
 describe('update channels', () => {
   it('defaults to stable, persists beta, and shares one updater per app', () => {

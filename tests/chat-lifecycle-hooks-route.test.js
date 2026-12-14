@@ -9,6 +9,7 @@ import { createConversationStore } from '../server/lib/conversation-store.js';
 import * as shellRunner from '../server/lib/shell-runner.js';
 import * as projectManager from '../project-manager.js';
 import * as memoryStore from '../memory-store.js';
+import * as selfTools from '../self-tools.js';
 import { startEvaluationRuntime } from '../scripts/agent-quality-runtime.mjs';
 import { FAUNA_CORE_GUIDELINES, FAUNA_FRONTEND_QUALITY } from '../server/prompts/core-guidelines.js';
 
@@ -141,6 +142,39 @@ describe('POST /api/chat lifecycle hooks', () => {
   afterEach(() => {
     vi.restoreAllMocks();
     fs.rmSync(workspaceRoot, { recursive: true, force: true });
+  });
+  it('accepts the audio tool’s successful duration/decode check without repeatedly demanding code validation', async () => {
+    llm.supportsTools = true;
+    vi.spyOn(selfTools, 'executeSelfTool').mockResolvedValue(JSON.stringify({
+      ok: true, path: '/cache/chapter1.mp3', durationSec: 42, url: '/api/kokoro-audio/chapter1.mp3',
+    }));
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_speak', { text: 'Original fixture narration.' }))
+      .mockResolvedValueOnce(mockStopStream('DONE:\nGenerated /cache/chapter1.mp3; the audio tool decoded 42 seconds of audio.'));
+    const res = await app.invoke('POST', '/api/chat', { body: {
+      messages: [{ role: 'user', content: 'Create audio narration for this original fixture.' }], model: 'test-model',
+      headlessTask: true, autonomousMode: true, isolatedContext: true,
+    } });
+    expect(parseSse(res.chunks)).toContainEqual(expect.objectContaining({ type: 'task_result', status: 'DONE' }));
+    expect(llm.create).toHaveBeenCalledTimes(2);
+    expect(JSON.stringify(llm.create.mock.calls)).not.toContain('you have not validated it');
+  });
+  it('cannot elevate signed inherited shell denials using request-body execution flags', async () => {
+    llm.supportsTools = true;
+    const runShell = vi.spyOn(shellRunner, 'runShell').mockResolvedValue({ stdout: 'unexpected execution', stderr: '', exitCode: 0 });
+    registerChatRoute(app, { ...makeDeps(workspaceRoot), resolveTelegramConversationPermissions: () => ({
+      shell: false, browser: false, figma: false, agentPermissions: { shell: false },
+    }) });
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_shell_exec', { command: 'echo permission-fixture' }))
+      .mockResolvedValueOnce(mockStopStream('The selected profile does not grant shell access.'));
+    const res = await app.invoke('POST', '/api/chat', { body: {
+      messages: [{ role: 'user', content: 'Use the shell for a permission fixture.' }], model: 'test-model',
+      headlessTask: true, autonomousMode: false, shellEnabled: true, browserEnabled: true,
+      useFigmaMCP: true, agentPermissions: { shell: true },
+    } });
+    expect(runShell).not.toHaveBeenCalled();
+    expect(parseSse(res.chunks).some(event => event.type === 'error')).toBe(false);
+    const toolMessages = llm.create.mock.calls.flatMap(([params]) => params.messages.filter(message => message.role === 'tool'));
+    expect(JSON.stringify(toolMessages)).toContain('Shell access is disabled');
   });
   it.each([false, true])('keeps authorized MCP tools and capability guidance with isolatedContext=%s', async isolatedContext => {
     llm.supportsTools = true;

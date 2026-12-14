@@ -36,14 +36,14 @@ export function validateTelegramConfig(input) {
     enabled: input.enabled,
     allowedUserIds: [...new Set(input.allowedUserIds)],
     credentialId: typeof input.credentialId === 'string' ? input.credentialId : '',
-    permissions: { shell: input.permissions?.shell === true, browser: input.permissions?.browser === true, management: input.permissions?.management === true, files: input.permissions?.files === true, figma: false },
+    permissions: { shell: input.permissions?.shell === true, browser: input.permissions?.browser === true, management: input.permissions?.management === true, files: input.permissions?.files === true, inheritConversation: input.permissions?.inheritConversation === true, figma: false },
   };
 }
 
 export function createTelegramBridge({ configDir, tasks, getToken, conversations, fetchImpl = runtimeFetch }) {
   const configFile = path.join(configDir, 'telegram.json');
   const stateFile = path.join(configDir, 'telegram-state.json');
-  const defaults = { enabled: false, allowedUserIds: [], credentialId: '', permissions: { shell: false, browser: false, management: false, files: false, figma: false } };
+  const defaults = { enabled: false, allowedUserIds: [], credentialId: '', permissions: { shell: false, browser: false, management: false, files: false, inheritConversation: false, figma: false } };
   function read(file, fallback) {
     try { return JSON.parse(fs.readFileSync(file, 'utf8')); }
     catch (error) {

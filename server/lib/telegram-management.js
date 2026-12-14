@@ -120,10 +120,10 @@ function checkExecution(permissions, grants, defaultShell = false) {
 
 export function createTelegramManagement({ port, fetchImpl = runtimeFetch, onTaskStarted = () => undefined }) {
   const contexts = new Map();
-  function issue({ userId, projectId, permissions, signal }) {
-    if (permissions.management !== true && permissions.browser !== true) return { headers: {}, dispose() {} };
+  function issue({ userId, projectId, permissions, agentPermissions, signal }) {
+    if (permissions.management !== true && permissions.browser !== true && permissions.inheritConversation !== true) return { headers: {}, dispose() {} };
     const token = crypto.randomBytes(32).toString('hex');
-    const scope = { userId, projectId, permissions: { ...permissions }, signal };
+    const scope = { userId, projectId, permissions: { ...permissions }, agentPermissions: agentPermissions ? structuredClone(agentPermissions) : undefined, signal };
     contexts.set(token, scope);
     const dispose = () => { contexts.delete(token); signal.removeEventListener('abort', dispose); };
     signal.addEventListener('abort', dispose, { once: true });
@@ -140,6 +140,11 @@ export function createTelegramManagement({ port, fetchImpl = runtimeFetch, onTas
   }
   function resolveBrowser(req) {
     return resolveAuthorization(req)?.scope.permissions.browser === true;
+  }
+  function resolveConversationPermissions(req) {
+    const scope = resolveAuthorization(req)?.scope;
+    if (scope?.permissions.inheritConversation !== true) return null;
+    return { ...scope.permissions, agentPermissions: scope.agentPermissions };
   }
   function resolve(req) {
     const authorization = resolveAuthorization(req);
@@ -255,5 +260,5 @@ export function createTelegramManagement({ port, fetchImpl = runtimeFetch, onTas
     }
     return { execute };
   }
-  return { issue, resolve, resolveBrowser };
+  return { issue, resolve, resolveBrowser, resolveConversationPermissions };
 }

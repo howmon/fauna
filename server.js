@@ -650,6 +650,7 @@ const playwrightMcp = registerPlaywrightMcpRoutes(app, {
 registerChatRoute(app, {
   resolveTelegramManagement: req => telegramManagement.resolve(req),
   resolveTelegramBrowser: req => telegramManagement.resolveBrowser(req),
+  resolveTelegramConversationPermissions: req => telegramManagement.resolveConversationPermissions(req),
   registerBackgroundBrowser: callback => { factoryBrowser = callback; },
   conversationStore: _sharedConversationStore,
   figma,

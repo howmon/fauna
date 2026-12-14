@@ -395,6 +395,7 @@ export function buildToolActivityResult(toolName, args = {}, result) {
     return {
       status: 'completed',
       summary: [selectedLines ? `${selectedLines} lines` : '', Number(parsed.bytes) >= 0 ? `${Number(parsed.bytes).toLocaleString()} bytes` : '', parsed.truncated ? 'truncated' : ''].filter(Boolean).join(' · '),
+      ...(parsed.ok === true && typeof parsed.path === 'string' && path.isAbsolute(parsed.path) ? { paths: [parsed.path] } : {}),
     };
   }
   if (toolName === 'fauna_grep' && parsed) {
@@ -407,7 +408,19 @@ export function buildToolActivityResult(toolName, args = {}, result) {
     return { status: 'completed', summary: `${Number(parsed.count) || 0} language diagnostics · ${parsed.engine || 'language service'}` };
   }
   if (toolName === 'fauna_file_search' && parsed) {
-    return { status: 'completed', summary: `${Number(parsed.count) || 0} files found${parsed.truncated ? ' · truncated' : ''}` };
+    const paths = parsed.ok === true && typeof parsed.root === 'string' && path.isAbsolute(parsed.root) && Array.isArray(parsed.files)
+      ? parsed.files.filter(file => typeof file === 'string').slice(0, 20).map(file => path.resolve(parsed.root, file)) : [];
+    return { status: 'completed', summary: `${Number(parsed.count) || 0} files found${parsed.truncated ? ' · truncated' : ''}`,
+      ...(paths.length ? { paths } : {}) };
+  }
+  if (toolName === 'fauna_speak' || toolName === 'fauna_podcast') {
+    if (parsed?.ok !== true || typeof parsed.path !== 'string' || !path.isAbsolute(parsed.path)) {
+      return { status: 'failed', summary: 'Audio output was not confirmed' };
+    }
+    const durationSec = Number.isFinite(parsed.durationSec) && parsed.durationSec > 0 ? parsed.durationSec : null;
+    return { status: 'completed', summary: `Audio saved: ${parsed.path}${durationSec ? ` (${durationSec}s, decoded by the audio tool)` : ''}`, artifacts: [{ kind: 'audio', path: parsed.path,
+      ...(durationSec ? { durationSec } : {}),
+      ...(typeof parsed.url === 'string' ? { url: parsed.url } : {}) }] };
   }
   if (toolName === 'fauna_apply_patch') {
     if (!parsed || !Array.isArray(parsed.results)) return { status: 'failed', summary: 'Patch result was not confirmed' };
@@ -633,6 +646,7 @@ export function registerChatRoute(app, {
   conversationStore = null,
   resolveTelegramManagement = () => null,
   resolveTelegramBrowser = () => false,
+  resolveTelegramConversationPermissions = () => null,
 }) {
   // ── File-edit undo ledger ─────────────────────────────────────────────
   // Stores old file contents from the most recent AI turn per conversation
@@ -823,7 +837,7 @@ export function registerChatRoute(app, {
       ownedClientToolCallIds.clear();
     };
     res.on('close', detachClient);
-    const { messages = [], model = 'claude-sonnet-4.6', systemPrompt = '', useFigmaMCP = false, contextSummary = '',
+    const { messages = [], model = 'claude-sonnet-4.6', systemPrompt = '', useFigmaMCP: bodyUseFigmaMCP = false, contextSummary = '',
         thinkingBudget = 'high', maxContextTurns = 20, agentName = null,
         projectId = null, projectContextIds = null, runId = null, isDelegation = false,
         sourceId = null, projectSearchApply = false,
@@ -833,7 +847,7 @@ export function registerChatRoute(app, {
         autonomousMode: bodyAutonomousMode = null,
         acceptanceCriteria: bodyAcceptance = null,
         qa: bodyQa = null,
-        taskCwd = null, shellEnabled = true, browserEnabled = true, workItemId = null,
+        taskCwd = null, shellEnabled: bodyShellEnabled = true, browserEnabled: bodyBrowserEnabled = true, workItemId = null,
         deploy: bodyDeploy = null,
         deployApproved: bodyDeployApproved = false,
         headlessTask: bodyHeadlessTask = false,
@@ -843,6 +857,11 @@ export function registerChatRoute(app, {
     const isCLI = clientContext === 'cli';
     const telegramManagement = resolveTelegramManagement(req);
     const telegramBrowserAllowed = resolveTelegramBrowser(req) === true;
+    const inheritedTelegramPermissions = resolveTelegramConversationPermissions(req);
+    const shellEnabled = inheritedTelegramPermissions ? inheritedTelegramPermissions.shell === true : bodyShellEnabled;
+    const browserEnabled = inheritedTelegramPermissions ? inheritedTelegramPermissions.browser === true : bodyBrowserEnabled;
+    const useFigmaMCP = inheritedTelegramPermissions ? inheritedTelegramPermissions.figma === true : bodyUseFigmaMCP;
+    if (inheritedTelegramPermissions?.agentPermissions) req.body.agentPermissions = inheritedTelegramPermissions.agentPermissions;
     const isolateContext = isolatedContext === true || clientContext === 'automation-generator';
     const isProjectSearch = clientContext === 'project-search';
 
@@ -3528,6 +3547,9 @@ export function registerChatRoute(app, {
                   }
                 }
                 if (VALIDATION_TOOLS.has(toolName)) validationToolUsed = true;
+                if (!codeMutationUsed && (toolName === 'fauna_speak' || toolName === 'fauna_podcast')) {
+                  validationToolUsed = activityResult.artifacts?.some(artifact => artifact.durationSec > 0) === true;
+                }
                 if (toolName === 'fauna_shell_exec') {
                   if (!_isReadOnlyShellCommand(args?.command)) {
                     uiChangeDetected ||= isUiChange(args?.command, [args?.command || '']);

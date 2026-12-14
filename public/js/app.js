@@ -70,6 +70,7 @@ async function _hydrateServerConvs(incomingConvs) {
         merged = true;
       } else {
         var local = state.conversations.find(function(c) { return c.id === sc.id; });
+        if (local && local._streaming && !local._remoteRun) return;
         var serverNewer    = (sc.updatedAt || sc.createdAt || 0) > (local.updatedAt || local.createdAt || 0);
         var serverHasMore  = (sc.messages || []).length > (local.messages || []).length;
         // If the local cache is truncated, the server copy (which now holds
@@ -135,6 +136,40 @@ function _hydrateChangedServerConvs() {
   return _changedHydrationInFlight;
 }
 
+var _remoteRunRevisions = new Map();
+function _applyRemoteConversationRun(msg) {
+  if ((_remoteRunRevisions.get(msg.id) || 0) >= msg.revision) return;
+  _remoteRunRevisions.set(msg.id, msg.revision);
+  var conv = getConv(msg.id);
+  if (!conv || !msg.run) return;
+  if (conv._streaming && !conv._remoteRun) return;
+  var running = msg.run.status === 'running';
+  conv._remoteRun = running ? msg.run : null;
+  conv._streaming = running;
+  conv._streamingStart = running ? Date.now() : null;
+  conv._activeRunId = running ? msg.run.runId : null;
+  renderConvList();
+  if (state.currentId === msg.id) {
+    if (typeof ensureStreamingPlaceholder === 'function' && running) ensureStreamingPlaceholder(conv);
+    if (typeof setBusy === 'function') setBusy(running);
+  }
+  if (!running) {
+    fetch('/api/conversations/' + encodeURIComponent(msg.id)).then(function(response) {
+      if (!response.ok) throw new Error('Unable to refresh completed remote conversation');
+      return response.json();
+    }).then(function(conversation) {
+      if (_remoteRunRevisions.get(msg.id) !== msg.revision) return;
+      if (conv._streaming && !conv._remoteRun) return;
+      Object.assign(conv, conversation);
+      if (state.currentId === msg.id) {
+        purgeConvDom(msg.id);
+        loadConversation(msg.id, { preserveAppPage: true });
+        if (msg.run.error && typeof showToast === 'function') showToast(msg.run.error);
+      }
+    }).catch(function(error) { console.warn('[conversations] remote run refresh failed:', error.message); });
+  }
+}
+
 function _startConversationRealtimeSync() {
   if (!window.EventSource || window._conversationEvents) return;
   try {
@@ -146,7 +181,35 @@ function _startConversationRealtimeSync() {
     source.onmessage = function(evt) {
       try {
         var msg = JSON.parse(evt.data || '{}');
-        if (msg.type === 'ready') { _hydrateChangedServerConvs(); return; }
+        if (msg.type === 'ready') {
+          _remoteRunRevisions.clear();
+          var activeRuns = msg.activeRuns || [];
+          state.conversations.forEach(function(conv) {
+            if (!conv._remoteRun || activeRuns.some(function(run) { return run.id === conv.id; })) return;
+            conv._remoteRun = null;
+            conv._streaming = false;
+            conv._activeRunId = null;
+            if (state.currentId === conv.id) {
+              purgeConvDom(conv.id);
+              loadConversation(conv.id, { preserveAppPage: true });
+              if (typeof setBusy === 'function') setBusy(false);
+            }
+          });
+          _hydrateChangedServerConvs();
+          activeRuns.forEach(function(run) { source.onmessage({ data: JSON.stringify(run) }); });
+          return;
+        }
+        if (msg.type === 'run') {
+          if (!getConv(msg.id)) {
+            fetch('/api/conversations/' + encodeURIComponent(msg.id)).then(function(response) {
+              if (!response.ok) throw new Error('Unable to load running remote conversation');
+              return response.json();
+            }).then(function(conv) { return _hydrateServerConvs([conv]); })
+              .then(function() { _applyRemoteConversationRun(msg); })
+              .catch(function(error) { console.warn('[conversations] remote run hydration failed:', error.message); });
+          } else _applyRemoteConversationRun(msg);
+          return;
+        }
         pending.set(msg.id || (msg.conversation && msg.conversation.id) || msg.type, msg);
         if (timer) clearTimeout(timer);
         timer = setTimeout(function() {

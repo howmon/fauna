@@ -3,6 +3,11 @@ const MAX_REQUEST_CHARS = 1000;
 const CONTINUATION = /^\s*(?:continue|proceed|go ahead|keep going|do it|fix|yes|ok|okay)[.! ]*$/i;
 const READ_ONLY_FOLLOWUP = /^(?:(?:please|can you|could you|would you)\s+)?(?:show|explain|describe|summarize|list|inspect|check|test|debug|compare|review|what|why|how)\b/i;
 const TASK_START = /^(?:(?:please|can you|could you|would you)\s+)?(?:implement|fix|resolve|repair|build|create|write|rewrite|generate|refactor|migrate|install|remove|delete|add|update|change|modify|edit|extract|integrate|make)\b/i;
+const TASK_REFINEMENT = /^(?:please\s+)?(?:(?:attach|send|save|put|find|locate|redo|regenerate)\s+(?:it|them|that|those|this)(?:\s|[.!?]|$)|do\s+it\s+again\b|use\s+(?:(?:the|my|this|that)\s+)?(?:downloads?|documents|desktop|project)\s+folder\b)/i;
+
+export function isImplementationIntent(text) {
+  return TASK_START.test(String(text || '')) && !READ_ONLY_FOLLOWUP.test(String(text || ''));
+}
 
 function textOf(message) {
   if (message?.role !== 'user') return '';
@@ -43,7 +48,7 @@ export function buildTaskRequirements(messages = [], stored = null) {
   const latest = messages.slice().reverse().map(textOf).find(Boolean) || '';
   let taskStart = 0;
   for (let index = 0; index < retained.length; index++) {
-    if (TASK_START.test(retained[index]) || READ_ONLY_FOLLOWUP.test(retained[index])) taskStart = index;
+    if (!TASK_REFINEMENT.test(retained[index]) && (TASK_START.test(retained[index]) || READ_ONLY_FOLLOWUP.test(retained[index]))) taskStart = index;
   }
   const activeRequests = retained.slice(taskStart);
   const activeBounded = activeRequests.length <= MAX_REQUESTS ? activeRequests
@@ -51,7 +56,8 @@ export function buildTaskRequirements(messages = [], stored = null) {
   const bounded = retained.length <= MAX_REQUESTS ? retained
     : activeBounded;
   const continuation = !latest || CONTINUATION.test(latest);
-  const intent = continuation ? activeBounded.join('\n') : latest;
+  const refinement = TASK_REFINEMENT.test(latest);
+  const intent = continuation || refinement ? activeBounded.join('\n') : latest;
   const truncated = retained.some(text => text.includes('[request middle omitted]'))
     || activeRequests.length > MAX_REQUESTS;
   return {
@@ -62,6 +68,7 @@ export function buildTaskRequirements(messages = [], stored = null) {
       source: 'user-messages',
       currentRequest: latest.slice(0, MAX_REQUEST_CHARS),
       continuation,
+      refinement,
       intent,
       truncated,
     },

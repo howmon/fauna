@@ -75,6 +75,23 @@ describe('structured chat tool activity descriptors', () => {
       ok: true, bytes: 1200, totalLines: 80, content: 'private source content', truncated: false,
     }))).toEqual({ status: 'completed', summary: '11 lines · 1,200 bytes' });
   });
+  it('retains observed absolute source paths and generated media paths without leaking file contents', () => {
+    expect(buildToolActivityResult('fauna_file_search', {}, {
+      ok: true, root: '/projects/book', files: ['manuscript.md'], count: 1,
+    })).toMatchObject({ paths: ['/projects/book/manuscript.md'] });
+    expect(buildToolActivityResult('fauna_read_file', {}, {
+      ok: true, path: '/projects/book/manuscript.md', totalLines: 5, content: 'PRIVATE_MANUSCRIPT',
+    })).toMatchObject({ paths: ['/projects/book/manuscript.md'] });
+    const result = buildToolActivityResult('fauna_speak', {}, JSON.stringify({
+      ok: true, path: '/cache/chapter1.mp3', url: '/api/kokoro-audio/chapter1.mp3', text: 'PRIVATE_MANUSCRIPT',
+    }));
+    expect(result).toMatchObject({ status: 'completed', artifacts: [{ kind: 'audio', path: '/cache/chapter1.mp3' }] });
+    expect(JSON.stringify(result)).not.toContain('PRIVATE_MANUSCRIPT');
+    expect(buildToolActivityResult('fauna_speak', {}, { ok: false, error: 'Synthesis failed', path: '/cache/stale.mp3' }))
+      .not.toHaveProperty('artifacts');
+    expect(buildToolActivityResult('fauna_podcast', {}, { ok: true, url: '/api/kokoro-audio/missing.mp3' }))
+      .toMatchObject({ status: 'failed' });
+  });
   it('emits live-web evidence only for successful readable HTTP page extraction, not navigation or screenshots', () => {
     const result = { ok: true, url: 'https://www.cnn.com/', text: 'Current coverage. https://www.cnn.com/world' };
     expect(buildToolActivityResult('fauna_browser', { action: 'extract' }, JSON.stringify(result))).toMatchObject({

@@ -68,6 +68,7 @@ describe('Telegram desktop-only configuration', () => {
     fs.mkdirSync(agentDir);
     fs.writeFileSync(path.join(agentDir, 'agent.json'), JSON.stringify({
       name: 'coworker', displayName: 'Coworker', description: 'Fixture agent', systemPrompt: 'Not part of the routing catalog.',
+      permissions: { shell: true, browser: false, fileRead: ['/fixture-project'] },
     }));
     registerAgentRoutes(app, { express, agentsDir: dir, iterAgentDirs: () => [{ name: 'coworker', agentDir, source: 'user' }] });
     let getAgents;
@@ -81,7 +82,8 @@ describe('Telegram desktop-only configuration', () => {
     });
     try {
       expect(await getAgents(new AbortController().signal)).toEqual([
-        { name: 'coworker', displayName: 'Coworker', description: 'Fixture agent' },
+        { name: 'coworker', displayName: 'Coworker', description: 'Fixture agent',
+          permissions: { shell: true, browser: false, fileRead: ['/fixture-project'] } },
       ]);
     } finally { await probe.stop(); }
   });
@@ -119,5 +121,22 @@ describe('Telegram desktop-only configuration', () => {
     expect(response.status).toBe(200);
     expect((await response.json()).permissions).toMatchObject({ management: true, shell: false, browser: false });
     expect(JSON.parse(fs.readFileSync(path.join(dir, 'telegram.json'))).permissions.management).toBe(true);
+  });
+  it('requires desktop consent to persist inheritance and ignores non-boolean opt-ins', async () => {
+    expect(bridge.status().permissions.inheritConversation).toBe(false);
+    const settings = { enabled: false, allowedUserIds: ['7'], permissions: { inheritConversation: true } };
+    expect((await fetch(url, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(settings) })).status).toBe(403);
+    expect(bridge.status().permissions.inheritConversation).toBe(false);
+    const accepted = await fetch(url, { method: 'PUT', headers, body: JSON.stringify(settings) });
+    expect(accepted.status).toBe(200);
+    expect((await accepted.json()).permissions).toMatchObject({ inheritConversation: true, management: false, files: false });
+    expect(JSON.parse(fs.readFileSync(path.join(dir, 'telegram.json'))).permissions.inheritConversation).toBe(true);
+    for (const value of [false, 'true', undefined]) {
+      const response = await fetch(url, { method: 'PUT', headers, body: JSON.stringify({
+        ...settings, permissions: { inheritConversation: value },
+      }) });
+      expect(response.status).toBe(200);
+      expect((await response.json()).permissions.inheritConversation).toBe(false);
+    }
   });
 });

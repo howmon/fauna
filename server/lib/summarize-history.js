@@ -23,6 +23,9 @@ export function formatActivityEvidence(activity) {
       details: entry.activity,
       command: entry.command || undefined,
       result: entry.resultSummary || undefined,
+      status: entry.status || undefined,
+      paths: entry.paths,
+      artifacts: entry.artifacts,
       output: clipText(String(entry.output || ''), 1000),
     });
   }).filter(Boolean);

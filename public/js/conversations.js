@@ -675,6 +675,20 @@ function ensureStreamingPlaceholder(conv) {
   var convInner = getConvInner(conv.id);
   if (!convInner) return;
   var liveMessages = Array.from(convInner.querySelectorAll('.msg.ai[data-streaming-live="1"]'));
+  if (conv._remoteRun) {
+    var remoteEl = liveMessages[0] || createMessageEl('ai', null);
+    remoteEl.dataset.streamingLive = '1';
+    var remoteBody = remoteEl.querySelector('.msg-body');
+    if (remoteBody) {
+      remoteBody.innerHTML = (conv._remoteRun.content ? renderMarkdown(conv._remoteRun.content) : '') +
+        '<div class="thinking streaming-status"><div class="think-dot"></div>' +
+        '<span class="thinking-label">' + escHtml(conv._remoteRun.label || 'Fauna is working') + '</span></div>';
+    }
+    if (!liveMessages.length) convInner.appendChild(remoteEl);
+    liveMessages.slice(1).forEach(function(el) { el.remove(); });
+    Array.from(convInner.querySelectorAll('.suggestion-bar')).forEach(function(old) { old.remove(); });
+    return;
+  }
   if (liveMessages.length) {
     // A live assistant turn owns the bottom slot; drop stale recommendations
     // from the previous completed turn so they do not sit under streaming text.

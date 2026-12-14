@@ -2,10 +2,39 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createTelegramChatClient, createTelegramConversationService, formatTelegramText } from '../server/lib/telegram-conversation.js';
+import { createTelegramChatClient, createTelegramConversationService, formatTelegramText, resolveTelegramConversationPermissions } from '../server/lib/telegram-conversation.js';
 import { createConversationStore } from '../server/lib/conversation-store.js';
 import * as nativeFetch from '../server/copilot/native-https-fetch.js';
 import { browserWebEvidence } from '../lib/web-evidence.js';
+
+describe('Telegram conversation permission inheritance', () => {
+  it.each([undefined, false, 'true'])('retains separate grants without literal opt-in: %s', inheritConversation => {
+    const grants = { inheritConversation, shell: false, browser: true };
+    expect(resolveTelegramConversationPermissions({ agentName: 'agent' }, [
+      { name: 'agent', permissions: { shell: true, browser: false } },
+    ], grants)).toEqual({ permissions: grants });
+  });
+  it('uses desktop chat defaults only with opt-in, and respects explicit conversation restrictions', () => {
+    expect(resolveTelegramConversationPermissions({ config: { permissions: { browser: false } } }, [], {
+      inheritConversation: true, shell: false, browser: true, management: false, files: false,
+    })).toEqual({ permissions: { inheritConversation: true, shell: true, browser: false, figma: false, management: false, files: false } });
+  });
+  it('never expands an agent denial using conversation or separate Telegram grants', () => {
+    expect(resolveTelegramConversationPermissions({ agentName: 'agent', config: { permissions: { shell: true, browser: false } } }, [
+      { name: 'agent', permissions: { shell: false, browser: true, figma: false } },
+      { name: 'other', permissions: { shell: true, browser: true, figma: true } },
+    ], { inheritConversation: true, shell: true, browser: true })).toMatchObject({
+      permissions: { shell: false, browser: false, figma: false },
+    });
+  });
+  it('fails explicitly for missing agents or malformed permission profiles', () => {
+    expect(() => resolveTelegramConversationPermissions({ agentName: 'missing' }, [], { inheritConversation: true })).toThrow('no longer installed');
+    expect(() => resolveTelegramConversationPermissions({ agentName: 'bad' }, [
+      { name: 'bad', permissions: [] },
+    ], { inheritConversation: true })).toThrow('invalid permissions');
+    expect(() => resolveTelegramConversationPermissions({ config: { permissions: false } }, [], { inheritConversation: true })).toThrow('invalid permissions');
+  });
+});
 
 describe('Telegram project conversations', () => {
   let dir, store, chat, service, session, list, saveSession;
@@ -35,9 +64,152 @@ describe('Telegram project conversations', () => {
     const params = chat.mock.calls.at(-1)[0];
     expect(params).toMatchObject({ projectId: null, shellEnabled: false, browserEnabled: false });
     expect(params.systemPrompt).toContain('No project is selected');
+    expect(params).not.toHaveProperty('autonomousMode');
     expect((await store.get(session.conversations.general)).messages).toEqual([
       { role: 'user', content: 'How are you?' }, { role: 'assistant', content: 'Here is the answer.' },
     ]);
+  });
+  it('retains source observations across replies instead of mistaking an output folder for a source folder', async () => {
+    session.conversations.general = 'book-thread';
+    const observations = [
+      { label: 'Searched for files', activity: { kind: 'search', toolName: 'fauna_file_search', scope: '/projects/book' },
+        status: 'completed', paths: ['/projects/book/manuscript.md'], resultSummary: '1 files found' },
+      { label: 'Read manuscript', activity: { kind: 'read', toolName: 'fauna_read_file', path: 'manuscript.md' },
+        status: 'completed', paths: ['/projects/book/manuscript.md'], resultSummary: '120 lines' },
+    ];
+    await store.put('book-thread', { title: 'Book', messages: [
+      { role: 'user', content: 'Create chapter audio from the manuscript.' },
+      { role: 'assistant', content: 'Found the source.', activity: observations },
+    ] });
+    await reply('Use downloads folder');
+    const request = chat.mock.calls.at(-1)[0];
+    expect(request.autonomousMode).toBe(true);
+    expect(request.messages[1].content).toContain('TOOL ACTIVITY OBSERVATIONS');
+    expect(request.messages[1].content).toContain('/projects/book/manuscript.md');
+    expect(JSON.parse(chat.mock.calls[0][0].messages[0].content).recentMessages[1].observations).toContain('/projects/book/manuscript.md');
+    expect((await store.get('book-thread')).messages[1].content).toBe('Found the source.');
+  });
+  it('delivers every generated audio output by its observed path rather than returning local player links', async () => {
+    chat.mockResolvedValueOnce('{"action":"stay","sendAfterReply":true}').mockImplementationOnce(async params => {
+      for (const chapter of [1, 2]) {
+        params.onActivity({ type: 'tool_call', callId: `audio-${chapter}`, name: 'fauna_speak' });
+        params.onActivity({ type: 'tool_activity_result', callId: `audio-${chapter}`, name: 'fauna_speak', status: 'completed',
+          summary: 'Audio generated', artifacts: [{ kind: 'audio', path: `/cache/chapter${chapter}.mp3` }] });
+      }
+      return 'Generated two chapters. /api/kokoro-audio/chapter1.mp3';
+    });
+    const deliverFile = vi.fn(async file => path.basename(file));
+    const result = await reply('Create audio for both chapters and attach them here', { permissions: { files: true }, deliverFile });
+    expect(deliverFile.mock.calls.map(([file]) => file)).toEqual(['/cache/chapter1.mp3', '/cache/chapter2.mp3']);
+    expect(chat).toHaveBeenCalledTimes(2);
+    expect(result).toContain('Sent chapter2.mp3 as a Telegram attachment.');
+    const saved = await store.get(session.activeConversationId);
+    expect(saved.telegramPendingDelivery).toBeNull();
+    expect(saved.messages.at(-1).activity.filter(entry => entry.label === 'Telegram attachment')).toHaveLength(2);
+  });
+  it('carries an explicit attachment request through missing-input and output-folder follow-ups, but not a new topic', async () => {
+    chat.mockResolvedValueOnce('{"action":"stay","sendAfterReply":true}').mockImplementationOnce(async params => {
+      params.onActivity({ type: 'requires_user_action', action: { kind: 'model-input', prompt: 'Which voice?' } });
+      return 'Which voice?';
+    });
+    const deliverFile = vi.fn(async () => 'chapter1.mp3');
+    expect(await reply('Create chapter audio and attach it here', { permissions: { files: true }, deliverFile })).toBe('Which voice?');
+    expect(deliverFile).not.toHaveBeenCalled();
+    chat.mockResolvedValueOnce('{"action":"stay"}').mockImplementationOnce(async params => {
+      params.onActivity({ type: 'tool_activity_result', callId: 'audio', name: 'fauna_speak', status: 'completed',
+        artifacts: [{ kind: 'audio', path: '/cache/chapter1.mp3' }] });
+      return 'Created Chapter 1.';
+    });
+    await reply('Use downloads folder', { permissions: { files: true }, deliverFile });
+    expect(deliverFile).toHaveBeenCalledExactlyOnceWith('/cache/chapter1.mp3');
+    expect(chat.mock.calls.at(-1)[0].autonomousMode).toBe(true);
+    await store.put(session.activeConversationId, { telegramPendingDelivery: 'Create chapter audio and attach it here' });
+    await reply('Explain how DNS works', { permissions: { files: true }, deliverFile });
+    expect(deliverFile).toHaveBeenCalledTimes(1);
+    expect((await store.get(session.activeConversationId)).telegramPendingDelivery).toBeNull();
+  });
+  it('uses only the selected agent profile and forwards its trusted context without widening separate grants', async () => {
+    const profile = { shell: true, browser: true, figma: true, fileRead: ['/selected-project'], network: ['example.test'] };
+    service = createTelegramConversationService({ projects: { getAllProjects: () => list }, store, chat,
+      getAgents: async () => [
+        { name: 'selected', permissions: profile },
+        { name: 'other', permissions: { fileRead: ['/OTHER_PRIVATE_PROFILE'] } },
+      ] });
+    await reply('Hello');
+    await store.put(session.activeConversationId, { agentName: 'selected', config: { permissions: { browser: false } } });
+    chat.mockClear();
+    await reply('Explain this component', { permissions: {
+      inheritConversation: true, shell: false, browser: false, files: false, management: false,
+    } });
+    const request = chat.mock.calls.at(-1)[0];
+    expect(request).toMatchObject({ agentName: 'selected', shellEnabled: true, browserEnabled: false, useFigmaMCP: true, agentPermissions: profile });
+    expect(request.telegramContext).toMatchObject({ agentPermissions: profile, permissions: {
+      inheritConversation: true, shell: true, browser: false, figma: true, files: false, management: false,
+    } });
+    expect(JSON.stringify(chat.mock.calls)).not.toContain('OTHER_PRIVATE_PROFILE');
+    expect(request.agentPermissions).not.toBe(profile);
+  });
+  it('streams live work without persisting partial replies and keeps the run active through verification', async () => {
+    let finish;
+    const events = [];
+    store.subscribe(event => { if (event.type === 'run') events.push(event); });
+    chat.mockImplementation(async params => {
+      if (params.noTools) return '{"action":"stay"}';
+      params.onStream({ type: 'run_started', runId: params.runId });
+      params.onStream({ type: 'content', content: 'Implementing the requested change.' });
+      params.onActivity({ type: 'tool_call', callId: 'build', name: 'fauna_shell_exec', label: 'Running tests' });
+      params.onStream({ type: 'done' });
+      return await new Promise(resolve => { finish = resolve; });
+    });
+    const pending = reply('Implement the requested feature', { permissions: { shell: true, browser: false } });
+    await vi.waitFor(() => expect(finish).toBeTypeOf('function'));
+    const active = store.getActiveRuns()[0];
+    expect(active.run).toMatchObject({ status: 'running', content: 'Implementing the requested change.', label: 'Running tests' });
+    expect((await store.get(active.id)).messages).toEqual([{ role: 'user', content: 'Implement the requested feature' }]);
+    expect(chat.mock.calls.at(-1)[0]).toMatchObject({ autonomousMode: true, shellEnabled: true, browserEnabled: false });
+    finish('Implemented and verified.');
+    await pending;
+    expect(store.getActiveRuns()).toEqual([]);
+    expect(events.at(-1).run.status).toBe('completed');
+    expect((await store.get(active.id)).messages.at(-1).content).toBe('Implemented and verified.');
+  });
+  it('clears live state after errors and honors an explicit conversational autonomous opt-out', async () => {
+    await reply('Hello');
+    await store.put(session.activeConversationId, { config: { autonomousMode: false } });
+    chat.mockImplementation(async params => {
+      if (params.noTools) return '{"action":"stay"}';
+      expect(params.autonomousMode).toBe(false);
+      throw new Error('Execution blocked');
+    });
+    const events = [];
+    store.subscribe(event => { if (event.type === 'run') events.push(event); });
+    await expect(reply('Implement the feature')).rejects.toThrow('Execution blocked');
+    expect(store.getActiveRuns()).toEqual([]);
+    expect(events.at(-1).run).toMatchObject({ status: 'failed', error: 'Execution blocked' });
+  });
+  it('can stop context preparation from the desktop before a native model run exists', async () => {
+    await reply('Hello');
+    await store.put(session.activeConversationId, { messages: Array.from({ length: 60 }, (_, i) => ({
+      role: i % 2 ? 'assistant' : 'user', content: 'Earlier message ' + i,
+    })) });
+    let preparing = false;
+    chat.mockImplementation(async (params, signal) => {
+      const input = JSON.parse(params.messages[0].content);
+      if (!Array.isArray(input.messages)) return '{"action":"stay"}';
+      preparing = true;
+      return await new Promise((_resolve, reject) => {
+        signal.addEventListener('abort', () => reject(new DOMException('Stopped', 'AbortError')), { once: true });
+      });
+    });
+    const events = [];
+    store.subscribe(event => { if (event.type === 'run') events.push(event); });
+    const result = reply('Implement the requested change').catch(error => error);
+    await vi.waitFor(() => expect(preparing).toBe(true));
+    const active = store.getActiveRuns()[0];
+    expect(store.cancelRun(active.id, active.run.runId)).toBe(true);
+    expect(await result).toBeInstanceOf(Error);
+    expect(events.at(-1).run.status).toBe('cancelled');
+    expect(store.getActiveRuns()).toEqual([]);
   });
   it('abandons a stale project clarification when the user asks an unrelated general question', async () => {
     session.pending = { text: 'Send the old picture', candidates: ['a', 'b'] };
@@ -696,8 +868,9 @@ describe('Telegram desktop chat transport', () => {
     expect(await chat({ messages: [{ role: 'user', content: 'Hi' }], shellEnabled: false, browserEnabled: false }, new AbortController().signal)).toBe('Hello 😀');
     expect(fetchImpl.mock.calls[0][0]).toBe('http://127.0.0.1:4321/api/chat');
     expect(JSON.parse(fetchImpl.mock.calls[0][1].body)).toMatchObject({
-      model: 'model-a', autonomousMode: false, headlessTask: true, shellEnabled: false, browserEnabled: false,
+      model: 'model-a', thinkingBudget: 'high', headlessTask: true, shellEnabled: false, browserEnabled: false,
     });
+    expect(JSON.parse(fetchImpl.mock.calls[0][1].body)).not.toHaveProperty('autonomousMode');
   });
   it('finishes at the done event even when the desktop stream remains open', async () => {
     const cancel = vi.fn();
@@ -708,6 +881,24 @@ describe('Telegram desktop chat transport', () => {
     const chat = createTelegramChatClient({ port: 4321, getModel: () => 'model-a', fetchImpl });
     expect(await chat({}, new AbortController().signal)).toBe('Finished.');
     expect(cancel).toHaveBeenCalledOnce();
+  });
+  it('forwards live events before completion without serializing callbacks or changing the run identity', async () => {
+    let controller;
+    const fetchImpl = vi.fn(async () => new Response(new ReadableStream({
+      start(value) { controller = value; },
+    })));
+    const onStream = vi.fn();
+    const client = createTelegramChatClient({ port: 4321, getModel: () => 'model-a', fetchImpl });
+    const result = client({ runId: 'telegram-owned', autonomousMode: true, onStream }, new AbortController().signal);
+    await vi.waitFor(() => expect(controller).toBeDefined());
+    controller.enqueue(new TextEncoder().encode(frame({ type: 'content', content: 'Working now' })));
+    await vi.waitFor(() => expect(onStream).toHaveBeenCalledWith({ type: 'content', content: 'Working now' }));
+    const body = JSON.parse(fetchImpl.mock.calls[0][1].body);
+    expect(body).toMatchObject({ runId: 'telegram-owned', autonomousMode: true });
+    expect(body).not.toHaveProperty('onStream');
+    controller.enqueue(new TextEncoder().encode(frame(done)));
+    controller.close();
+    expect(await result).toBe('Working now');
   });
   it('forwards a decision prompt event instead of losing the desktop choice', async () => {
     const onActivity = vi.fn();
@@ -734,6 +925,29 @@ describe('Telegram desktop chat transport', () => {
     vi.stubGlobal('WebAssembly', undefined);
     expect(await chat({}, new AbortController().signal)).toContain('Continue on the desktop');
     expect(runtime).toHaveBeenCalled();
+  });
+  it('uses the accepted task result instead of concatenating rejected drafts and repeated DONE summaries', async () => {
+    const chat = createTelegramChatClient({ port: 4321, getModel: () => 'model-a',
+      fetchImpl: async () => new Response([
+        { type: 'content', content: 'I will generate it. DONE: first unaccepted draft.' },
+        { type: 'content', content: 'DONE: another verification draft.' },
+        { type: 'task_result', status: 'DONE', content: 'DONE: Chapter 1 generated at /cache/chapter1.mp3.' },
+        done,
+      ].map(frame).join('')),
+    });
+    expect(await chat({}, new AbortController().signal)).toBe('DONE: Chapter 1 generated at /cache/chapter1.mp3.');
+  });
+  it('lets ordinary model questions be answered in Telegram instead of mislabeling them as desktop permissions', async () => {
+    const chat = createTelegramChatClient({ port: 4321, getModel: () => 'model-a',
+      fetchImpl: async () => new Response([
+        { type: 'content', content: 'Which voice do you want?' },
+        { type: 'requires_user_action', action: { kind: 'model-input', prompt: 'Which voice?' } },
+        { type: 'done', finish_reason: 'awaiting_user_action' },
+      ].map(frame).join('')),
+    });
+    const result = await chat({}, new AbortController().signal);
+    expect(result).toContain('Reply here');
+    expect(result).not.toContain('Continue on the desktop');
   });
   it('cancels only its own desktop run when a streaming reply is stopped', async () => {
     const current = new AbortController(), cancelRun = vi.fn();
