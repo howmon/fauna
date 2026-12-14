@@ -9,6 +9,7 @@ import { createConversationStore } from '../server/lib/conversation-store.js';
 import * as shellRunner from '../server/lib/shell-runner.js';
 import * as projectManager from '../project-manager.js';
 import * as memoryStore from '../memory-store.js';
+import { startEvaluationRuntime } from '../scripts/agent-quality-runtime.mjs';
 import { FAUNA_CORE_GUIDELINES, FAUNA_FRONTEND_QUALITY } from '../server/prompts/core-guidelines.js';
 
 const llm = vi.hoisted(() => ({ create: vi.fn(), supportsTools: false }));
@@ -208,7 +209,9 @@ describe('POST /api/chat lifecycle hooks', () => {
     expect(fs.readFileSync(path.join(workspaceRoot, 'provider.js'), 'utf8')).toBe('export const provider = "current";\n');
   });
 
-  it.each([false, true])('completes an implementation with real acceptance checks, isolatedContext=%s', async isolatedContext => {
+  it.each([
+    [false, 'fauna_read_file'], [true, 'fauna_read_file'], [true, 'fauna_shell_exec'],
+  ])('completes an implementation with real acceptance checks, isolatedContext=%s, observation=%s', async (isolatedContext, observationTool) => {
     llm.supportsTools = true;
     const target = path.join(workspaceRoot, 'math.js');
     write(target, 'export function add(a, b) { return a - b; }\n');
@@ -219,16 +222,25 @@ describe('POST /api/chat lifecycle hooks', () => {
       "import { add } from './math.js';",
       "test('addition acceptance', () => strictEqual(add(2, 3), 5));",
     ].join('\n'));
-    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_read_file', { path: target }))
+    const observationArgs = observationTool === 'fauna_read_file' ? { path: target }
+      : { command: 'cat math.js', cwd: workspaceRoot, structured: true };
+    llm.create.mockResolvedValueOnce(mockToolCallStream(observationTool, observationArgs))
       .mockResolvedValueOnce(mockToolCallStream('fauna_apply_patch', {
         patch: `*** Begin Patch\n*** Update File: ${target}\n@@\n-export function add(a, b) { return a - b; }\n+export function add(a, b) { return a + b; }\n*** End Patch`,
       }))
-      .mockResolvedValueOnce(mockStopStream('DONE: implemented math.js'))
+      .mockResolvedValueOnce(mockToolCallStream(observationTool, observationArgs))
+      .mockImplementationOnce(async params => {
+        const latestTool = params.messages.filter(message => message.role === 'tool').at(-1);
+        const result = JSON.parse(latestTool.content);
+        expect(observationTool === 'fauna_read_file' ? result.content : result.stdout)
+          .toBe('export function add(a, b) { return a + b; }\n');
+        return mockStopStream('DONE: implemented math.js');
+      })
       .mockResolvedValueOnce(mockStopStream('DONE: math.js addition acceptance passed with npm test, exit 0.'))
       .mockResolvedValueOnce(mockStopStream('No lessons.'));
     const res = await app.invoke('POST', '/api/chat', { body: {
-      messages: [{ role: 'user', content: 'Implement addition in math.js so add(2, 3) returns 5.' }],
-      isolatedContext, autonomousMode: true, taskCwd: workspaceRoot, qa: { command: 'npm test' }, clientContext: 'test',
+      messages: [{ role: 'user', content: 'Implement addition in math.js so add(2, 3) returns 5. Keep this a controller module: no UI or dependencies.' }],
+      isolatedContext, autonomousMode: true, browserEnabled: false, taskCwd: workspaceRoot, qa: { command: 'npm test' }, clientContext: 'test',
     } });
     const events = parseSse(res.chunks);
     expect(events.find(event => event.type === 'task_result')).toMatchObject({
@@ -238,6 +250,49 @@ describe('POST /api/chat lifecycle hooks', () => {
     expect(events.findIndex(event => event.type === 'task_result')).toBeLessThan(events.findIndex(event => event.type === 'done'));
     expect(llm.create.mock.calls[0][0].messages.find(message => message.name === 'task_requirements').content)
       .toContain('add(2, 3) returns 5');
+    if (isolatedContext) expect(llm.create.mock.calls.every(([params]) => params.stream === true)).toBe(true);
+  });
+  it('rejects repeated implementation completion claims with no mutation even when syntax QA would pass', async () => {
+    llm.supportsTools = true;
+    write(path.join(workspaceRoot, 'camera.js'), 'export const switching = false;\n');
+    write(path.join(workspaceRoot, 'package.json'), JSON.stringify({ type: 'module', scripts: { test: 'node --check camera.js' } }));
+    llm.create.mockImplementation(async () => mockStopStream('DONE: Added and validated camera switching.'));
+    const res = await app.invoke('POST', '/api/chat', { body: {
+      messages: [{ role: 'user', content: 'Add camera switching in camera.js.' }],
+      isolatedContext: true, autonomousMode: true, taskCwd: workspaceRoot, qa: { command: 'npm test' },
+    } });
+    const events = parseSse(res.chunks);
+    expect(events.find(event => event.type === 'task_result')).toMatchObject({
+      status: 'BLOCKED', verification: { ok: false },
+    });
+    expect(events.find(event => event.type === 'done').finish_reason).toBe('implementation_incomplete');
+    expect(events.some(event => event.type === 'tool_call' && event.name === 'autonomous_qa_gate')).toBe(true);
+  });
+  it('cancels an owned runtime request before its fixture can be cleaned up', async () => {
+    let modelSignal;
+    let modelSettled = false;
+    llm.create.mockImplementation((_params, { signal }) => {
+      modelSignal = signal;
+      return new Promise((_resolve, reject) => {
+        signal.addEventListener('abort', () => setTimeout(() => {
+          modelSettled = true;
+          reject(new Error('Owned request cancelled'));
+        }, 50), { once: true });
+      });
+    });
+    const runtime = await startEvaluationRuntime(workspaceRoot, path.join(workspaceRoot, 'runtime-state'));
+    try {
+      const response = await fetch(runtime.endpoint + '/api/chat', {
+        method: 'POST', headers: { ...runtime.headers, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ runId: 'owned-cancel', messages: [{ role: 'user', content: 'Explain this fixture.' }],
+          model: 'test-model', isolatedContext: true, noTools: true }),
+      });
+      await vi.waitFor(() => expect(modelSignal).toBeDefined());
+      await response.body.cancel();
+      runtime.cancel('owned-cancel');
+      expect(modelSignal.aborted).toBe(true);
+    } finally { await runtime.close(); }
+    expect(modelSettled).toBe(true);
   });
   it.each(['Proceed', "What's blocked?", 'List my projects'])('routes %s without treating implementation history as UI work', async message => {
     mockTextStream('{"action":"stay","projectId":null,"candidates":[]}');

@@ -2,12 +2,19 @@ import { describe, it, expect, vi } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
-import { passedBrowserVerification } from '../lib/browser-verification.js';
+import { isUiChange, passedBrowserVerification } from '../lib/browser-verification.js';
 import { resolveBrowserExtensionRoot } from '../lib/verification-command.js';
 
 const source = fs.readFileSync(path.join(process.cwd(), 'public/js/browser.js'), 'utf8');
 const chatSource = fs.readFileSync(path.join(process.cwd(), 'public/js/chat.js'), 'utf8');
 const shellSource = fs.readFileSync(path.join(process.cwd(), 'public/js/shell.js'), 'utf8');
+
+it('does not turn explicitly excluded UI work into mandatory browser verification', () => {
+  expect(isUiChange('Fix mesh.mjs. Keep this a controller module: no UI, dependencies or settings changes.', ['mesh.mjs'])).toBe(false);
+  expect(isUiChange('Implement a non-UI controller without a frontend. Do not modify the layout.', ['controller.js'])).toBe(false);
+  expect(isUiChange('Fix the controller, no UI changes.', ['public/components/player.tsx'])).toBe(true);
+  expect(isUiChange('No UI libraries; implement a dashboard.', ['controller.js'])).toBe(true);
+});
 
 it('scopes extension verification from real manifests without exempting web or mixed-package changes', () => {
   const root = fs.mkdtempSync(path.join(process.cwd(), '.fauna-browser-scope-'));

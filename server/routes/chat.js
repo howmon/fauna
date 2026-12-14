@@ -2615,7 +2615,14 @@ export function registerChatRoute(app, {
         'fauna_replace_string', 'fauna_write_offloaded', 'fauna_rename_symbol',
         'agent_write_file', 'agent_write_files', 'agent_str_replace', 'agent_apply_patch',
       ]);
+      const FILE_OBSERVATION_TOOLS = new Set([
+        'fauna_read_file', 'fauna_file_search', 'fauna_grep',
+        'fauna_workspace_search', 'fauna_semantic_search', 'fauna_shell_exec',
+      ]);
       const invalidateVerification = () => {
+        for (const key of toolCallsSeen.keys()) {
+          if (FILE_OBSERVATION_TOOLS.has(key.split('|')[0])) toolCallsSeen.delete(key);
+        }
         verificationRevision++;
         if (projectId && workItemId) setWorkItemVerification(projectId, workItemId, null);
         codeMutationUsed = true;
@@ -4010,6 +4017,19 @@ export function registerChatRoute(app, {
               allMessages.push({ role: 'assistant', content: assistantText || '' });
               allMessages.push({ role: 'user', content: '[System: UI changes REQUIRE live ad-hoc end-to-end verification in the IN-APP browser before completion. Call fauna_browser action:"verify" with the affected URL and relevant ordered steps: click/type, then assert the real DOM count/text/value/visible expected outcome. It navigates and checks console errors itself. Exercise the changed user journeys, not unrelated buttons. A screenshot, unit test, arbitrary evaluate return value, or claimed success is insufficient. Fix failed outcomes and retry; every code edit invalidates evidence. If permissions or the native renderer are unavailable, respond BLOCKED: with that precise reason.]' });
             }
+          } else if (completionRequested && autonomousMode && _writeIntentTurn
+            && (!managementToolUsed || codeMutationUsed) && !mutatingToolUsed) {
+            if (inspectionOnlyNudges < MAX_INSPECTION_ONLY_NUDGES) {
+              inspectionOnlyNudges++;
+              allMessages.push({ role: 'assistant', content: assistantText || '' });
+              allMessages.push({ role: 'user', content: '[System: Passing checks does not prove the requested implementation was added. No successful mutation was made in this turn. Inspect and implement the actual requested change with the authorized tools, then validate it. If no change is possible or needed, respond BLOCKED: with the precise reason; do not claim work that was not performed.]' });
+            } else {
+              const error = 'Implementation blocked: no successful mutation was made for this request.';
+              send({ type: 'error', code: 'implementation_incomplete', error });
+              send({ type: 'task_result', status: 'BLOCKED', content: error, verification: { ok: false, error } });
+              send({ type: 'done', finish_reason: 'implementation_incomplete' });
+              continueLoop = false;
+            }
           // If tools were called but no text was produced, prompt a summary so the user sees something
           } else if (toolCallCount > 0 && !assistantText.trim() && continueCount < MAX_CONTINUES) {
             continueCount++;
@@ -4398,7 +4418,7 @@ export function registerChatRoute(app, {
 
               // Fire reflection in the background — do not await; it must not
               // block the SSE 'done' that already fired above.
-              (async () => {
+              if (!isolateContext) (async () => {
                 try {
                   const transcriptForReflection = allMessages
                     .filter(m => m.role !== 'system')
@@ -4430,7 +4450,7 @@ export function registerChatRoute(app, {
             // correction (wrong path → right path, failed cmd → working cmd)
             // as a fact, so future turns avoid the same wasted retries. Pure +
             // LLM-free, so it's safe to run synchronously at end-of-loop.
-            if (!continueLoop && !isDelegation && !isCLI && projectId && Array.isArray(allMessages)) {
+            if (!continueLoop && !isolateContext && !isDelegation && !isCLI && projectId && Array.isArray(allMessages)) {
               try {
                 const corrections = extractCorrections(allMessages);
                 let savedCorrections = 0;
@@ -4445,7 +4465,7 @@ export function registerChatRoute(app, {
             // project whose memoryConfig.autoExtract is 'every-turn'. Cheap,
             // fire-and-forget, gated to avoid duplicate work in sub-agent and
             // CLI calls.
-            if (!continueLoop && !isDelegation && !isCLI && projectId && _projectRecord) {
+            if (!continueLoop && !isolateContext && !isDelegation && !isCLI && projectId && _projectRecord) {
               const _mcfg = _projectRecord.memoryConfig || {};
               if (_mcfg.autoExtract === 'every-turn' && Array.isArray(allMessages) && allMessages.length >= 2) {
                 (async () => {
@@ -4484,7 +4504,7 @@ export function registerChatRoute(app, {
             // anonymous/one-shot requests, including test harnesses), at least 6
             // messages exist (enough to summarize), and the turn completed normally.
             const summarizableMessages = allMessages.filter(message => message.name !== 'task_requirements');
-            if (!isDelegation && !isCLI && !upstreamAbort.signal.aborted &&
+            if (!isolateContext && !isDelegation && !isCLI && !upstreamAbort.signal.aborted &&
                 req.body?.conversationId &&
                 client && summarizableMessages.length >= 6) {
               const _summarizeSnap = summarizableMessages
