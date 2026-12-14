@@ -1187,9 +1187,13 @@ export function registerChatRoute(app, {
         return true;
       };
       const taskRequirements = buildTaskRequirements(messages, storedConversation);
-      const taskRequirementsMessage = !isolateContext && !isDelegation ? taskRequirements.message : null;
+      const taskRequirementsMessage = !isDelegation && !(isolateContext && noTools) ? taskRequirements.message : null;
       const intentMessages = taskRequirementsMessage && taskRequirements.intent
         ? [...messages, { role: 'user', content: taskRequirements.intent }] : messages;
+      if (durableRunId && taskRequirementsMessage) {
+        runStore.update(durableRunId, { taskContext: taskRequirements.state });
+        send({ type: 'task_context', taskContext: taskRequirements.state });
+      }
       // Facts are scoped to the active project (with global facts always included);
       // this prevents project A's preferences from leaking into project B.
       // Sub-agent (delegation) calls still get the top-N GLOBAL facts so the
@@ -1224,7 +1228,7 @@ export function registerChatRoute(app, {
             includeGlobal: true,
           });
         }
-      } else {
+      } else if (!isolateContext) {
         // Delegation path: 10 globals only, no project scoping.
         try {
           factsCtx = factsForSystemPrompt({ limit: 10, containerTag: null, includeGlobal: true });
@@ -1251,7 +1255,7 @@ export function registerChatRoute(app, {
       let mcpTools;
       const customMcpToolNames = new Set();
       let customMcpCtx = '';
-      if (!isolateContext && !isCLI && !noTools && customMcp?.getTools) {
+      if (!isCLI && !noTools && llmSupports.tools && customMcp?.getTools) {
         try {
           const customTools = await customMcp.getTools({ autoStartEnabled: true });
           if (Array.isArray(customTools) && customTools.length) {
@@ -1382,35 +1386,25 @@ export function registerChatRoute(app, {
         // Core guidelines: persistence, formatting, frontend quality, search defaults.
         // Baked into every conversation (skipped for delegation sub-agents to save tokens —
         // the orchestrator already enforces these and re-stating them in delegates wastes context).
-        (isolateContext || isDelegation) ? '' : FAUNA_CORE_GUIDELINES,
+        (isDelegation || (isolateContext && noTools)) ? '' : FAUNA_CORE_GUIDELINES,
         // Route before the model call and expose only the strongest candidates.
         // Bodies remain progressively disclosed through fauna_get_skill.
-        (isolateContext || isDelegation) ? '' : buildRoutedSkillsContext(
+        (isDelegation || noTools) ? '' : buildRoutedSkillsContext(
           agentsDir,
           agentName,
           workspaceRoot,
-          (() => {
-            for (let index = messages.length - 1; index >= 0; index--) {
-              const message = messages[index];
-              if (message?.role !== 'user') continue;
-              if (typeof message.content === 'string') return message.content;
-              if (Array.isArray(message.content)) {
-                return message.content.filter(part => part?.type === 'text').map(part => part.text || '').join(' ');
-              }
-            }
-            return '';
-          })(),
+          taskRequirements.intent,
         ),
         // When running against a local model that doesn't support OpenAI tool
         // calling, tell it explicitly — otherwise it will hallucinate tool
         // invocations in prose. Constant per session, so it lives in the prefix.
-        (!isolateContext && !llmSupports.tools && llmProviderId !== 'copilot')
+        (!llmSupports.tools && llmProviderId !== 'copilot')
           ? '\n## Tool Availability\nYou are running on a local model that does not support tool calls in this session. Do NOT pretend to call shell, browser, file, or MCP tools — there is no execution environment. Answer the user directly in plain text or markdown. If the user asks for an action requiring tools, tell them to switch to a Copilot model.'
           : '',
         // Autonomous mode adds the DONE/BLOCKED/NEEDS-INPUT marker contract,
         // acceptance criteria, and QA gate. Constant for the whole run, so it
         // belongs in the stable prefix (acceptance criteria are fixed up-front).
-        (!isolateContext && autonomousMode)
+        autonomousMode
           ? '\n## Autonomous Completion Contract\nThis conversation is running until done. Your FINAL message MUST start with exactly one of these markers on its own line: `DONE:` (work verified complete), `BLOCKED:` (cannot proceed without external action), or `NEEDS-INPUT:` (require user info). After the marker, list which acceptance criteria you verified and how.'
             + (effectiveAcceptance ? `\n\n## Acceptance Criteria\n${effectiveAcceptance}\n\nDo not emit DONE: until every criterion above is verifiably satisfied. Cite the verification (tool output, test run, file path) for each one in your final message.` : '')
             + (qaCommand ? `\n\n## QA Gate\nBefore you emit DONE:, fauna will automatically run \`${qaCommand}\` and feed the result back as a tool message. If it fails, you must address the failure and continue — do NOT emit DONE: on a failing QA run.` : '')
@@ -1423,12 +1417,12 @@ export function registerChatRoute(app, {
         // Saves ~6k tokens on a typical "explain this code" turn. The sticky
         // flags make these monotonic (once on, stay on) so they sit right
         // after the stable prefix and rarely break the cache once present.
-        (isolateContext || isCLI || noTools) ? '' : (_ctxFlags.browser ? browserBuildContext : ''),
+        (isCLI || noTools || !browserEnabled) ? '' : (_ctxFlags.browser ? browserBuildContext : ''),
         (isolateContext || isCLI || noTools) ? '' : (_ctxFlags.browser ? buildBrowserExtContext() : ''),
         (isolateContext || isDelegation || isCLI || noTools) ? '' :
           (_ctxFlags.genui ? GEN_UI_CATALOG_PROMPT :
             (_ctxFlags.dynamicWidgets ? GEN_UI_DYNAMIC_ENABLED_HINT : GEN_UI_SHORT_HINT)),
-        (isolateContext || isDelegation || !_ctxFlags.frontend) ? '' : FAUNA_FRONTEND_QUALITY,
+        (isDelegation || noTools || !_ctxFlags.frontend) ? '' : FAUNA_FRONTEND_QUALITY,
         // ── 3. VOLATILE SUFFIX ─────────────────────────────────────────────
         // These change turn-to-turn (project edits, fact access/scoring,
         // growing summary, plan updates), so a cache miss here is unavoidable
@@ -2545,8 +2539,8 @@ export function registerChatRoute(app, {
       // (transcript: fauna-30-Page-Strategy-Report-Rewrite).
       const _inlineMediaTurn = isInlineMediaRequest(_lastUserQuery);
       // Isolated tool-free requests classify text; implementation words in their input are data.
-      const _writeIntentTurn = !(isolateContext && noTools) && !_inlineMediaTurn && /\b(?:fix|fixes|fixed|implement|(?:finish|complete)\s+(?:[\w-]+\s+){0,8}implementation|resolve|repair|patch|update|change|modify|edit|write|create|add|remove|delete|hide|replace|refactor|migrate|install|extract|port|integrate|copy|move|bring|build\s+out|make\s+(?:all|the|this)|proceed|rewrite|rebuild|regenerate|generate|scaffold|produce|draft|assemble|compose|render(?:\s+out)?)\b/i.test(
-        (!isolateContext && !isDelegation ? taskRequirements.intent : _lastUserQuery) || '',
+      const _writeIntentTurn = !(isolateContext && noTools) && !taskRequirements.readOnly && !_inlineMediaTurn && /\b(?:fix|fixes|fixed|implement|(?:finish|complete)\s+(?:[\w-]+\s+){0,8}implementation|resolve|repair|patch|update|change|modify|edit|write|create|add|remove|delete|hide|replace|refactor|migrate|install|extract|port|integrate|copy|move|bring|build\s+out|make\s+(?:all|the|this)|proceed|rewrite|rebuild|regenerate|generate|scaffold|produce|draft|assemble|compose|render(?:\s+out)?)\b/i.test(
+        (!isDelegation ? taskRequirements.intent : _lastUserQuery) || '',
       );
       let uiChangeDetected = (_writeIntentTurn || autonomousMode) && isUiChange(_lastUserQuery);
       let browserVerificationForced = req.body?.requireBrowserVerification === true
@@ -4356,9 +4350,6 @@ export function registerChatRoute(app, {
               } else if (await tryStopHookGate()) {
                 // keep continueLoop = true
               } else {
-                send({ type: 'done', finish_reason: finishReason, usage: streamUsage || null,
-                  reasoning: sawReasoning ? { durationSeconds: reasoningStart ? Math.round((Date.now() - reasoningStart) / 1000) : null } : null
-                });
                 continueLoop = false;
               }
             } else if (autonomousMode && finalMarker === 'DONE' && await tryStopHookGate()) {
@@ -4374,7 +4365,7 @@ export function registerChatRoute(app, {
                       : { runtime: { kind: 'browser-extension', verified: false } }) },
                 });
               }
-              send({ type: 'done', finish_reason: finishReason, usage: streamUsage || null,
+              if (!autonomousMode) send({ type: 'done', finish_reason: finishReason, usage: streamUsage || null,
                 reasoning: sawReasoning ? { durationSeconds: reasoningStart ? Math.round((Date.now() - reasoningStart) / 1000) : null } : null
               });
               continueLoop = false;
@@ -4388,6 +4379,9 @@ export function registerChatRoute(app, {
               const finalStatus = finalMarker || 'UNMARKED';
               send({ type: 'task_result', status: finalStatus, content: assistantText,
                 verification: browserVerificationRequired ? { ...(qaResultSummary || {}), browser: browserVerification } : qaResultSummary });
+              send({ type: 'done', finish_reason: finishReason, usage: streamUsage || null,
+                reasoning: sawReasoning ? { durationSeconds: reasoningStart ? Math.round((Date.now() - reasoningStart) / 1000) : null } : null,
+              });
               try {
                 appendAutonomousRunLog(projectId, {
                   convId: req.body?.conversationId || null,

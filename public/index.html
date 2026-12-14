@@ -1429,9 +1429,11 @@
         <div class="settings-hint">Conversations and tasks use Fauna's configured AI and tools. These switches restrict shell and browser access, not all other tools. Only authorize people you trust with this computer. Messages, project context, and results pass through Telegram; avoid sensitive data. Review AI results in Fauna.</div>
         <label class="settings-check-row" style="display:flex;margin:12px 0"><input id="telegram-enabled" type="checkbox"> Enable Telegram conversations and authorize the listed users to run AI tasks</label>
         <button class="settings-row-btn" type="submit" id="telegram-save">Save and apply</button>
+        <button class="settings-row-btn" type="button" id="telegram-disable" onclick="disableTelegram()">Disable Telegram</button>
         <button class="settings-row-btn" type="button" onclick="loadTelegramSettings()">Refresh status</button>
       </form>
       <div id="telegram-status" role="status" style="margin-top:10px;overflow-wrap:anywhere"></div>
+      <div class="settings-hint" style="margin-top:8px">Use one active Fauna instance per bot token. For simultaneous use on different computers, create a separate bot for each instance. If Telegram reports a polling conflict, this instance stops receiving messages until you save and apply again. Disabling Telegram here preserves the saved token and conversations; it does not disable another computer or stop desktop tasks.</div>
       <div class="settings-hint" style="margin-top:8px">No commands are needed for conversation. Optional: <code>/projects</code>, <code>/project name</code>, <code>/reset</code>, <code>/new task description</code>, <code>/status</code>, <code>/steer task-id message</code>. Say "stop" or use <code>/stop</code> to cancel your reply and running Telegram task. One running task per user. Disabling the bridge stops messages, not tasks already running; stop tasks first or use the desktop task board.</div>
     </div>
   </div>

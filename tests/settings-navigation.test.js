@@ -15,7 +15,7 @@ describe('Telegram Settings token field', () => {
   function telegramSettings(data) {
     const nodes = new Map([
       'telegram-status', 'telegram-enabled', 'telegram-users', 'telegram-shell', 'telegram-browser',
-      'telegram-token', 'telegram-token-toggle', 'telegram-token-help', 'telegram-management', 'telegram-files', 'telegram-save',
+      'telegram-token', 'telegram-token-toggle', 'telegram-token-help', 'telegram-management', 'telegram-files', 'telegram-save', 'telegram-disable',
     ].map(id => [id, { value: '', type: 'password', setAttribute: vi.fn() }]));
     const context = {
       document: { getElementById: id => nodes.get(id) },
@@ -34,6 +34,32 @@ describe('Telegram Settings token field', () => {
     expect(nodes.get('telegram-token').placeholder).toBe('Paste the bot token from @BotFather');
     expect(nodes.get('telegram-token-help').textContent).toContain('/newbot');
     expect(nodes.get('telegram-status').textContent).toContain('No bot token saved yet');
+  });
+  it('disables the saved bridge without submitting unsaved token or permission edits', async () => {
+    const { context, nodes } = telegramSettings({ enabled: true });
+    await context.loadTelegramSettings();
+    expect(nodes.get('telegram-disable').disabled).toBe(false);
+    nodes.get('telegram-token').value = 'unsaved token input';
+    nodes.get('telegram-files').checked = true;
+    context.fetch.mockImplementation(async () => ({ ok: true, json: async () => ({
+      enabled: false, running: false, allowedUserIds: ['7'], permissions: {}, encryptedStorage: true, credentialId: 'cred-test',
+    }) }));
+    await context.disableTelegram();
+    const call = context.fetch.mock.calls.find(([url]) => url === '/api/telegram/disable');
+    expect(call[1]).toEqual({ method: 'POST' });
+    expect(nodes.get('telegram-enabled').checked).toBe(false);
+    expect(nodes.get('telegram-disable').disabled).toBe(true);
+    expect(nodes.get('telegram-save').disabled).toBe(false);
+    expect(nodes.get('telegram-status').textContent).toContain('Desktop tasks continue');
+  });
+  it('reports disable errors and leaves the action available to retry', async () => {
+    const { context, nodes } = telegramSettings({ enabled: true });
+    await context.loadTelegramSettings();
+    context.fetch.mockResolvedValue({ ok: false, json: async () => ({ error: 'Settings are being updated' }) });
+    await context.disableTelegram();
+    expect(nodes.get('telegram-status').textContent).toContain('Unable to disable Telegram: Settings are being updated');
+    expect(nodes.get('telegram-disable').disabled).toBe(false);
+    expect(nodes.get('telegram-save').disabled).toBe(false);
   });
 
   it('explains that a saved token can be kept and lets users inspect only their new input', async () => {

@@ -43,5 +43,41 @@ describe('task requirements', () => {
     expect(result.message.content).toContain(goal);
     expect(result.message.content).toContain('ending constraint');
     expect(result.message.content.length).toBeLessThan(2000);
+    expect(result.state.truncated).toBe(true);
+  });
+
+  it('continues the latest task and its decisions without reviving an earlier task', () => {
+    const result = buildTaskRequirements([
+      { role: 'user', content: 'Implement the old authentication bridge.' },
+      { role: 'user', content: 'Use the old provider.' },
+      { role: 'user', content: 'Create a report for the new project.' },
+      { role: 'user', content: 'Use Markdown, not Word.' },
+      { role: 'user', content: 'continue' },
+    ]);
+    expect(result.intent).toBe('Create a report for the new project.\nUse Markdown, not Word.');
+    expect(result.state).toMatchObject({ source: 'user-messages', currentRequest: 'continue', continuation: true });
+  });
+
+  it('does not revive an implementation after a read-only topic change', () => {
+    const result = buildTaskRequirements([
+      { role: 'user', content: goal },
+      { role: 'user', content: 'Explain how to fix the current provider configuration.' },
+      { role: 'user', content: 'continue' },
+    ]);
+    expect(result.intent).toBe('Explain how to fix the current provider configuration.');
+    expect(result.readOnly).toBe(true);
+  });
+
+  it('pins the active goal when numerous decisions exceed the retention limit', () => {
+    const result = buildTaskRequirements([
+      { role: 'user', content: goal },
+      ...Array.from({ length: 20 }, (_, index) => ({ role: 'user', content: `Constraint ${index}: retain the current provider.` })),
+      { role: 'user', content: 'continue' },
+    ]);
+    expect(result.intent).toContain(goal);
+    expect(result.intent).toContain('Constraint 19');
+    expect(result.intent).not.toContain('Constraint 0:');
+    expect(result.state.truncated).toBe(true);
+    expect(result.message.content).toContain('Retrieve the original conversation');
   });
 });

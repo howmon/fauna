@@ -649,6 +649,7 @@ async function loadTelegramSettings() {
     var data = await res.json();
     if (!res.ok) throw new Error(data.error || 'Unable to load Telegram settings');
     document.getElementById('telegram-enabled').checked = data.enabled;
+    document.getElementById('telegram-disable').disabled = !data.enabled && !data.running;
     document.getElementById('telegram-users').value = data.allowedUserIds.join(', ');
     document.getElementById('telegram-shell').checked = !!data.permissions.shell;
     document.getElementById('telegram-browser').checked = !!data.permissions.browser;
@@ -686,7 +687,11 @@ async function saveTelegramSettings() {
   var status = document.getElementById('telegram-status');
   var button = document.getElementById('telegram-save');
   var token = document.getElementById('telegram-token');
+  var disableButton = document.getElementById('telegram-disable');
+  var previouslyDisabled = disableButton.disabled;
+  var applied = false;
   button.disabled = true;
+  disableButton.disabled = true;
   status.textContent = 'Applying Telegram settings...';
   try {
     var res = await fetch('/api/telegram', {
@@ -706,12 +711,37 @@ async function saveTelegramSettings() {
     });
     var data = await res.json();
     if (!res.ok) throw new Error(data.error || 'Unable to apply Telegram settings');
+    applied = true;
+    disableButton.disabled = !data.enabled && !data.running;
     token.value = '';
     if (token.type !== 'password') toggleTelegramTokenVisibility();
     await loadTelegramSettings();
   } catch (error) {
     status.textContent = 'Unable to apply settings: ' + error.message;
-  } finally { button.disabled = false; }
+  } finally {
+    button.disabled = false;
+    if (!applied) disableButton.disabled = previouslyDisabled;
+  }
+}
+
+async function disableTelegram() {
+  var status = document.getElementById('telegram-status');
+  var button = document.getElementById('telegram-disable');
+  var saveButton = document.getElementById('telegram-save');
+  button.disabled = true;
+  saveButton.disabled = true;
+  status.textContent = 'Disabling Telegram...';
+  try {
+    var res = await fetch('/api/telegram/disable', { method: 'POST' });
+    var data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Unable to disable Telegram');
+    document.getElementById('telegram-enabled').checked = false;
+    await loadTelegramSettings();
+    status.textContent += ' Saved token and conversations were kept. Desktop tasks continue running.';
+  } catch (error) {
+    button.disabled = false;
+    status.textContent = 'Unable to disable Telegram: ' + error.message;
+  } finally { saveButton.disabled = false; }
 }
 
 async function loadSettingsState() {

@@ -58,6 +58,27 @@ describe('Telegram desktop task bridge', () => {
     expect(() => bridge.configure({ enabled: true, allowedUserIds: [] })).toThrow('At least one');
     expect(fetchImpl).not.toHaveBeenCalled();
   });
+  it('stops on a competing-poller conflict instead of repeatedly fighting another instance', async () => {
+    const secondDir = path.join(dir, 'second-instance');
+    fs.mkdirSync(secondDir);
+    const conflictFetch = vi.fn(async (url, options) => url.endsWith('/getUpdates')
+      ? { ok: false, status: 409, json: async () => ({ ok: false, error_code: 409, description: 'Conflict: other getUpdates request' }) }
+      : fetchImpl(url, options));
+    const second = createTelegramBridge({ configDir: secondDir, tasks, fetchImpl: conflictFetch, getToken: () => '123:fake_test_token' });
+    enable();
+    second.configure({ enabled: true, allowedUserIds: ['7'] });
+    try {
+      await bridge.start();
+      await second.start(); await tick();
+      expect(second.status()).toMatchObject({ enabled: true, running: false, bot: null });
+      expect(second.status().error).toContain('Another Fauna instance or a webhook');
+      expect(bridge.status().running).toBe(true);
+      await vi.advanceTimersByTimeAsync(30000);
+      expect(conflictFetch.mock.calls.filter(([url]) => url.endsWith('/getUpdates'))).toHaveLength(1);
+      expect(tasks.stopTask).not.toHaveBeenCalled();
+      expect(JSON.parse(fs.readFileSync(path.join(secondDir, 'telegram.json'))).enabled).toBe(true);
+    } finally { await second.stop(); }
+  });
   it('lists the sender’s saved conversations and passes explicit resume selections to the conversation service', async () => {
     const conversations = { listConversations: vi.fn(async () => 'Saved: Planning'), reply: vi.fn(async () => 'Opened Planning') };
     bridge = createTelegramBridge({ configDir: dir, tasks, conversations, fetchImpl, getToken: () => '123:fake_test_token' });

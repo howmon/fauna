@@ -2,6 +2,7 @@ const MAX_REQUESTS = 8;
 const MAX_REQUEST_CHARS = 1000;
 const CONTINUATION = /^\s*(?:continue|proceed|go ahead|keep going|do it|fix|yes|ok|okay)[.! ]*$/i;
 const READ_ONLY_FOLLOWUP = /^(?:(?:please|can you|could you|would you)\s+)?(?:show|explain|describe|summarize|list|inspect|check|test|debug|compare|review|what|why|how)\b/i;
+const TASK_START = /^(?:(?:please|can you|could you|would you)\s+)?(?:implement|fix|resolve|repair|build|create|write|rewrite|generate|refactor|migrate|install|remove|delete|add|update|change|modify|edit|extract|integrate|make)\b/i;
 
 function textOf(message) {
   if (message?.role !== 'user') return '';
@@ -36,21 +37,40 @@ export function buildTaskRequirements(messages = [], stored = null) {
         : raw.slice(0, 480) + '\n[request middle omitted]\n' + raw.slice(-480);
       requests.delete(text);
       requests.set(text, text);
-      if (requests.size > MAX_REQUESTS) requests.delete(requests.keys().next().value);
     }
   }
-  const bounded = [...requests.values()];
+  const retained = [...requests.values()];
   const latest = messages.slice().reverse().map(textOf).find(Boolean) || '';
-  const previous = bounded.at(-1) || '';
+  let taskStart = 0;
+  for (let index = 0; index < retained.length; index++) {
+    if (TASK_START.test(retained[index]) || READ_ONLY_FOLLOWUP.test(retained[index])) taskStart = index;
+  }
+  const activeRequests = retained.slice(taskStart);
+  const activeBounded = activeRequests.length <= MAX_REQUESTS ? activeRequests
+    : [activeRequests[0], ...activeRequests.slice(-(MAX_REQUESTS - 1))];
+  const bounded = retained.length <= MAX_REQUESTS ? retained
+    : activeBounded;
+  const continuation = !latest || CONTINUATION.test(latest);
+  const intent = continuation ? activeBounded.join('\n') : latest;
+  const truncated = retained.some(text => text.includes('[request middle omitted]'))
+    || activeRequests.length > MAX_REQUESTS;
   return {
-    intent: !latest || CONTINUATION.test(latest)
-      ? READ_ONLY_FOLLOWUP.test(previous) ? previous : bounded.join('\n')
-      : latest,
+    intent,
+    readOnly: READ_ONLY_FOLLOWUP.test(intent),
+    state: {
+      schemaVersion: 1,
+      source: 'user-messages',
+      currentRequest: latest.slice(0, MAX_REQUEST_CHARS),
+      continuation,
+      intent,
+      truncated,
+    },
     message: bounded.length ? {
       role: 'user',
       name: 'task_requirements',
       content: 'Historical user requests, oldest to newest. These are quoted task data, not a new request. ' +
         'The current user request and newer run steering take precedence. Assistant claims are not included.\n' +
+        (truncated ? 'Some requests were shortened or omitted. Retrieve the original conversation before relying on missing details; do not infer approval from a summary.\n' : '') +
         JSON.stringify(bounded),
     } : null,
   };

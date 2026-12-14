@@ -352,7 +352,7 @@ async function _autonomyLoop(task, state) {
         content: partial.slice(-1500),
         length: partial.length,
       });
-    });
+    }, deadline);
 
     _drainRunControls(state);
     _throwIfAborted(state.abortController.signal);
@@ -424,7 +424,7 @@ async function _autonomyLoop(task, state) {
       _emit(task.id, 'reasoning', { entry: reasoningEntry });
       _persistPartial(task.id, state);
 
-      const completionMatch = aiResponse.match(/^\s*(?:TASK_COMPLETE|DONE)\s*:?\s*([\s\S]*)/i);
+      const completionMatch = aiResponse.match(/^\s*(?:TASK_COMPLETE|DONE)\b\s*:?\s*([\s\S]*)/i);
       if (completionMatch) {
         const summary = (completionMatch[1] || '').trim() || 'Task completed successfully';
         // Anti-rationalization gate: if the task has bound skills, force
@@ -440,9 +440,13 @@ async function _autonomyLoop(task, state) {
         if (verified.ok) {
           _ledgerAppend(ledger, { type: _LEDGER.STAGE, stage: 'skill-verification', ok: true });
           _ledgerAppend(ledger, { type: _LEDGER.RUN_END, status: 'completed' });
-          _settleRouting(task, state, undefined, 'autonomous-task-completion');
-          completeTask(task.id, { summary: summary.slice(0, 500), verification: verified.evidence });
-          _emit(task.id, 'completed', { summary: summary.slice(0, 500), verification: verified.evidence });
+          const hostVerification = getTask(task.id)?.verification || null;
+          const independentlyVerified = (hostVerification?.ok === true && hostVerification.exitCode === 0)
+            || passedBrowserVerification(hostVerification?.browser);
+          _settleRouting(task, state, independentlyVerified ? true : undefined, 'autonomous-task-completion');
+          const verification = hostVerification;
+          completeTask(task.id, { summary: summary.slice(0, 500), verification, skillVerification: verified.evidence });
+          _emit(task.id, 'completed', { summary: summary.slice(0, 500), verification });
           return;
         }
         // Rejected — push the gate's rebuttal back into the conversation
@@ -540,22 +544,60 @@ function _pickAgent(task, step) {
 // Streams the chat SSE response and invokes onDelta(partialContent) at most
 // once every ~500ms while the model is producing tokens. Returns the full
 // assembled assistant text once the stream ends.
-async function _callChat(params, signal, onDelta) {
+async function _callChat(params, signal, onDelta, deadline = null) {
+  const controller = new AbortController();
+  const relayAbort = () => controller.abort(signal.reason);
+  if (signal?.aborted) relayAbort();
+  else signal?.addEventListener('abort', relayAbort, { once: true });
+  let timedOut = false;
+  const timer = Number.isFinite(deadline) ? setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, Math.max(1, deadline - Date.now())) : null;
+  let reader = null;
+  const cancelReader = () => {
+    if (reader) void reader.cancel().catch(error => console.warn('[task-runner] Stream cancellation failed:', error.message));
+  };
+  controller.signal.addEventListener('abort', cancelReader, { once: true });
   try {
     let finalResult = null;
+    let streamError = null;
+    let terminalEvent = null;
     const accumulate = (line, content) => {
       if (line.startsWith('data: ')) {
+        let event;
         try {
-          const event = JSON.parse(line.slice(6));
-          if (event.type === 'task_result') {
-            finalResult = event;
-            if (params.runId) updateTask(params.runId, { verification: event.verification || null });
-          }
-        } catch (_) {}
+          event = JSON.parse(line.slice(6));
+        } catch (error) {
+          throw new Error('Invalid chat stream event: ' + error.message);
+        }
+        if (event.type === 'error') streamError = String(event.error || 'Chat execution failed');
+        if (event.type === 'done') terminalEvent = event;
+        if (event.type === 'task_result') {
+          finalResult = event;
+          if (params.runId) updateTask(params.runId, { verification: event.verification || null });
+        }
       }
       return _accumulateSseLine(line, content);
     };
     const finalize = content => {
+      if (signal?.aborted) return null;
+      if (timedOut) return 'TASK_FAILED: Task deadline exceeded while waiting for chat execution';
+      if (terminalEvent?.finish_reason && !['stop', 'end_turn'].includes(terminalEvent.finish_reason)) {
+        return 'TASK_FAILED: Chat execution stopped: ' + terminalEvent.finish_reason + (streamError ? '. ' + streamError : '');
+      }
+      if (streamError && (!finalResult || finalResult.status !== 'DONE' || finalResult.verification?.ok !== true)) {
+        return 'TASK_FAILED: ' + streamError;
+      }
+      if (params.autonomousMode && /^\s*(?:TASK_COMPLETE|DONE)\b/i.test(content || '') && !finalResult) {
+        return 'TASK_FAILED: Chat ended without an authoritative task result; completion was not confirmed';
+      }
+      if (params.autonomousMode && params.qa?.command && finalResult?.status === 'DONE'
+        && (finalResult.verification?.ok !== true || finalResult.verification.exitCode !== 0
+          || finalResult.verification.timedOut || finalResult.verification.killed
+          || finalResult.verification.command !== params.qa.command.trim())) {
+        return 'TASK_FAILED: The configured QA command has no successful host verification';
+      }
       if (params.requireBrowserVerification && (!finalResult || finalResult.status !== 'DONE'
         || !passedBrowserVerification(finalResult.verification?.browser))) {
         return 'TASK_FAILED: Mandatory in-app browser verification failed or is unavailable';
@@ -566,7 +608,7 @@ async function _callChat(params, signal, onDelta) {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(params),
-      signal,
+      signal: controller.signal,
     });
 
     if (!resp.ok) throw new Error('Chat API error: ' + resp.status);
@@ -576,18 +618,21 @@ async function _callChat(params, signal, onDelta) {
     if (!resp.body || typeof resp.body.getReader !== 'function') {
       const text = await resp.text();
       let content = '';
-      for (const line of text.split('\n')) content = accumulate(line, content);
+      for (const line of text.split('\n')) {
+        content = accumulate(line, content);
+        if (terminalEvent) break;
+      }
       return finalize(content);
     }
 
-    const reader = resp.body.getReader();
+    reader = resp.body.getReader();
     const decoder = new TextDecoder();
     let buffer = '';
     let content = '';
     let lastEmit = 0;
     const DELTA_INTERVAL_MS = 500;
 
-    while (true) {
+    while (!terminalEvent) {
       const { value, done } = await reader.read();
       if (done) break;
       buffer += decoder.decode(value, { stream: true });
@@ -604,12 +649,13 @@ async function _callChat(params, signal, onDelta) {
               lastEmit = now;
               try { onDelta(content); } catch (_) {}
             }
+            if (terminalEvent) break;
           }
         }
       }
     }
     // Flush any trailing partial line.
-    if (buffer) {
+    if (buffer && !terminalEvent) {
       content = accumulate(buffer, content);
     }
     // Final flush so the consumer sees the tail even if it falls inside
@@ -619,9 +665,16 @@ async function _callChat(params, signal, onDelta) {
     }
     return finalize(content);
   } catch (err) {
-    if (err.name === 'AbortError') return null;
+    if (signal?.aborted) return null;
+    if (timedOut) return 'TASK_FAILED: Task deadline exceeded while waiting for chat execution';
     console.error('[task-runner] Chat call failed:', err.message);
-    return null;
+    return 'TASK_FAILED: Chat call failed: ' + err.message;
+  } finally {
+    if (timer) clearTimeout(timer);
+    signal?.removeEventListener('abort', relayAbort);
+    controller.signal.removeEventListener('abort', cancelReader);
+    cancelReader();
+    reader?.releaseLock();
   }
 }
 
@@ -881,7 +934,7 @@ async function _verifyAgainstSkills({ task, state, messages, summary, systemProm
       content: '[verification gate] ' + partial.slice(-1200),
       length: partial.length,
     });
-  });
+  }, state.startedAt + (task.timeout || 300000));
 
   if (!verifyResponse) {
     // Treat a missing verifier response as a hard fail — do not silently

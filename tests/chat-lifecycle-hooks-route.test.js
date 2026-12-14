@@ -8,6 +8,8 @@ import { createRunStore } from '../server/lib/run-store.js';
 import { createConversationStore } from '../server/lib/conversation-store.js';
 import * as shellRunner from '../server/lib/shell-runner.js';
 import * as projectManager from '../project-manager.js';
+import * as memoryStore from '../memory-store.js';
+import { FAUNA_CORE_GUIDELINES, FAUNA_FRONTEND_QUALITY } from '../server/prompts/core-guidelines.js';
 
 const llm = vi.hoisted(() => ({ create: vi.fn(), supportsTools: false }));
 
@@ -138,6 +140,104 @@ describe('POST /api/chat lifecycle hooks', () => {
   afterEach(() => {
     vi.restoreAllMocks();
     fs.rmSync(workspaceRoot, { recursive: true, force: true });
+  });
+  it.each([false, true])('keeps authorized MCP tools and capability guidance with isolatedContext=%s', async isolatedContext => {
+    llm.supportsTools = true;
+    const customMcp = {
+      getTools: vi.fn(async () => [{ type: 'function', function: {
+        name: 'fixture_lookup', description: 'Look up fixture data', parameters: { type: 'object', properties: {} },
+      } }]),
+      getStatus: vi.fn(async () => []),
+    };
+    const store = createConversationStore({ configDir: workspaceRoot });
+    await store.put('owned-context', { messages: [{ role: 'user', content: 'Implement the unrelated old application.' }],
+      contextSummary: 'UNRELATED_STORED_SUMMARY' });
+    const runStore = createRunStore({ configDir: workspaceRoot });
+    const facts = vi.spyOn(memoryStore, 'formatForSystemPrompt').mockReturnValue('PRIVATE_GLOBAL_FACT');
+    registerChatRoute(app, { ...makeDeps(workspaceRoot), customMcp, conversationStore: store, runStore });
+    mockTextStream('Here is an explanation of the React component.');
+    const res = await app.invoke('POST', '/api/chat', { body: {
+      messages: [{ role: 'user', content: 'Explain the React component.' }],
+      conversationId: 'owned-context', isolatedContext, model: 'test-model',
+    } });
+    const call = llm.create.mock.calls.find(([params]) => params.stream)[0];
+    expect(call.tools.some(tool => tool.function?.name === 'fixture_lookup')).toBe(true);
+    expect(customMcp.getTools).toHaveBeenCalledWith({ autoStartEnabled: true });
+    expect(call.messages[0].content).toContain(FAUNA_CORE_GUIDELINES);
+    expect(call.messages[0].content).toContain(FAUNA_FRONTEND_QUALITY);
+    const serialized = JSON.stringify(call.messages);
+    if (isolatedContext) {
+      expect(serialized).not.toContain('PRIVATE_GLOBAL_FACT');
+      expect(serialized).not.toContain('UNRELATED_STORED_SUMMARY');
+      expect(serialized).not.toContain('unrelated old application');
+      expect(facts).not.toHaveBeenCalled();
+    } else {
+      expect(serialized).toContain('PRIVATE_GLOBAL_FACT');
+      expect(serialized).toContain('UNRELATED_STORED_SUMMARY');
+    }
+    const events = parseSse(res.chunks);
+    const context = events.find(event => event.type === 'task_context');
+    expect(context.taskContext).toMatchObject({ intent: 'Explain the React component.', source: 'user-messages' });
+    expect(runStore.get(context.runId).taskContext).toEqual(context.taskContext);
+  });
+
+  it('does not start custom MCP servers for an isolated classifier or a tool-incapable model', async () => {
+    const customMcp = { getTools: vi.fn(async () => []), getStatus: vi.fn(async () => []) };
+    registerChatRoute(app, { ...makeDeps(workspaceRoot), customMcp });
+    mockTextStream('Read-only response.');
+    await app.invoke('POST', '/api/chat', { body: {
+      messages: [{ role: 'user', content: 'Explain the task.' }], isolatedContext: true, noTools: true,
+    } });
+    await app.invoke('POST', '/api/chat', { body: {
+      messages: [{ role: 'user', content: 'Explain the task.' }], isolatedContext: true,
+    } });
+    expect(customMcp.getTools).not.toHaveBeenCalled();
+    expect(llm.create.mock.calls[1][0].messages[0].content).toContain('does not support tool calls');
+  });
+
+  it('does not turn an explanation of a fix into a forced file edit', async () => {
+    llm.supportsTools = true;
+    write(path.join(workspaceRoot, 'provider.js'), 'export const provider = "current";\n');
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_read_file', { path: path.join(workspaceRoot, 'provider.js') }))
+      .mockResolvedValueOnce(mockStopStream('The provider setting should be changed in configuration.'));
+    const res = await app.invoke('POST', '/api/chat', { body: {
+      messages: [{ role: 'user', content: 'Explain how to fix the provider configuration.' }], clientContext: 'test',
+    } });
+    expect(llm.create).toHaveBeenCalledTimes(2);
+    expect(parseSse(res.chunks).some(event => event.type === 'error')).toBe(false);
+    expect(fs.readFileSync(path.join(workspaceRoot, 'provider.js'), 'utf8')).toBe('export const provider = "current";\n');
+  });
+
+  it.each([false, true])('completes an implementation with real acceptance checks, isolatedContext=%s', async isolatedContext => {
+    llm.supportsTools = true;
+    const target = path.join(workspaceRoot, 'math.js');
+    write(target, 'export function add(a, b) { return a - b; }\n');
+    write(path.join(workspaceRoot, 'package.json'), JSON.stringify({ type: 'module', scripts: { test: 'node --test math.test.js' } }));
+    write(path.join(workspaceRoot, 'math.test.js'), [
+      "import { test } from 'node:test';",
+      "import { strictEqual } from 'node:assert';",
+      "import { add } from './math.js';",
+      "test('addition acceptance', () => strictEqual(add(2, 3), 5));",
+    ].join('\n'));
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_read_file', { path: target }))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_apply_patch', {
+        patch: `*** Begin Patch\n*** Update File: ${target}\n@@\n-export function add(a, b) { return a - b; }\n+export function add(a, b) { return a + b; }\n*** End Patch`,
+      }))
+      .mockResolvedValueOnce(mockStopStream('DONE: implemented math.js'))
+      .mockResolvedValueOnce(mockStopStream('DONE: math.js addition acceptance passed with npm test, exit 0.'))
+      .mockResolvedValueOnce(mockStopStream('No lessons.'));
+    const res = await app.invoke('POST', '/api/chat', { body: {
+      messages: [{ role: 'user', content: 'Implement addition in math.js so add(2, 3) returns 5.' }],
+      isolatedContext, autonomousMode: true, taskCwd: workspaceRoot, qa: { command: 'npm test' }, clientContext: 'test',
+    } });
+    const events = parseSse(res.chunks);
+    expect(events.find(event => event.type === 'task_result')).toMatchObject({
+      status: 'DONE', verification: { ok: true, command: 'npm test', exitCode: 0 },
+    });
+    expect(fs.readFileSync(target, 'utf8')).toBe('export function add(a, b) { return a + b; }\n');
+    expect(events.findIndex(event => event.type === 'task_result')).toBeLessThan(events.findIndex(event => event.type === 'done'));
+    expect(llm.create.mock.calls[0][0].messages.find(message => message.name === 'task_requirements').content)
+      .toContain('add(2, 3) returns 5');
   });
   it.each(['Proceed', "What's blocked?", 'List my projects'])('routes %s without treating implementation history as UI work', async message => {
     mockTextStream('{"action":"stay","projectId":null,"candidates":[]}');
@@ -427,6 +527,8 @@ describe('POST /api/chat lifecycle hooks', () => {
     expect(parseSse(res.chunks).find(event => event.type === 'task_result')).toMatchObject({
       status: 'DONE', verification: { ok: true, browser: browserEvidence },
     });
+    const events = parseSse(res.chunks);
+    expect(events.findIndex(event => event.type === 'task_result')).toBeLessThan(events.findIndex(event => event.type === 'done'));
     expect(llm.create.mock.calls.some(([call]) => call.messages?.some(
       message => /UI changes REQUIRE live ad-hoc/.test(message.content || ''),
     ))).toBe(true);

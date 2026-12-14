@@ -46,6 +46,23 @@ describe('Telegram desktop-only configuration', () => {
     expect((await fetch(url, { headers: { 'x-fauna-ui': 'wrong' } })).status).toBe(403);
     expect((await fetch(url, { headers })).status).toBe(200);
   });
+  it('persists disabling locally without erasing credentials, permissions or conversations', async () => {
+    bridge.configure({ enabled: true, allowedUserIds: ['7'], credentialId: 'cred-test', permissions: { files: true, browser: true } });
+    const history = path.join(dir, 'saved-conversation.json');
+    fs.writeFileSync(history, '{"messages":["fixture history"]}');
+    expect((await fetch(url + '/disable', { method: 'POST' })).status).toBe(403);
+    expect(bridge.status().enabled).toBe(true);
+    const response = await fetch(url + '/disable', { method: 'POST', headers });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      enabled: false, running: false, credentialId: 'cred-test', allowedUserIds: ['7'], permissions: { files: true, browser: true },
+    });
+    expect(JSON.parse(fs.readFileSync(path.join(dir, 'telegram.json'))).enabled).toBe(false);
+    expect(fs.readFileSync(history, 'utf8')).toBe('{"messages":["fixture history"]}');
+    expect(vault.updateCredential).not.toHaveBeenCalled();
+    expect(vault.createCredential).not.toHaveBeenCalled();
+    expect((await fetch(url + '/disable', { method: 'POST', headers })).status).toBe(200);
+  });
   it('loads the real wrapped installed-agent response before routing Telegram messages', async () => {
     const agentDir = path.join(dir, 'coworker');
     fs.mkdirSync(agentDir);

@@ -198,6 +198,11 @@ export function createTelegramBridge({ configDir, tasks, getToken, conversations
     try { result = await response.json(); }
     catch { throw new Error(`Telegram returned an invalid response (HTTP ${response.status}).`); }
     if (!response.ok || !result.ok) {
+      if (method === 'getUpdates' && (response.status === 409 || result.error_code === 409)) {
+        const error = new Error('Another Fauna instance or a webhook is using this Telegram bot. This instance stopped Telegram polling. Disable Telegram on the other instance, or use a separate bot token, then save and apply here. Conversation histories are local to each instance.');
+        error.code = 'TELEGRAM_POLL_CONFLICT';
+        throw error;
+      }
       const error = new Error(response.status === 401
         ? 'Telegram rejected the bot token. Check the token from @BotFather and save it again.'
         : `Telegram ${method} failed (HTTP ${response.status}).`);
@@ -490,6 +495,14 @@ export function createTelegramBridge({ configDir, tasks, getToken, conversations
       } catch (error) {
         if (signal.aborted) return;
         report(error);
+        if (error.code === 'TELEGRAM_POLL_CONFLICT') {
+          controller?.abort();
+          controller = null;
+          bot = null;
+          unsubscribe?.();
+          unsubscribe = null;
+          return;
+        }
         await wait(Math.max(error.retryAfterMs || 0, Math.min(30000, 1000 * 2 ** Math.min(failures++, 5))), signal);
       }
     }

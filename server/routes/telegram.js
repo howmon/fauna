@@ -45,6 +45,18 @@ export function registerTelegramRoutes(app, { configDir, tasks, projects, conver
     res.json({ ...bridge.status(), environmentToken: !!process.env.FAUNA_TELEGRAM_BOT_TOKEN, encryptedStorage: isCredentialEncryptionAvailable() });
   });
   let changing = false;
+  app.post('/api/telegram/disable', async (_req, res) => {
+    if (changing) return res.status(409).json({ error: 'Telegram settings are being updated.' });
+    changing = true;
+    try {
+      const current = bridge.status();
+      await bridge.stop();
+      bridge.configure({ ...current, enabled: false });
+      res.json(bridge.status());
+    } catch (error) {
+      res.status(400).json({ ...bridge.status(), error: error.message });
+    } finally { changing = false; }
+  });
   app.put('/api/telegram', async (req, res) => {
     if (changing) return res.status(409).json({ error: 'Telegram settings are being updated.' });
     changing = true;
