@@ -77,8 +77,10 @@ describe('browser backend routing', () => {
   });
 
   describe('executed in-app browser journeys', () => {
-    function journeyHarness({ consoleError = false, missing = false, noWebview = false } = {}) {
-      const outcome = { innerText: 'Before', textContent: 'Before', getClientRects: () => [1] };
+    function journeyHarness({ consoleError = false, missing = false, noWebview = false, themed = true } = {}) {
+      const outcome = { innerText: 'Before', textContent: 'Before', getClientRects: () => [1],
+        getAttribute: name => name === 'role' ? 'status' : null,
+        getBoundingClientRect: () => ({ width: 32.25, height: 32 }) };
       const button = {
         tagName: 'BUTTON', scrollIntoView() {}, focus() {}, getClientRects: () => [1], getAttribute: () => null,
         click() { outcome.innerText = 'After'; if (consoleError) tab.consoleLogs.push({ level: 'error', text: 'UI crashed' }); },
@@ -88,7 +90,8 @@ describe('browser backend routing', () => {
           querySelector: selector => selector === '#submit' && !missing ? button : null,
           querySelectorAll: selector => selector === '#outcome' ? [outcome] : [],
         },
-        getComputedStyle: () => ({ visibility: 'visible' }),
+        getComputedStyle: () => ({ visibility: 'visible',
+          getPropertyValue: name => themed && ['padding-left', '--spacing'].includes(name) ? '6px' : '0px' }),
       });
       const listeners = new Map();
       let url = 'about:blank';
@@ -141,6 +144,27 @@ describe('browser backend routing', () => {
       expect(bad).toMatchObject({ ok: false, checks: [{ actual: 1, ok: false }] });
       expect((await journeyHarness({ noWebview: true })(journey)).ok).toBe(false);
       expect(passedBrowserVerification({ ok: true, result: 'verified screenshot' })).toBe(false);
+    });
+
+    it('measures computed spacing, theme tokens, geometry and attributes rather than trusting interaction alone', async () => {
+      const action = { ...journey, steps: [journey.steps[0],
+        { action: 'assert', selector: '#outcome', property: 'style', name: 'padding-left', expected: '6px' },
+        { action: 'assert', selector: '#outcome', property: 'style', name: '--spacing', expected: '6px' },
+        { action: 'assert', selector: '#outcome', property: 'rect', name: 'width', expected: 32 },
+        { action: 'assert', selector: '#outcome', property: 'attribute', name: 'role', expected: 'status' },
+      ] };
+      const evidence = await journeyHarness()(action);
+      expect(evidence.ok).toBe(true);
+      expect(passedBrowserVerification(evidence)).toBe(true);
+      const unthemed = await journeyHarness({ themed: false })(action);
+      expect(unthemed).toMatchObject({ ok: false, checks: [{ actual: '0px', expected: '6px' }] });
+      expect(passedBrowserVerification(unthemed)).toBe(false);
+      const forged = structuredClone(evidence);
+      forged.checks.find(check => check.property === 'rect').actual = 48;
+      expect(passedBrowserVerification(forged)).toBe(false);
+      expect((await journeyHarness()({ ...action, steps: [journey.steps[0],
+        { action: 'assert', selector: '#outcome', property: 'rect', name: '__proto__', expected: 0 },
+      ] })).ok).toBe(false);
     });
   });
 

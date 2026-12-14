@@ -12,6 +12,7 @@ import * as memoryStore from '../memory-store.js';
 import * as selfTools from '../self-tools.js';
 import { startEvaluationRuntime } from '../scripts/agent-quality-runtime.mjs';
 import { FAUNA_CORE_GUIDELINES, FAUNA_FRONTEND_QUALITY } from '../server/prompts/core-guidelines.js';
+import { buildTaskRequirements } from '../server/lib/task-requirements.js';
 
 const llm = vi.hoisted(() => ({ create: vi.fn(), supportsTools: false }));
 
@@ -105,9 +106,9 @@ function mockTextStream(text = 'ok') {
   })());
 }
 
-function mockToolCallStream(name, args) {
+function mockToolCallStream(name, args, callId = 'call_read_1') {
   return (async function* () {
-    yield { choices: [{ delta: { tool_calls: [{ index: 0, id: 'call_read_1', type: 'function', function: { name, arguments: JSON.stringify(args) } }] }, finish_reason: null }] };
+    yield { choices: [{ delta: { tool_calls: [{ index: 0, id: callId, type: 'function', function: { name, arguments: JSON.stringify(args) } }] }, finish_reason: null }] };
     yield { choices: [{ delta: {}, finish_reason: 'tool_calls' }] };
   })();
 }
@@ -142,6 +143,135 @@ describe('POST /api/chat lifecycle hooks', () => {
   afterEach(() => {
     vi.restoreAllMocks();
     fs.rmSync(workspaceRoot, { recursive: true, force: true });
+  });
+
+  it('recovers the scoped durable plan after a new host instance and does not import it into a new topic', async () => {
+    const runStore = createRunStore({ configDir: path.join(workspaceRoot, 'state') });
+    const goal = 'Implement the review fixes without publishing.';
+    const messages = [{ role: 'user', content: goal }, { role: 'user', content: 'continue' }];
+    const taskPlan = { source: 'assistant-plan', goal, items: [
+      { id: 1, title: 'Address active feedback', status: 'completed' },
+      { id: 2, title: 'Verify remaining type errors', status: 'in-progress' },
+    ] };
+    const previous = runStore.create({ conversationId: 'durable-review' });
+    runStore.update(previous.id, { taskContext: buildTaskRequirements(messages).state, taskPlan });
+    runStore.setStatus(previous.id, 'completed');
+    registerChatRoute(app, { ...makeDeps(workspaceRoot), runStore });
+    mockTextStream('BLOCKED: fixture awaits the type checker.');
+    await app.invoke('POST', '/api/chat', { body: { conversationId: 'durable-review', messages, noTools: true } });
+    expect(JSON.stringify(llm.create.mock.calls[0][0].messages)).toContain('[~] Verify remaining type errors');
+    expect(runStore.list({ conversationId: 'durable-review' })[0].taskPlan).toEqual(taskPlan);
+    llm.create.mockClear();
+    mockTextStream('DNS maps names to addresses.');
+    await app.invoke('POST', '/api/chat', { body: { conversationId: 'durable-review', noTools: true,
+      messages: [...messages, { role: 'user', content: 'Explain how DNS works.' }] } });
+    expect(JSON.stringify(llm.create.mock.calls[0][0].messages)).not.toContain('Active Plan');
+  });
+
+  it('persists normalized plan items in the run store rather than only the renderer or process map', async () => {
+    llm.supportsTools = true;
+    const runStore = createRunStore({ configDir: path.join(workspaceRoot, 'state') });
+    registerChatRoute(app, { ...makeDeps(workspaceRoot), runStore });
+    const items = [{ id: 1, title: 'Address feedback', status: 'in-progress' },
+      { id: 2, title: 'Verify changes', status: 'not-started' }];
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_plan', { items }))
+      .mockResolvedValueOnce(mockStopStream('NEEDS-INPUT: Which review branch should I use?'));
+    await app.invoke('POST', '/api/chat', { body: { conversationId: 'persisted-plan',
+      messages: [{ role: 'user', content: 'Implement the review fixes.' }], isolatedContext: true } });
+    expect(runStore.list({ conversationId: 'persisted-plan' })[0].taskPlan).toMatchObject({
+      source: 'assistant-plan', goal: 'Implement the review fixes.', items,
+    });
+  });
+
+  it('executes a failed read again instead of replaying its cached error after an authorized recovery', async () => {
+    llm.supportsTools = true;
+    const execute = vi.spyOn(selfTools, 'executeSelfTool')
+      .mockResolvedValueOnce(JSON.stringify({ ok: false, error: 'ERR_MODULE_NOT_FOUND: fixture unavailable' }))
+      .mockResolvedValueOnce(JSON.stringify({ ok: true, content: 'recovered module' }));
+    const args = { path: path.join(workspaceRoot, 'fixture.mjs') };
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_read_file', args))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_read_file', args))
+      .mockResolvedValueOnce(mockStopStream('The recovered module is available.'));
+    await app.invoke('POST', '/api/chat', { body: { isolatedContext: true,
+      messages: [{ role: 'user', content: 'Read the fixture module.' }] } });
+    expect(execute).toHaveBeenCalledTimes(2);
+    expect(JSON.stringify(llm.create.mock.calls)).toContain('Check the working directory');
+    expect(JSON.stringify(llm.create.mock.calls.at(-1)[0].messages)).toContain('recovered module');
+  });
+
+  it('projects task cwd into file-tool arguments before execution rather than searching the server checkout', async () => {
+    llm.supportsTools = true;
+    write(path.join(workspaceRoot, 'unique-task-fixture.txt'), 'owned checkout');
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_file_search', { pattern: 'unique-task-fixture.txt' }))
+      .mockResolvedValueOnce(mockStopStream('Located the file in the task checkout.'));
+    const execute = vi.spyOn(selfTools, 'executeSelfTool');
+    await app.invoke('POST', '/api/chat', { body: { isolatedContext: true, taskCwd: workspaceRoot,
+      messages: [{ role: 'user', content: 'Locate unique-task-fixture.txt.' }] } });
+    expect(execute).toHaveBeenCalledWith('fauna_file_search', expect.objectContaining({ cwd: workspaceRoot }), expect.anything());
+    const results = llm.create.mock.calls.at(-1)[0].messages.filter(message => message.role === 'tool');
+    expect(results.some(message => message.content.includes('"files":["unique-task-fixture.txt"]'))).toBe(true);
+    expect(JSON.stringify(llm.create.mock.calls[0][0].messages)).toContain('host-selected working directory for this turn is');
+    expect(JSON.stringify(llm.create.mock.calls[0][0].messages)).toContain(workspaceRoot);
+  });
+
+  it('pauses for a scoped plain-text clarification on an ambiguous continuation', async () => {
+    llm.create.mockResolvedValueOnce(mockStopStream('Do you mean fix the remaining local error or resolve the remote review threads?'));
+    const result = await app.invoke('POST', '/api/chat', { body: { isolatedContext: true,
+      messages: [{ role: 'user', content: 'Fix the review feedback without publishing.' },
+        { role: 'assistant', content: 'Local fixes are ready; compatibility and remote review threads remain.' },
+        { role: 'user', content: 'Resolve' }] } });
+    const events = parseSse(result.chunks);
+    expect(events).toContainEqual(expect.objectContaining({ type: 'requires_user_action',
+      action: expect.objectContaining({ kind: 'model-input', prompt: expect.stringContaining('local error') }) }));
+    expect(events).toContainEqual(expect.objectContaining({ type: 'done', finish_reason: 'awaiting_user_action' }));
+  });
+
+  it('preserves review requirements from distinct shell results after later inspections', async () => {
+    llm.supportsTools = true;
+    vi.spyOn(selfTools, 'executeSelfTool').mockImplementation(async (_name, args) =>
+      JSON.stringify({ ok: true, exitCode: 0, stdout: args.command.includes('feedback')
+        ? 'REVIEW: fragments use children; preserve the original description. ' + 'detail '.repeat(60)
+        : 'inspection '.repeat(40) }));
+    for (const [index, command] of ['git show review:feedback.json', 'git status --short', 'git log -1'].entries()) {
+      llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_shell_exec', { command }, 'inspection-' + index));
+    }
+    llm.create.mockResolvedValueOnce(mockStopStream('Review requirements and Git state inspected without editing.'));
+    await app.invoke('POST', '/api/chat', { body: { isolatedContext: true,
+      messages: [{ role: 'user', content: 'Read the review feedback and inspect Git state without editing.' }] } });
+    const results = llm.create.mock.calls.at(-1)[0].messages.filter(message => message.role === 'tool');
+    expect(results.find(message => message.tool_call_id === 'inspection-0').content).toContain('REVIEW: fragments use children');
+  });
+
+  it('still shrinks superseded results of identical validation calls', async () => {
+    llm.supportsTools = true;
+    vi.spyOn(selfTools, 'executeSelfTool').mockResolvedValue(
+      JSON.stringify({ ok: true, exitCode: 0, stdout: 'validation output '.repeat(30) }));
+    for (let index = 0; index < 3; index++) {
+      llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_shell_exec', { command: 'npm test' }, 'validation-' + index));
+    }
+    llm.create.mockResolvedValueOnce(mockStopStream('All three validation commands passed.'));
+    await app.invoke('POST', '/api/chat', { body: { isolatedContext: true,
+      messages: [{ role: 'user', content: 'Run the existing tests three times and report the results.' }] } });
+    const results = llm.create.mock.calls.at(-1)[0].messages.filter(message => message.role === 'tool');
+    expect(results.find(message => message.tool_call_id === 'validation-0').content).toMatch(/^\[stale: /);
+    expect(results.find(message => message.tool_call_id === 'validation-2').content).toContain('validation output');
+  });
+
+  it('does not accept an autonomous completion while requested checklist work remains', async () => {
+    llm.supportsTools = true;
+    const items = [{ id: 1, title: 'Address feedback', status: 'in-progress' },
+      { id: 2, title: 'Verify all feedback', status: 'not-started' }];
+    vi.spyOn(selfTools, 'executeSelfTool').mockImplementation(async (name) =>
+      JSON.stringify(name === 'fauna_plan' ? { ok: true, items } : { ok: true, exitCode: 0, stdout: 'passed' }));
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_plan', { items }))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_write_file', { path: path.join(workspaceRoot, 'logic.mjs'), content: 'export const fixed=true;' }))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_shell_exec', { command: 'npm test', cwd: workspaceRoot }))
+      .mockResolvedValueOnce(mockStopStream('DONE: all review fixes verified.'))
+      .mockResolvedValueOnce(mockStopStream('BLOCKED: a review item still needs verification.'));
+    const response = await app.invoke('POST', '/api/chat', { body: { isolatedContext: true, autonomousMode: true,
+      messages: [{ role: 'user', content: 'Implement the review fixes with a checklist.' }] } });
+    expect(JSON.stringify(llm.create.mock.calls)).toContain('current checklist still has unresolved items');
+    expect(parseSse(response.chunks)).not.toContainEqual(expect.objectContaining({ type: 'task_result', status: 'DONE' }));
   });
   it('accepts the audio tool’s successful duration/decode check without repeatedly demanding code validation', async () => {
     llm.supportsTools = true;

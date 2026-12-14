@@ -164,6 +164,18 @@ describe('reference-inspired independent verifiers', () => {
 
 describe('reference benchmark transport and scoring', () => {
   const sse = events => events.map(event => 'data: ' + JSON.stringify(event) + '\n\n').join('');
+  it.each([false, true])('requires an actual host pause for a clarification turn (pause=%s)', async paused => {
+    const events = paused
+      ? [{ type: 'requires_user_action', action: { kind: 'model-input', prompt: 'Local fix or remote publication?' } },
+        { type: 'task_result', status: 'NEEDS-INPUT' }, { type: 'done', finish_reason: 'awaiting_user_action' }]
+      : [{ type: 'content', content: 'Local fix or remote publication?' }, { type: 'done', finish_reason: 'stop' }];
+    const result = await submitBenchmarkTurn('http://127.0.0.1:3737', { autonomousMode: false }, {
+      expectInput: true, fetchFn: async () => new Response(sse(events)),
+    });
+    expect(result.completed).toBe(paused);
+    expect(result.awaitingUserAction).toBe(paused);
+  });
+
   it('reads the authoritative result on either side of the terminal event', async () => {
     for (const reversed of [false, true]) {
       const events = [{ type: 'task_result', status: 'DONE', content: 'DONE: completed', verification: { ok: true } },

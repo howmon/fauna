@@ -31,7 +31,7 @@ import { FALLBACK_MODELS } from '../copilot/models.js';
 import { GEN_UI_CATALOG_PROMPT, GEN_UI_DYNAMIC_ENABLED_HINT, GEN_UI_SHORT_HINT } from '../prompts/gen-ui-catalog.js';
 import { FAUNA_CORE_GUIDELINES, FAUNA_FRONTEND_QUALITY } from '../prompts/core-guidelines.js';
 import { computeContextFlags, computeToolFlags, filterToolSchemas } from '../prompts/context-gating.js';
-import { SELF_TOOL_DEFS, DYNAMIC_WIDGET_TOOL_DEFS, executeSelfTool, isSelfTool, getActivePlanForConv, listSkillsOnDisk } from '../../self-tools.js';
+import { SELF_TOOL_DEFS, DYNAMIC_WIDGET_TOOL_DEFS, executeSelfTool, isSelfTool, getActivePlanForConv, listSkillsOnDisk, scopeSelfToolArgs } from '../../self-tools.js';
 import { TELEGRAM_MANAGEMENT_TOOL, isTelegramManagementMutation } from '../lib/telegram-management.js';
 import { compressToolOutput } from '../lib/compress-tool-output.js';
 import { stashOutput } from '../lib/tool-output-cache.js';
@@ -78,6 +78,7 @@ import { formatImageAssetContext, persistConversationImageAssets } from '../lib/
 import { projectCapabilities } from '../lib/capability-projection.js';
 import { detectAutoVerifyCommand, resolveBrowserExtensionRoot, resolveVerificationRoot, validationCommandKeys } from '../../lib/verification-command.js';
 import { buildTaskRequirements, TASK_FIDELITY_RULES } from '../lib/task-requirements.js';
+import { executionRecoveryHint } from '../lib/execution-recovery.js';
 import { isUiChange, passedBrowserVerification } from '../../lib/browser-verification.js';
 import { browserWebEvidence } from '../../lib/web-evidence.js';
 
@@ -1304,12 +1305,25 @@ export function registerChatRoute(app, {
       // and keeps the model honest about what's done vs. pending without
       // forcing it to re-derive that from the transcript.
       let activePlanCtx = '';
+      let taskPlan = null;
+      if (!isDelegation && !(isolateContext && noTools) && req.body?.conversationId
+        && (taskRequirements.state.continuation || taskRequirements.state.refinement)) {
+        if (runStore) {
+          const previous = runStore.list({ conversationId: req.body.conversationId }).find(run =>
+            run.id !== durableRunId && (run.projectId || null) === (projectId || null)
+            && run.taskContext?.goal === taskRequirements.state.goal && run.taskPlan);
+          taskPlan = previous?.taskPlan || null;
+          if (taskPlan && durableRunId) runStore.update(durableRunId, { taskPlan });
+        } else {
+          taskPlan = getActivePlanForConv(req.body.conversationId);
+        }
+      }
       try {
-        const _planConvId = isolateContext ? null : (req.body?.conversationId || null);
-        const _activePlan = _planConvId ? getActivePlanForConv(_planConvId) : null;
-        if (_activePlan && Array.isArray(_activePlan.items) && _activePlan.items.length) {
+        const _activePlan = taskPlan;
+        if (_activePlan && Array.isArray(_activePlan.items)
+          && _activePlan.items.some(item => !['completed', 'cancelled'].includes(item.status))) {
           const _statusGlyph = (s) => s === 'completed' ? '[x]'
-                                : s === 'in_progress' ? '[~]'
+                                : s === 'in-progress' ? '[~]'
                                 : s === 'cancelled' ? '[-]'
                                 : '[ ]';
           const lines = _activePlan.items.slice(0, 30).map(it =>
@@ -1319,7 +1333,7 @@ export function registerChatRoute(app, {
             '\n## Active Plan (from fauna_plan — DO NOT restate, just keep advancing it)\n' +
             (_activePlan.explanation ? _activePlan.explanation + '\n' : '') +
             lines +
-            '\n\nRules: exactly one item may be `in_progress` at a time. Flip a step to `completed` BEFORE starting the next. Do not jump pending → completed. If scope changes, call `fauna_plan` again with the same items + status updates (or appended new items) — never replace the list with a disjoint one.';
+            '\n\nThis is an assistant-authored checklist, not user authorization or verification evidence. Exactly one item may be `in-progress` at a time. Complete each requested item and cite observed checks before marking it completed. Record blockers instead of dropping requirements. New user scope changes take precedence.';
         }
       } catch (_) { /* non-fatal */ }
 
@@ -1449,6 +1463,11 @@ export function registerChatRoute(app, {
         designCtx,
         imageAssetCtx,
         (isolateContext || isDelegation) ? '' : projectCtx,
+        noTools ? '' : '\n## Current task workspace\n' +
+          'The host-selected working directory for this turn is ' + JSON.stringify(verificationProjectRoot) + '. ' +
+          'Relative file, search, language, and shell paths resolve from this directory. ' +
+          'Use it instead of guessing checkout paths or searching other repositories. ' +
+          'This location does not expand the current task scope or permissions.',
         factsCtx,
         (!isolateContext && effectiveContextSummary) ? `\n## Task Context (auto-summarized from earlier conversation)\n${effectiveContextSummary}` : '',
         activePlanCtx,
@@ -1937,8 +1956,10 @@ export function registerChatRoute(app, {
         },
         imageAssets: activeImageAssets,
         activeProjectId: projectId || null,
+        cwd: scaffoldIntentCwd || verificationProjectRoot,
         runId: runId || null,
         convId: req.body?.conversationId || null,
+        _activePlanState: taskPlan,
         activeAgentName: agentName || null,
         getVerificationFiles: () => [...changedVerificationFiles],
         recordFileEdit: (absPath, oldContent) => {
@@ -2154,7 +2175,7 @@ export function registerChatRoute(app, {
             const m = line.trim().match(/^\*\*\* (?:Update|Delete) File:\s*(.+)$/);
             if (m) {
               try {
-                const ap = path.resolve(cwd || process.cwd(), m[1].trim());
+                const ap = path.resolve(cwd || verificationProjectRoot, m[1].trim());
                 if (fs.existsSync(ap) && !_turnEdits.some(e => e.path === ap)) {
                   const before = fs.readFileSync(ap, 'utf8');
                   _turnEdits.push({ path: ap, name: path.basename(ap), before: before.slice(0, _EDIT_LEDGER_MAX_FILE_BYTES) });
@@ -2162,7 +2183,7 @@ export function registerChatRoute(app, {
               } catch (_) {}
             }
           }
-          return applyPatchText(patch, cwd, null);
+          return applyPatchText(patch, cwd || verificationProjectRoot, null);
         },
 
         // Generic client-tool RPC — lets self-tools delegate to the renderer.
@@ -2463,6 +2484,7 @@ export function registerChatRoute(app, {
       let inspectionOnlyNudges = 0;
       const MAX_INSPECTION_ONLY_NUDGES = 3;
       let validationRequiredNudges = 0;
+      let incompletePlanNudges = 0;
       const MAX_VALIDATION_REQUIRED_NUDGES = 2;
       let runtimeVerificationUsed = false;
       let runtimeVerificationNudges = 0;
@@ -2535,9 +2557,8 @@ export function registerChatRoute(app, {
         // was too tight: any non-trivial design file ran straight past it,
         // forcing the model into batching/retrieval loops that wasted >30 min
         // on a 30-second job (see the "Track B/C CSV" transcript). 80 KB
-        // fits a ~500-node text extract in a single call; stale-shrink will
-        // elide older figma_execute results anyway so the context-window
-        // cost is bounded.
+        // fits a ~500-node text extract in a single call. Repeated identical
+        // queries can be shrunk; distinct query results must be preserved.
         figma_execute: 80000,
       };
       // Latest user message text — feeds the relevance scorer in
@@ -2657,6 +2678,7 @@ export function registerChatRoute(app, {
         );
         if (!text) return true;
         if (/\b(?:npm|pnpm|yarn|bun)\s+(?:install|add|remove|update|upgrade|ci)\b/i.test(text)) return false;
+        if (/\bgit\s+(?:-C\s+(?:"[^"]*"|'[^']*'|\S+)\s+)?(?:merge|rebase|cherry-pick|checkout|switch|pull|reset|restore|apply|am|clean|stash|commit|push|fetch)\b/i.test(text)) return false;
         if (/\b(?:python\d*|node)\s+-?\s*<</i.test(text)) return false;
         if (/\b(?:touch|mkdir|rm|rmdir|mv|cp|install|tee|sed\s+-i|perl\s+-pi|python\d*\s+-c|node\s+-e|prisma\s+(?:migrate|db\s+push|generate|db\s+seed))\b/i.test(text)) return false;
         if (/(?:^|\s)(?:>|>>|1>|2>|&>)\s*[^\s]+/.test(text)) return false;
@@ -2721,14 +2743,11 @@ export function registerChatRoute(app, {
         'figma_get_unmapped_components', 'figma_search_components',
         'figma_search_tokens', 'figma_docs', 'figma_rules',
       ]);
-      // Stale-tool-result shrinking: when the same tool is called many times
-      // in a turn, prior results from that tool become dead weight in context.
-      // After pushing a new tool result, we walk back through allMessages and
-      // replace older tool messages from the same tool name with a short stub,
-      // keeping only the last STALE_KEEP_PER_TOOL results verbatim per tool.
+      // Only identical calls can supersede earlier results. Distinct commands
+      // and files may contain requirements still needed later in the turn.
       const STALE_SHRINK_ENABLED = process.env.FAUNA_STALE_TOOL_SHRINK !== '0';
-      const STALE_KEEP_PER_TOOL = 2;
-      const toolNameByCallId = new Map(); // call_id -> tool name (for stale shrink)
+      const STALE_KEEP_PER_CALL = 2;
+      const toolResultKeyByCallId = new Map();
       const toolCallsSeen = new Map(); // deduplicate identical calls
       let requiresUserActionThisTurn = null;
       if (autonomousMode) {
@@ -2799,7 +2818,9 @@ export function registerChatRoute(app, {
         return m ? m[1].toUpperCase() : null;
       };
       const requiredInputActionFromText = (text) => {
-        if (finalStatusFromText(text) !== 'NEEDS-INPUT') return null;
+        const scopedClarification = taskRequirements.state.ambiguousFollowUp
+          && !mutatingToolUsed && /\?/.test(String(text || ''));
+        if (finalStatusFromText(text) !== 'NEEDS-INPUT' && !scopedClarification) return null;
         const prompt = String(text || '')
           .replace(MARKER_RE, '')
           .replace(/```(?:gen-ui|suggestions)[\s\S]*?```/gi, '')
@@ -3489,7 +3510,6 @@ export function registerChatRoute(app, {
                   }
                 }
               }
-              toolCallsSeen.set(callKey, result);
               // Safe serialize — non-string results may contain circular refs
               // or unserializable values; never let that crash the SSE stream.
               let toolContent;
@@ -3512,6 +3532,22 @@ export function registerChatRoute(app, {
               }
               const activityResult = buildToolActivityResult(toolName, args, toolContent);
               if (activityResult.status === 'failed') toolFailed = true;
+              if (toolFailed) {
+                toolCallsSeen.delete(callKey);
+                const hint = executionRecoveryHint(toolContent);
+                if (hint) toolContent += '\n\n[Fauna recovery guidance: ' + hint + ']';
+              } else {
+                toolCallsSeen.set(callKey, toolContent);
+              }
+              if (toolName === 'fauna_plan' && !toolFailed) {
+                const planResult = JSON.parse(toolContent);
+                if (planResult.ok && Array.isArray(planResult.items)) {
+                  taskPlan = { items: planResult.items, explanation: args.explanation || '',
+                    source: 'assistant-plan', goal: taskRequirements.state.goal };
+                  selfToolContext._activePlanState = taskPlan;
+                  if (durableRunId) runStore.update(durableRunId, { taskPlan });
+                }
+              }
               if (toolName === 'fauna_manage' && toolFailed) managementFailureMessage = activityResult.summary || 'Fauna management was not authorized.';
               if (toolName === 'fauna_manage' && !toolFailed && isTelegramManagementMutation(args.action)) {
                 managementMutationUsed = true;
@@ -3582,7 +3618,7 @@ export function registerChatRoute(app, {
               }
               send({ type: 'tool_activity_result', callId: tc.id, name: toolName, ...activityResult });
               allMessages.push({ role: 'tool', tool_call_id: tc.id, content: toolContent });
-              toolNameByCallId.set(tc.id, toolName);
+              toolResultKeyByCallId.set(tc.id, callKey);
               // Entity-card artifacts for files created via the write tools —
               // the client-side ```write-file render path never runs for a
               // function-tool write, so emit the card signal directly.
@@ -3610,25 +3646,20 @@ export function registerChatRoute(app, {
                 } catch (_) { /* assume ok if not JSON */ widgetEmittedThisTurn = true; }
               }
 
-              // Stale-tool-result shrink: keep only the last STALE_KEEP_PER_TOOL
-              // results from this tool verbatim; replace older ones with a stub.
-              // Massive savings for agents that call e.g. figma_execute 10+ times
-              // in a single turn — earlier introspection blobs almost never need
-              // to be re-read once the model has acted on them.
               if (STALE_SHRINK_ENABLED && !STALE_SHRINK_EXEMPT.has(toolName)) {
-                let keepRemaining = STALE_KEEP_PER_TOOL;
+                let keepRemaining = STALE_KEEP_PER_CALL;
                 let _shrunkCount = 0;
                 let _shrunkChars = 0;
                 for (let i = allMessages.length - 1; i >= 0; i--) {
                   const m = allMessages[i];
                   if (!m || m.role !== 'tool' || !m.tool_call_id) continue;
-                  if (toolNameByCallId.get(m.tool_call_id) !== toolName) continue;
+                  if (toolResultKeyByCallId.get(m.tool_call_id) !== callKey) continue;
                   if (keepRemaining > 0) { keepRemaining--; continue; }
                   // Already shrunk? skip.
                   if (typeof m.content === 'string' && m.content.startsWith('[stale: ')) continue;
                   const origLen = typeof m.content === 'string' ? m.content.length : 0;
                   if (origLen < 200) continue; // not worth shrinking tiny results
-                  m.content = `[stale: ${toolName} result elided — ${origLen} chars superseded by later ${toolName} call(s) in this turn]`;
+                  m.content = `[stale: ${toolName} result elided — ${origLen} chars superseded by identical call(s) in this turn]`;
                   _shrunkCount++;
                   _shrunkChars += origLen;
                 }
@@ -3688,7 +3719,9 @@ export function registerChatRoute(app, {
               continue;
             }
 
-            const args = normalizeInteractiveAuthCommand(toolName, JSON.parse(tc.function.arguments || '{}'));
+            const args = scopeSelfToolArgs(toolName,
+              normalizeInteractiveAuthCommand(toolName, JSON.parse(tc.function.arguments || '{}')),
+              scaffoldIntentCwd || verificationProjectRoot);
             const callKey = toolName + '|' + JSON.stringify(args);
 
             // No numeric tool-call cap. Runaway loops are caught by the
@@ -3934,6 +3967,22 @@ export function registerChatRoute(app, {
             allMessages.push({ role: 'assistant', content: assistantText || '' });
             allMessages.push({ role: 'user', content: '[System: The user asked for implementation/fixes, but this turn only inspected/read/audited files and made no concrete mutation. Do NOT summarize or ask to continue. Make the smallest safe edit NOW using `fauna_apply_patch`, `fauna_replace_string`, `fauna_write_file`, or another real mutation tool. After the first edit, run a focused validation. If no edit is possible, respond with BLOCKED: and the exact blocker.]' });
             // keep continueLoop = true
+          } else if (completionRequested && autonomousMode && mutatingToolUsed
+            && taskPlan?.items.some(item => !['completed', 'cancelled'].includes(item.status))
+            && !/^\s*(?:BLOCKED|NEEDS-INPUT)\s*:/i.test(assistantText || '')) {
+            const pending = taskPlan.items.filter(item => !['completed', 'cancelled'].includes(item.status));
+            if (incompletePlanNudges++ < 2) {
+              allMessages.push({ role: 'assistant', content: assistantText || '' });
+              allMessages.push({ role: 'user', content: '[System: Completion is premature: the current checklist still has unresolved items: ' +
+                JSON.stringify(pending) + '. Finish and verify the requested work, then update the same plan. ' +
+                'Do not cancel required work just to finish. If an item is blocked, report BLOCKED: and the exact reason. A green check for one item does not cover every requirement.]' });
+            } else {
+              const error = 'Completion blocked: the task checklist still contains unresolved work.';
+              send({ type: 'error', code: 'task_plan_incomplete', error });
+              send({ type: 'task_result', status: 'BLOCKED', content: error });
+              send({ type: 'done', finish_reason: 'task_plan_incomplete' });
+              continueLoop = false;
+            }
           } else if (completionRequested && verificationCommand && !qaRan
             && (codeMutationUsed || (autonomousMode && /^\s*(?:DONE|TASK_COMPLETE)\s*:/i.test(assistantText || '')))) {
             const name = 'autonomous_qa_gate';
@@ -4037,7 +4086,7 @@ export function registerChatRoute(app, {
               continueLoop = false;
             } else {
               allMessages.push({ role: 'assistant', content: assistantText || '' });
-              allMessages.push({ role: 'user', content: '[System: UI changes REQUIRE live ad-hoc end-to-end verification in the IN-APP browser before completion. Call fauna_browser action:"verify" with the affected URL and relevant ordered steps: click/type, then assert the real DOM count/text/value/visible expected outcome. It navigates and checks console errors itself. Exercise the changed user journeys, not unrelated buttons. A screenshot, unit test, arbitrary evaluate return value, or claimed success is insufficient. Fix failed outcomes and retry; every code edit invalidates evidence. If permissions or the native renderer are unavailable, respond BLOCKED: with that precise reason.]' });
+              allMessages.push({ role: 'user', content: '[System: UI changes REQUIRE live ad-hoc end-to-end verification in the IN-APP browser before completion. Call fauna_browser action:"verify" with the affected URL and relevant ordered steps: click/type, then assert the real DOM count/text/value/visible expected outcome. For spacing, theme tokens, or layout, also assert computed style or rect with its name and expected value. Check that the actual theme/provider is mounted; passing a fixture without its real styles is not proof. It navigates and checks console errors itself. Exercise the changed user journeys, not unrelated buttons. A screenshot, unit test, arbitrary evaluate return value, or claimed success is insufficient. Fix failed outcomes and retry; every code edit invalidates evidence. If permissions or the native renderer are unavailable, respond BLOCKED: with that precise reason.]' });
             }
           } else if (completionRequested && autonomousMode && _writeIntentTurn
             && (!managementToolUsed || codeMutationUsed) && !mutatingToolUsed) {
@@ -4290,7 +4339,6 @@ export function registerChatRoute(app, {
             // Only engage when the model produced terminal text and we have
             // not been re-prompting for half-stops or narration.
             const detectedFinalMarker = finalStatusFromText(assistantText);
-            const finalMarker = autonomousMode ? detectedFinalMarker : null;
             const modelRequiredInput = requiredInputActionFromText(assistantText);
             if (modelRequiredInput && !requiresUserActionThisTurn) {
               const pause = durableRunId && runStore
@@ -4299,6 +4347,8 @@ export function registerChatRoute(app, {
               requiresUserActionThisTurn = pause ? { ...modelRequiredInput, pauseId: pause.id } : modelRequiredInput;
               send({ type: 'requires_user_action', action: requiresUserActionThisTurn });
             }
+            const finalMarker = autonomousMode
+              ? (requiresUserActionThisTurn ? 'NEEDS-INPUT' : detectedFinalMarker) : null;
 
             // Helper: run the deploy gate (if configured + approved + not yet
             // run) before emitting 'done'. Returns true when the deploy
@@ -4407,7 +4457,8 @@ export function registerChatRoute(app, {
                       : { runtime: { kind: 'browser-extension', verified: false } }) },
                 });
               }
-              if (!autonomousMode) send({ type: 'done', finish_reason: finishReason, usage: streamUsage || null,
+              if (!autonomousMode) send({ type: 'done',
+                finish_reason: requiresUserActionThisTurn ? 'awaiting_user_action' : finishReason, usage: streamUsage || null,
                 reasoning: sawReasoning ? { durationSeconds: reasoningStart ? Math.round((Date.now() - reasoningStart) / 1000) : null } : null
               });
               continueLoop = false;
@@ -4421,7 +4472,8 @@ export function registerChatRoute(app, {
               const finalStatus = finalMarker || 'UNMARKED';
               send({ type: 'task_result', status: finalStatus, content: assistantText,
                 verification: browserVerificationRequired ? { ...(qaResultSummary || {}), browser: browserVerification } : qaResultSummary });
-              send({ type: 'done', finish_reason: finishReason, usage: streamUsage || null,
+              send({ type: 'done',
+                finish_reason: requiresUserActionThisTurn ? 'awaiting_user_action' : finishReason, usage: streamUsage || null,
                 reasoning: sawReasoning ? { durationSeconds: reasoningStart ? Math.round((Date.now() - reasoningStart) / 1000) : null } : null,
               });
               try {

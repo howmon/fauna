@@ -327,7 +327,7 @@ export function updateProject(id, patch = {}) {
     }
   }
   // Allowed top-level fields
-  const allowed = ['name', 'description', 'icon', 'color', 'rootPath', 'defaultAgent', 'permissions', 'allowFileEditing', 'design', 'autonomousMode', 'acceptanceCriteria', 'qa', 'deploy', 'backlog', 'kanban', 'memoryConfig', 'githubIntegrations', 'checkpoints', 'engineeringContract'];
+  const allowed = ['name', 'description', 'icon', 'color', 'rootPath', 'defaultAgent', 'permissions', 'allowFileEditing', 'design', 'autonomousMode', 'acceptanceCriteria', 'qa', 'deploy', 'backlog', 'kanban', 'memoryConfig', 'githubIntegrations', 'sourceControl', 'checkpoints', 'engineeringContract'];
   for (const k of allowed) {
     if (patch[k] === undefined) continue;
     if (k === 'kanban' && patch.kanban && typeof patch.kanban === 'object') {

@@ -1,14 +1,36 @@
 // Tests for writeSourceFileBytes (drag-and-drop upload backing fn) and
 // createSourceEntry. Mocks projects.json fs reads/writes for in-memory
 // project state, but delegates source-root file ops to real fs so we can
-// assert disk side-effects.
+// assert disk side-effects. os.homedir is isolated before importing the manager
+// because its configuration path is captured at module initialization.
 
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, afterAll, vi } from 'vitest';
 import fs   from 'node:fs';
 import os   from 'node:os';
 import path from 'node:path';
 
 let _diskProjects = [];
+let _testHome;
+
+vi.mock('os', async () => {
+  const actual = await vi.importActual('os');
+  const homedir = () => {
+    if (!_testHome) throw new Error('Project test home has not been initialized');
+    return _testHome;
+  };
+  return { ...actual, homedir, default: { ...actual, homedir } };
+});
+
+vi.mock('../server/lib/json-store.js', async () => {
+  const actual = await vi.importActual('../server/lib/json-store.js');
+  return {
+    ...actual,
+    saveJsonAtomic: vi.fn((file, data) => {
+      if (!file.startsWith(_testHome + path.sep) || !file.endsWith('projects.json')) throw new Error('Unexpected persistence target in project fixture');
+      _diskProjects = structuredClone(data);
+    }),
+  };
+});
 
 vi.mock('fs', async () => {
   const actual = await vi.importActual('fs');
@@ -18,6 +40,9 @@ vi.mock('fs', async () => {
     return actual.readFileSync(p, ...rest);
   });
   const writeFn = vi.fn((p, body, ...rest) => {
+    if (typeof p === 'string' && p.includes('/.config/fauna/') && !p.startsWith(_testHome + path.sep)) {
+      throw new Error('Project tests must never write the real Fauna configuration');
+    }
     if (_isProjectsFile(p)) {
       try { _diskProjects = JSON.parse(body); } catch (_) {}
       return;
@@ -32,6 +57,7 @@ vi.mock('fs', async () => {
   };
 });
 
+_testHome = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'fauna-project-test-home-')));
 const pm = await import('../project-manager.js');
 const {
   writeSourceFileBytes,
@@ -47,7 +73,7 @@ const {
 // Anchor test files under HOME so the path-traversal sanity check (which
 // stays internal to project-manager) doesn't trip on macOS's /var/folders
 // tmpdir aliasing.
-const _home = process.env.HOME || os.homedir();
+const _home = _testHome;
 let _tmpRoot;
 
 beforeEach(() => {
@@ -64,8 +90,16 @@ beforeEach(() => {
 afterEach(() => {
   try { fs.rmSync(_tmpRoot, { recursive: true, force: true }); } catch (_) {}
 });
+afterAll(() => { fs.rmSync(_testHome, { recursive: true, force: true }); });
 
 describe('writeSourceFileBytes', () => {
+  it('persists source-control approval and fetch preferences with the project', () => {
+    const sourceControl = { trustedRoots: [_tmpRoot], repositories: { __root: { autoFetch: true } } };
+    pm.updateProject('p1', { sourceControl });
+    expect(_diskProjects[0].sourceControl).toEqual(sourceControl);
+    expect(pm.getProject('p1').sourceControl).toEqual(sourceControl);
+  });
+
   it('blocks writes through a symlinked directory outside the source', async () => {
     const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'fauna-upload-outside-'));
     fs.symlinkSync(outside, path.join(_tmpRoot, 'escape'));

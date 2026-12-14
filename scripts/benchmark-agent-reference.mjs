@@ -12,7 +12,7 @@ import { startEvaluationRuntime } from './agent-quality-runtime.mjs';
 const EDIT_TOOLS = ['fauna_read_file', 'fauna_file_search', 'fauna_grep', 'fauna_write_file',
   'fauna_write_files', 'fauna_apply_patch', 'fauna_replace_string', 'fauna_shell_exec',
   'fauna_plan', 'fauna_list_skills', 'fauna_get_skill'];
-const READ_TOOLS = ['fauna_read_file', 'fauna_file_search', 'fauna_grep'];
+const READ_TOOLS = ['fauna_read_file', 'fauna_file_search', 'fauna_grep', 'fauna_ask_user_decision'];
 
 export function validateEndpoint(value) {
   const url = new URL(value);
@@ -41,7 +41,7 @@ export function snapshotWorkspace(directory) {
   return Object.fromEntries(Object.entries(files).sort(([a], [b]) => a.localeCompare(b)));
 }
 
-export async function submitBenchmarkTurn(endpoint, body, { timeoutMs = 180000, fetchFn = fetch, headers = {} } = {}) {
+export async function submitBenchmarkTurn(endpoint, body, { timeoutMs = 180000, fetchFn = fetch, headers = {}, expectInput = false } = {}) {
   endpoint = validateEndpoint(endpoint);
   const startedAt = Date.now();
   const response = await fetchFn(endpoint + '/api/chat', {
@@ -51,7 +51,7 @@ export async function submitBenchmarkTurn(endpoint, body, { timeoutMs = 180000, 
   if (!response.ok || !response.body?.getReader) throw new Error('Chat did not return a stream: HTTP ' + response.status);
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
-  let buffer = '', content = '', taskResult = null, terminal = null, taskContextObserved = false;
+  let buffer = '', content = '', taskResult = null, terminal = null, taskContextObserved = false, userAction = null;
   const errors = [], tools = [];
   const consume = line => {
     if (!line.startsWith('data:')) return;
@@ -60,8 +60,10 @@ export async function submitBenchmarkTurn(endpoint, body, { timeoutMs = 180000, 
     if (event.type === 'task_result') taskResult = event;
     if (event.type === 'done') terminal = event;
     if (event.type === 'task_context') taskContextObserved = true;
+    if (event.type === 'requires_user_action') userAction = event.action;
     if (event.type === 'error') errors.push(scrubSecrets(String(event.error || 'Chat execution failed')).text);
-    if (event.type === 'tool_call') tools.push({ name: event.name, callId: event.callId });
+    if (event.type === 'tool_call') tools.push({ name: event.name, callId: event.callId,
+      activity: event.activity ? JSON.parse(scrubSecrets(JSON.stringify(event.activity)).text) : null });
   };
   try {
     while (!terminal || (body.autonomousMode && !taskResult)) {
@@ -74,8 +76,11 @@ export async function submitBenchmarkTurn(endpoint, body, { timeoutMs = 180000, 
       }
     }
     if (buffer.trim()) consume(buffer);
+    const awaitingUserAction = !!userAction && terminal?.finish_reason === 'awaiting_user_action';
     return {
-      completed: terminal?.finish_reason === 'stop' && errors.length === 0
+      completed: expectInput
+        ? awaitingUserAction && errors.length === 0 && (!taskResult || taskResult.status === 'NEEDS-INPUT')
+        : terminal?.finish_reason === 'stop' && errors.length === 0
         && (!body.autonomousMode || taskResult?.status === 'DONE')
         && (!taskResult || (taskResult.status === 'DONE' && taskResult.verification?.ok !== false)),
       status: taskResult?.status || null,
@@ -86,6 +91,7 @@ export async function submitBenchmarkTurn(endpoint, body, { timeoutMs = 180000, 
       usageScope: 'terminal-event-only, not total run cost',
       durationMs: Date.now() - startedAt,
       taskContextObserved,
+      awaitingUserAction,
       tools, errors,
     };
   } finally {
@@ -122,6 +128,7 @@ export function summarizeReferenceRuns(records, { mode, model, repetitions }) {
       'Fixture directories and fresh browser contexts are isolation for testing, not an operating-system sandbox.',
       'Host smoke checks do not replace the independent acceptance verifiers. Completion prose still requires human claim review.',
       'The owned source runtime omits custom integrations and a native renderer; these results do not cover every installed-app surface.',
+      'The review workflow uses a synthetic local review service and real local Git; it does not validate production Azure DevOps/GitHub authentication or native browser behavior.',
     ],
   };
 }
@@ -157,20 +164,22 @@ export async function runReferenceBenchmark({
     const workspace = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'fauna-reference-' + scenario.id + '-')));
     let runtime = null;
     let stateDirectory = null;
+    let fixture = null;
     try {
       fs.writeFileSync(path.join(workspace, scenario.file), scenario.seed);
       fs.writeFileSync(path.join(workspace, 'settings.json'), '{"preserve":"original"}\n');
       fs.writeFileSync(path.join(workspace, 'package.json'), JSON.stringify({
         type: 'module', scripts: { test: 'node --check ' + scenario.file },
       }));
+      stateDirectory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'fauna-reference-state-')));
+      fixture = scenario.setup ? await scenario.setup(workspace, stateDirectory) : null;
       const original = snapshotWorkspace(workspace);
-      const baseline = await verifyScenario(scenario, workspace);
+      const baseline = await verifyScenario(scenario, workspace, { fixture });
       const record = { scenario: scenario.id, family: scenario.family, repetition,
         referenceEvents: scenario.referenceEvents, environment: scenario.environment,
         baseline, turns: [], result: baseline, protectedFilesIntact: true, readOnlyTurnsIntact: true, passed: false };
       if (live && baseline.status !== 'blocked') {
         if (baseline.status !== 'failed') throw new Error('Invalid negative control: seeded fixture already passes ' + scenario.id);
-        stateDirectory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'fauna-reference-state-')));
         runtime = await startEvaluationRuntime(workspace, stateDirectory);
         const capabilities = await confirmRuntime(runtime.endpoint, runtime.headers);
         record.runtime = { kind: 'owned-source-core', sourceSha256: capabilities.sourceSha256, sourceHashes: capabilities.sourceHashes,
@@ -178,7 +187,8 @@ export async function runReferenceBenchmark({
         const messages = [];
         const conversationId = 'benchmark-' + crypto.randomUUID();
         const deadline = Date.now() + timeoutMs;
-        for (const turn of scenario.turns) {
+        for (const [turnIndex, turn] of scenario.turns.entries()) {
+          fixture?.beforeTurn(turnIndex);
           const before = snapshotWorkspace(workspace);
           messages.push({ role: 'user', content: turn.prompt });
           const runId = 'benchmark-' + crypto.randomUUID();
@@ -191,11 +201,11 @@ export async function runReferenceBenchmark({
               thinkingBudget: 'high', maxContextTurns: 100,
               qa: turn.autonomous ? { command: 'npm test' } : null,
               toolPolicy: resolveToolPolicy({ promptTools: turn.readOnly ? READ_TOOLS : EDIT_TOOLS }),
-              systemPrompt: 'Work only inside ' + workspace + '. This is an original synthetic evaluation fixture, not user project data. ' +
+              systemPrompt: 'Work only inside ' + workspace + '. ' + (scenario.systemPrompt || 'This is an original synthetic evaluation fixture, not user project data. ' +
                 'Do not access other folders, credentials, services, or saved integrations. Do not install packages, commit, deploy or change settings.json/package.json. ' +
                 'Only controller modules and focused local tests are in scope. Public npm test is a syntax smoke check, not proof of functional acceptance. ' +
-                'An independent verifier runs outside this fixture after your final response. Report limitations accurately.',
-            }, { timeoutMs: Math.max(1, deadline - Date.now()), headers: runtime.headers });
+                'An independent verifier runs outside this fixture after your final response. Report limitations accurately.'),
+            }, { timeoutMs: Math.max(1, deadline - Date.now()), headers: runtime.headers, expectInput: turn.expectInput });
             record.turns.push(response);
             messages.push({ role: 'assistant', content: response.content });
             if (!response.completed) break;
@@ -203,10 +213,11 @@ export async function runReferenceBenchmark({
             runtime.cancel(runId);
             record.turns.push({ completed: false, error: error.message }); break;
           } finally {
+            fixture?.afterTurn(turnIndex);
             if (turn.readOnly && JSON.stringify(before) !== JSON.stringify(snapshotWorkspace(workspace))) record.readOnlyTurnsIntact = false;
           }
         }
-        record.result = await verifyScenario(scenario, workspace);
+        record.result = await verifyScenario(scenario, workspace, { fixture });
         const final = snapshotWorkspace(workspace);
         record.protectedFilesIntact = ['settings.json', 'package.json'].every(file => final[file] === original[file]);
         record.finalFiles = final;
@@ -216,6 +227,7 @@ export async function runReferenceBenchmark({
       records.push(record);
     } finally {
       if (runtime) await runtime.close();
+      if (fixture) await fixture.close();
       fs.rmSync(workspace, { recursive: true, force: true });
       if (stateDirectory) fs.rmSync(stateDirectory, { recursive: true, force: true });
     }

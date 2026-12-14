@@ -103,4 +103,22 @@ describe('task requirements', () => {
     expect(result.state.truncated).toBe(true);
     expect(result.message.content).toContain('Retrieve the original conversation');
   });
+
+  it('retains the review goal through a local fix, ambiguous Resolve and a later publication request', () => {
+    const goal = 'Implement the review fixes and merge the latest main without publishing yet.';
+    const messages = [{ role: 'user', content: goal }, { role: 'user', content: 'Resolve' }];
+    const ambiguous = buildTaskRequirements(messages);
+    expect(ambiguous.state).toMatchObject({ goal, currentRequest: 'Resolve', ambiguousFollowUp: true });
+    expect(ambiguous.intent).toBe(goal);
+    messages.push({ role: 'user', content: 'Fix the remaining type errors only. Do not publish.' });
+    messages.push({ role: 'user', content: 'Update the PR, but do not merge it.' });
+    const publish = buildTaskRequirements(messages);
+    expect(publish.state.goal).toBe(goal);
+    expect(publish.state.currentRequest).toBe('Update the PR, but do not merge it.');
+    expect(publish.state.requirements).toContain('Fix the remaining type errors only. Do not publish.');
+    expect(publish.intent).toContain(goal);
+    const newTask = buildTaskRequirements([...messages, { role: 'user', content: 'Create a new audio player.' }]);
+    expect(newTask.state.goal).toBe('Create a new audio player.');
+    expect(newTask.intent).not.toContain('review fixes');
+  });
 });

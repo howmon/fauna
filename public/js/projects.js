@@ -1147,6 +1147,7 @@ function _projSpRenderProjectSection(proj) {
     { id: 'contexts', icon: 'ti-file-text',     label: 'Contexts' },
     { id: 'run',      icon: 'ti-player-play',   label: 'Run' },
     { id: 'convs',    icon: 'ti-messages',      label: 'Conversations' },
+    { id: 'git',      icon: 'ti-git-branch',    label: 'Source Control' },
     { id: 'settings', icon: 'ti-adjustments-horizontal', label: 'Project Configuration' },
   ];
   body.innerHTML = ITEMS.map(function(it) {
@@ -1224,6 +1225,7 @@ function _renderProjectHub(proj) {
     { id: 'contexts', icon: 'ti-file-text',     label: 'Contexts' },
     { id: 'run',      icon: 'ti-player-play',   label: 'Run' },
     { id: 'convs',    icon: 'ti-messages',      label: 'Conversations' },
+    { id: 'git',      icon: 'ti-git-branch',    label: 'Source Control' },
     { id: 'settings', icon: 'ti-adjustments-horizontal', label: 'Project Configuration' },
   ];
   // Add Design tab for design projects
@@ -1233,7 +1235,7 @@ function _renderProjectHub(proj) {
   var tabsEl = document.getElementById('project-hub-tabs');
   if (tabsEl) {
     tabsEl.innerHTML = TABS.map(function(t) {
-      return '<button class="proj-hub-tab' + (state.projectHubTab === t.id ? ' active' : '') + '" onclick="switchProjectHubTab(\'' + t.id + '\')">' +
+      return '<button class="proj-hub-tab' + (state.projectHubTab === t.id ? ' active' : '') + '" data-project-tab="' + t.id + '" onclick="switchProjectHubTab(\'' + t.id + '\')">' +
         '<i class="ti ' + t.icon + '"></i> ' + t.label +
       '</button>';
     }).join('');
@@ -1284,7 +1286,7 @@ function switchProjectHubTab(tab) {
   var tabsEl = document.getElementById('project-hub-tabs');
   if (tabsEl) {
     tabsEl.querySelectorAll('.proj-hub-tab').forEach(function(btn) {
-      btn.classList.toggle('active', btn.textContent.trim().toLowerCase().startsWith(tab));
+      btn.classList.toggle('active', btn.getAttribute('data-project-tab') === tab);
     });
   }
   _renderProjectHubBody(proj);
@@ -1393,6 +1395,7 @@ function _renderProjectHubBody(proj) {
   else if (tab === 'run')      { body.innerHTML = _renderRunTabShell(); _runTabLoad(proj); }
   else if (tab === 'terminal') { body.innerHTML = _renderRunTabShell(); _runTabLoad(proj); } // legacy alias
   else if (tab === 'convs')    body.innerHTML = _renderConvsTab(proj);
+  else if (tab === 'git')      body.innerHTML = _renderGitHubSection(proj, true);
   else if (tab === 'tasks')    {
     // Kanban board (P2). The board renderer mounts into the body element
     // itself and manages all subsequent DOM updates + SSE subscription.
@@ -4971,20 +4974,35 @@ async function addRootAsSource() {
 // and returns them in /api/projects/:id/github; we render one card per target.
 
 var _ghTargetsCache = {}; // projId → { targets:[…], orphans:[…] }
+var _ghCommitDrafts = {};
+var _ghRefreshing = {};
+var _ghRefreshHosts = {};
+var _ghBusy = {};
+var _ghVersions = {};
+var _ghHistoryOpen = {};
+var _ghSelectedRemotes = {};
+var _ghOperationMonitors = {};
+var _ghStreams = {};
+var _ghAutoFetchAt = {};
 
-function _renderGitHubSection(proj) {
-  var host = '<div class="gh-section" id="gh-section-' + _projEsc(proj.id) + '">' +
+function _gitJsArg(value) { return _projEsc(JSON.stringify(String(value))); }
+
+function _renderGitHubSection(proj, sourceControl) {
+  var host = '<div class="gh-section" id="gh-section-' + _projEsc(proj.id) + '" data-source-control="' + (sourceControl ? 'true' : 'false') + '">' +
     '<div class="gh-section-header">' +
-      '<span class="gh-section-title"><i class="ti ti-brand-github"></i> GitHub</span>' +
+      '<span class="gh-section-title"><i class="ti ' + (sourceControl ? 'ti-git-branch' : 'ti-brand-github') + '"></i> ' + (sourceControl ? 'Source Control' : 'GitHub') + '</span>' +
+      '<button class="proj-icon-btn" onclick="_refreshGitHubSection(' + _gitJsArg(proj.id) + ')" title="Refresh local Git status" aria-label="Refresh local Git status"><i class="ti ti-refresh"></i></button>' +
       '<button class="proj-icon-btn" onclick="window.ghAccounts && window.ghAccounts.open()" title="Manage accounts"><i class="ti ti-users"></i> Manage accounts</button>' +
     '</div>' +
-    _renderGitTargetsBody(proj.id) +
+    '<div class="gh-refresh-error" data-git-error role="alert" hidden></div>' +
+    (sourceControl ? '<p class="gh-source-hint">GitHub, Azure DevOps and other Git hosts use your Git credential helper or SSH agent. Sign in when prompted. Incoming commits reflect the last fetch.</p><p class="gh-source-hint" data-git-live role="status"></p>' : '') +
+    '<div data-git-targets>' + _renderGitTargetsBody(proj.id, sourceControl) + '</div>' +
   '</div>';
   // Kick off the async fetch after this HTML is inserted.
   setTimeout(function() { _refreshGitHubSection(proj.id); }, 0);
   return host;
 }
-function _renderGitTargetsBody(projId) {
+function _renderGitTargetsBody(projId, sourceControl) {
   var cached = _ghTargetsCache[projId];
   if (!cached) {
     return '<div class="gh-targets-loading"><i class="ti ti-loader-2"></i> Scanning git repositories…</div>';
@@ -4992,10 +5010,10 @@ function _renderGitTargetsBody(projId) {
   var targets = cached.targets || [];
   if (!targets.length) {
     return '<div class="gh-unlinked-text gh-empty-targets">' +
-      '<i class="ti ti-info-circle"></i> No git repositories found. Set a project folder or add a local source that is a git repo to enable GitHub operations.' +
+      '<i class="ti ti-info-circle"></i> Set a project folder or add a local Git checkout in Contexts to manage source control. Azure DevOps repositories work through their configured Git remote too.' +
     '</div>';
   }
-  var rows = targets.map(_renderGitTargetRow).join('');
+  var rows = targets.map(function(target) { return _renderGitTargetRow(target, sourceControl); }).join('');
   var orphanCount = (cached.orphans || []).length;
   var orphanNote = orphanCount
     ? '<div class="gh-orphan-note"><i class="ti ti-alert-triangle"></i> ' + orphanCount +
@@ -5004,7 +5022,7 @@ function _renderGitTargetsBody(projId) {
   return rows + orphanNote;
 }
 
-function _renderGitTargetRow(t) {
+function _renderGitTargetRow(t, sourceControl) {
   var pid = _projEsc(t._projId || '');
   var sid = _projEsc(t.sourceId);
   var label = '<div class="gh-target-label">' +
@@ -5012,6 +5030,18 @@ function _renderGitTargetRow(t) {
     _projEsc(t.label) +
     ' <span class="gh-target-path" title="' + _projEsc(t.cwd) + '">' + _projEsc(_collapseHome(t.cwd)) + '</span>' +
   '</div>';
+  if (t.unavailable) {
+    return '<div class="gh-target">' + label + '<p class="gh-refresh-error" role="alert">' + _projEsc(t.error) +
+      '</p><button class="gh-op-btn" onclick="window.openProjHubInline(\'settings\')">Project Configuration</button></div>';
+  }
+  if (t.unsupported || (t.providerId && t.providerId !== 'git')) {
+    return '<div class="gh-target">' + label + '<p class="gh-source-hint">' + _projEsc(t.unsupported || t.providerId) +
+      ' source control is not supported by an installed Fauna adapter. Use its own client; Fauna will not initialize Git over it.</p></div>';
+  }
+  if (t.requiresTrust) {
+    return '<div class="gh-target">' + label + '<p class="gh-source-hint">This repository also contains files outside the selected folder. Approve access before changing it.</p>' +
+      '<button class="gh-op-btn" onclick="approveGitRepository(' + _gitJsArg(t._projId) + ',' + _gitJsArg(t.sourceId) + ',' + _gitJsArg(t.cwd) + ')">Approve enclosing repository</button></div>';
+  }
   // Folder isn't a git repo yet — show an Initialize action instead of the
   // full link/ops UI. The user can git init right from here.
   if (t.isGitRepo === false) {
@@ -5025,18 +5055,11 @@ function _renderGitTargetRow(t) {
       '</div>' +
     '</div>';
   }
-  if (!t.link || !t.link.accountId) {
-    return '<div class="gh-target gh-target-unlinked">' +
-      label +
-      '<div class="gh-target-actions">' +
-        '<button class="proj-action-btn" onclick="linkGitHubAccountFlow(\'' + sid + '\')"><i class="ti ti-plug"></i> Link account</button>' +
-      '</div>' +
-    '</div>';
-  }
-  var account = t.account
+  var linked = t.link && t.link.accountId;
+  var account = !linked ? '<span class="gh-account-chip">Configured Git credentials</span>' : t.account
     ? _renderGitAccountChip(t.account)
     : '<span class="gh-account-chip gh-account-chip-missing"><i class="ti ti-alert-triangle"></i> Account removed</span>';
-  var repo = '<span class="gh-linked-repo"><i class="ti ti-git-branch"></i> ' + _projEsc(t.link.repo) +
+  var repo = !linked ? '' : '<span class="gh-linked-repo"><i class="ti ti-git-branch"></i> ' + _projEsc(t.link.repo) +
     (t.link.defaultBranch ? '<span class="gh-linked-branch"> &middot; ' + _projEsc(t.link.defaultBranch) + '</span>' : '') +
   '</span>';
   var statusPill = _renderGitStatusPill(t.status);
@@ -5046,26 +5069,33 @@ function _renderGitTargetRow(t) {
       ' <button class="gh-mini-btn gh-mini-btn-danger" onclick="gitOp(\'' + pid + '\', \'' + sid + '\', \'rebase/abort\')">Abort</button>' +
     '</div>'
     : '';
+  if (t.status && t.status.merging) rebaseBanner += '<div class="gh-rebase-banner">Merge in progress.' +
+    '<button class="gh-mini-btn" onclick="gitOp(' + _gitJsArg(t._projId) + ',' + _gitJsArg(t.sourceId) + ',\'merge/continue\')">Continue merge</button>' +
+    '<button class="gh-mini-btn gh-mini-btn-danger" onclick="abortGitMerge(' + _gitJsArg(t._projId) + ',' + _gitJsArg(t.sourceId) + ')">Abort merge</button></div>';
   var branchPicker = '<div class="gh-branch-picker">' +
     '<button class="gh-branch-btn" onclick="openBranchPicker(\'' + pid + '\', \'' + sid + '\', this)" title="Branches">' +
-      '<i class="ti ti-git-branch"></i> ' + _projEsc((t.status && t.status.branch) || '(no branch)') +
+      '<i class="ti ti-git-branch"></i> ' + _projEsc((t.status && t.status.branch) || 'Detached HEAD') +
       ' <i class="ti ti-chevron-down"></i>' +
     '</button>' +
   '</div>';
   var fileList = _renderGitFileList(t, pid, sid);
-  return '<div class="gh-target gh-target-linked">' +
+  return '<div class="gh-target gh-target-linked" data-git-source="' + sid + '">' +
     label +
-    '<div class="gh-target-meta">' + account + repo + statusPill + '</div>' +
+    '<div class="gh-target-meta">' + _renderGitRemoteSource(t) + account + repo + statusPill + '</div>' +
+    '<div data-git-progress role="status">' + _renderGitOperation(t._projId, t.sourceId, t.operation) + '</div>' +
+    '<fieldset class="gh-repository-controls"' + (t.operation ? ' disabled' : '') + '>' +
     rebaseBanner +
     '<div class="gh-target-toolbar">' +
       branchPicker +
       '<span class="gh-ops-spacer"></span>' +
       '<button class="gh-op-btn gh-op-btn-ghost" onclick="linkGitHubAccountFlow(\'' + sid + '\')" title="Change account or repo"><i class="ti ti-switch"></i></button>' +
-      '<button class="gh-op-btn gh-op-btn-ghost" onclick="unlinkGitHubAccount(\'' + pid + '\', \'' + sid + '\')" title="Unlink"><i class="ti ti-unlink"></i></button>' +
+      (linked ? '<button class="gh-op-btn gh-op-btn-ghost" onclick="unlinkGitHubAccount(\'' + pid + '\', \'' + sid + '\')" title="Unlink"><i class="ti ti-unlink"></i></button>' : '') +
     '</div>' +
+    _renderGitRemoteControls(t) +
     fileList +
+    (sourceControl ? _renderGitCommitForm(t) : '') +
     '<div class="gh-ops-row">' +
-      '<button class="gh-op-btn gh-op-btn-primary" onclick="openCommitDialog(\'' + pid + '\', \'' + sid + '\')"><i class="ti ti-git-commit"></i> Commit</button>' +
+      (!sourceControl ? '<button class="gh-op-btn gh-op-btn-primary" onclick="openCommitDialog(\'' + pid + '\', \'' + sid + '\')"><i class="ti ti-git-commit"></i> Commit</button>' : '') +
       '<button class="gh-op-btn" onclick="gitOp(\'' + pid + '\', \'' + sid + '\', \'fetch\')"><i class="ti ti-cloud-download"></i> Fetch</button>' +
       '<button class="gh-op-btn" onclick="gitOp(\'' + pid + '\', \'' + sid + '\', \'pull\')"><i class="ti ti-arrow-down"></i> Pull</button>' +
       '<button class="gh-op-btn" onclick="gitOp(\'' + pid + '\', \'' + sid + '\', \'push\')"><i class="ti ti-arrow-up"></i> Push</button>' +
@@ -5073,7 +5103,134 @@ function _renderGitTargetRow(t) {
       '<button class="gh-op-btn gh-op-btn-ghost" onclick="openRebaseDialog(\'' + pid + '\', \'' + sid + '\')" title="Rebase onto a ref"><i class="ti ti-git-merge"></i> Rebase</button>' +
       '<button class="gh-op-btn gh-op-btn-ghost" onclick="openStashMenu(\'' + pid + '\', \'' + sid + '\')" title="Stash"><i class="ti ti-archive"></i></button>' +
     '</div>' +
+    '</fieldset>' +
+    (sourceControl ? _renderGitHistory(t) : '') +
   '</div>';
+}
+
+function _renderGitRemoteSource(t) {
+  var status = t.status || {}, details = status.remoteDetails || [];
+  var selected = _ghSelectedRemotes[_ghSelKey(t._projId, t.sourceId)];
+  var remote = details.find(function(item) { return item.name === selected; }) ||
+    details.find(function(item) { return status.upstream && status.upstream.startsWith(item.name + '/'); }) ||
+    details.find(function(item) { return item.name === 'origin'; }) || details[0];
+  if (!remote) return '<span class="gh-account-chip">Local Git repository</span>';
+  var text = _projEsc(remote.label + (remote.repository ? ' · ' + remote.repository : ''));
+  return remote.webUrl && /^https:\/\//.test(remote.webUrl) ? '<a class="gh-account-chip" href="' + _projEsc(remote.webUrl) +
+    '" target="_blank" rel="noopener noreferrer">' + text + '</a>' : '<span class="gh-account-chip">' + text + '</span>';
+}
+
+function _renderGitOperation(pid, sid, operation) {
+  if (!operation) return '';
+  return '<div class="gh-operation"><span>' + _projEsc(operation.action) + ' in progress. Complete any Git sign-in window or prompt.</span>' +
+    '<button class="gh-mini-btn" onclick="cancelGitRequest(' + _gitJsArg(pid) + ',' + _gitJsArg(sid) + ',' + _gitJsArg(operation.id) + ')">Cancel operation</button></div>';
+}
+
+function _renderGitRemoteControls(t) {
+  var pid = _gitJsArg(t._projId), sid = _gitJsArg(t.sourceId);
+  var selected = _ghSelectedRemotes[_ghSelKey(t._projId, t.sourceId)] || '';
+  return '<div class="gh-remote-controls"><label>Remote <select class="proj-input" aria-label="Git remote" onchange="_ghSelectedRemotes[' +
+    _gitJsArg(_ghSelKey(t._projId, t.sourceId)) + ']=this.value"><option value="">Upstream / default</option>' +
+    ((t.status && t.status.remotes) || []).map(function(name) { return '<option value="' + _projEsc(name) + '"' +
+      (selected === name ? ' selected' : '') + '>' + _projEsc(name) + '</option>'; }).join('') + '</select></label>' +
+    '<button class="gh-mini-btn" onclick="configureGitRemote(' + pid + ',' + sid + ')">Remotes</button>' +
+    '<button class="gh-mini-btn" onclick="configureGitUpstream(' + pid + ',' + sid + ')">Set upstream</button>' +
+    '<button class="gh-mini-btn" onclick="gitOp(' + pid + ',' + sid + ',\'fetch\')">Sign in</button>' +
+    '<label><input type="checkbox"' + (t.autoFetch ? ' checked' : '') + ' onchange="gitOp(' + pid + ',' + sid +
+      ',\'preferences\',{body:{autoFetch:this.checked}})"> Auto-fetch while open</label>' +
+    '<span class="gh-source-hint">Last fetched: ' + (t.lastFetched ? _projEsc(new Date(t.lastFetched).toLocaleString()) : 'not yet') + '</span></div>';
+}
+
+function _gitApi(pid, sid, route) {
+  return '/api/projects/' + encodeURIComponent(pid) + '/source-control/' + encodeURIComponent(sid) + '/' + route;
+}
+
+function _canPromptGit() {
+  return typeof location === 'undefined' || /^(localhost|127\.0\.0\.1|\[?::1\]?)$/.test(location.hostname);
+}
+
+async function approveGitRepository(pid, sid, root) {
+  if (confirm('Allow source control operations throughout "' + root + '", including files outside the selected project folder?')) {
+    await gitOp(pid, sid, 'trust', { body: { confirmed: true } });
+  }
+}
+
+async function abortGitMerge(pid, sid) {
+  if (confirm('Abort this merge and restore its pre-merge state? Review or save any conflict-resolution work first.')) await gitOp(pid, sid, 'merge/abort');
+}
+
+async function configureGitRemote(pid, sid) {
+  try {
+    var response = await fetch(_gitApi(pid, sid, 'remotes'));
+    var data = await response.json();
+    if (!response.ok) throw new Error(data.error);
+    var name = await _projPrompt({ title: 'Configure Git remote', label: (data.remotes || []).map(function(remote) { return remote.name + ': ' + remote.url; }).join('\n') ||
+      'No remotes configured.', placeholder: 'Remote name', defaultValue: _ghSelectedRemotes[_ghSelKey(pid, sid)] || 'origin', submit: 'Continue' });
+    if (name === null) return;
+    name = name.trim();
+    var existing = data.remotes.find(function(remote) { return remote.name === name; });
+    var url = await _projPrompt({ title: (existing ? 'Update ' : 'Add ') + name, label: 'HTTPS, SSH or local repository URL. Do not include passwords or tokens.',
+      defaultValue: existing && !existing.url.includes('***') && !existing.url.includes('[REDACTED') ? existing.url : '', submit: 'Save remote' });
+    if (url !== null) await gitOp(pid, sid, 'remotes', { body: { name: name, url: url, replace: !!existing } });
+  } catch (error) { _showToast('Cannot configure remote: ' + error.message, true); }
+}
+
+async function configureGitUpstream(pid, sid) {
+  var remote = await _projPrompt({ title: 'Set upstream', label: 'Remote name. Fetch first so its branches are available.',
+    defaultValue: _ghSelectedRemotes[_ghSelKey(pid, sid)] || 'origin', submit: 'Continue' });
+  if (remote === null) return;
+  var branch = await _projPrompt({ title: 'Set upstream branch', label: 'Branch name on ' + remote, defaultValue: 'main', submit: 'Set upstream' });
+  if (branch !== null) await gitOp(pid, sid, 'tracking', { body: { remote: remote.trim(), branch: branch.trim() } });
+}
+
+function _renderGitCommitForm(t) {
+  var pid = t._projId, sid = t.sourceId, key = _ghSelKey(pid, sid);
+  var staged = ((t.status && t.status.files) || []).filter(function(file) { return file.staged; }).length;
+  var draft = _ghCommitDrafts[key] || '';
+  return '<div class="gh-commit-form" id="gh-commit-' + _projEsc(key) + '">' +
+    '<label class="gh-commit-label">Commit message<textarea class="proj-input gh-commit-message" rows="2" placeholder="Describe your changes" aria-label="Commit message for ' + _projEsc(t.label) + '"' +
+      ' oninput="_updateGitCommitDraft(' + _gitJsArg(pid) + ',' + _gitJsArg(sid) + ',this)">' + _projEsc(draft) + '</textarea></label>' +
+    '<div class="gh-ops-row"><button class="gh-op-btn gh-op-btn-primary" data-commit-ready data-staged="' + staged + '"' +
+      (!draft.trim() || !staged ? ' disabled' : '') + ' onclick="commitProjectChanges(' + _gitJsArg(pid) + ',' + _gitJsArg(sid) + ',false)">Commit staged (' + staged + ')</button>' +
+    '<button class="gh-op-btn" data-commit-ready data-staged="' + (t.status && t.status.dirty || 0) + '"' +
+      (!draft.trim() || !t.status || !t.status.dirty ? ' disabled' : '') + ' onclick="commitProjectChanges(' + _gitJsArg(pid) + ',' + _gitJsArg(sid) + ',true)">Commit all changes</button></div>' +
+    '<span class="gh-source-hint">Stage files with +, then commit. Commit all changes includes nonignored untracked files.</span>' +
+  '</div>';
+}
+
+function _updateGitCommitDraft(pid, sid, el) {
+  _ghCommitDrafts[_ghSelKey(pid, sid)] = el.value;
+  el.closest('.gh-commit-form').querySelectorAll('[data-commit-ready]').forEach(function(button) {
+    button.disabled = !el.value.trim() || !Number(button.getAttribute('data-staged')) || !!_ghBusy[pid];
+  });
+}
+
+async function commitProjectChanges(pid, sid, stageAll) {
+  var message = (_ghCommitDrafts[_ghSelKey(pid, sid)] || '').trim();
+  if (!message) return _showToast('Enter a commit message first.', true);
+  return gitOp(pid, sid, 'commit', { body: { message: message, stageAll: stageAll === true } });
+}
+
+function _renderGitHistory(t) {
+  if (t.historyError) return '<div class="gh-refresh-error" role="alert">' + _projEsc(t.historyError) + '</div>';
+  if (!t.history) return '<div class="gh-source-hint">Loading commit history...</div>';
+  var history = t.history;
+  function group(title, commits, empty) {
+    var key = _ghSelKey(t._projId, t.sourceId) + '|' + title;
+    var open = Object.prototype.hasOwnProperty.call(_ghHistoryOpen, key) ? _ghHistoryOpen[key] : title === 'Incoming commits';
+    return '<details class="gh-history-group" data-git-history="' + _projEsc(key) + '"' + (open ? ' open' : '') + '><summary>' + title + ' (' + commits.length +
+      (commits.length === history.limit ? '+' : '') + ')</summary><ol class="gh-history-list">' +
+      commits.map(function(commit) {
+        return '<li><span class="gh-commit-subject">' + _projEsc(commit.subject) + '</span><span class="gh-commit-meta"><code title="' + _projEsc(commit.sha) + '">' +
+          _projEsc(commit.short) + '</code> &middot; ' + _projEsc(commit.author) + ' &middot; ' + _projEsc(commit.date) + '</span></li>';
+      }).join('') + '</ol>' + (!commits.length ? '<p class="gh-source-hint">' + empty + '</p>' : '') + '</details>';
+  }
+  var noUpstream = history.upstream ? '<p class="gh-source-hint">Tracking ' + _projEsc(history.upstream) + '</p>'
+    : '<p class="gh-source-hint">No upstream branch. Publish the branch or configure its upstream in Git to enable incoming/outgoing tracking.</p>';
+  return '<div class="gh-history">' + noUpstream +
+    group('Incoming commits', history.incoming, history.upstream ? 'No incoming commits in the last fetched state.' : 'No upstream configured.') +
+    group('Outgoing commits', history.outgoing, history.upstream ? 'No outgoing commits.' : 'No upstream configured.') +
+    group('Recent commits', history.recent, 'No commits yet.') + '</div>';
 }
 
 // Render the changed-files section: a list of porcelain entries with
@@ -5099,20 +5256,32 @@ function _renderGitFileList(t, pid, sid) {
   var live = new Set(files.map(function(f) { return f.path; }));
   Array.from(sel).forEach(function(p) { if (!live.has(p)) sel.delete(p); });
 
-  var rows = files.map(function(f) {
+  function row(f, staged, conflicted) {
     var status = _gitFileStatusLabel(f);
     var checked = sel.has(f.path) ? ' checked' : '';
-    var stageBtn = f.staged
-      ? '<button class="gh-mini-btn" title="Unstage" onclick="gitFileOp(\'' + pid + '\', \'' + sid + '\', \'unstage\', \'' + _projEsc(f.path) + '\')"><i class="ti ti-minus"></i></button>'
-      : '<button class="gh-mini-btn" title="Stage"   onclick="gitFileOp(\'' + pid + '\', \'' + sid + '\', \'stage\',   \'' + _projEsc(f.path) + '\')"><i class="ti ti-plus"></i></button>';
-    var discardBtn = '<button class="gh-mini-btn gh-mini-btn-danger" title="Discard changes" onclick="gitFileOp(\'' + pid + '\', \'' + sid + '\', \'discard\', \'' + _projEsc(f.path) + '\')"><i class="ti ti-trash"></i></button>';
-    return '<label class="gh-file-row gh-file-' + status.cls + '">' +
+    var stageBtn = conflicted ? '' : staged
+      ? '<button class="gh-mini-btn" title="Unstage" onclick="gitFileOp(\'' + pid + '\', \'' + sid + '\', \'unstage\', ' + _gitJsArg(f.path) + ')"><i class="ti ti-minus"></i></button>'
+      : '<button class="gh-mini-btn" title="Stage"   onclick="gitFileOp(\'' + pid + '\', \'' + sid + '\', \'stage\', ' + _gitJsArg(f.path) + ')"><i class="ti ti-plus"></i></button>';
+    var discardBtn = staged || conflicted ? '' : '<button class="gh-mini-btn gh-mini-btn-danger" title="Discard unstaged changes" onclick="gitFileOp(\'' + pid + '\', \'' + sid + '\', \'discard\', ' + _gitJsArg(f.path) + ')"><i class="ti ti-trash"></i></button>';
+    return '<div class="gh-file-row gh-file-' + status.cls + '">' +
       '<input type="checkbox" class="gh-file-check" data-path="' + _projEsc(f.path) + '"' + checked +
+        ' aria-label="Select ' + _projEsc(f.path) + '"' +
         ' onchange="_onGhFileToggle(\'' + pid + '\', \'' + sid + '\', this)">' +
       '<span class="gh-file-status" title="' + _projEsc(status.title) + '">' + status.short + '</span>' +
-      '<span class="gh-file-path" title="' + _projEsc(f.path) + '">' + _projEsc(f.path) + '</span>' +
+      '<button class="gh-file-path gh-file-diff" title="' + _projEsc(f.path) + '" onclick="' +
+        (conflicted ? 'openGitConflict(' : 'openGitDiff(') + _gitJsArg(t._projId) + ',' + _gitJsArg(t.sourceId) + ',' + _gitJsArg(f.path) +
+        (conflicted ? '' : ',' + staged) + ')">' + _projEsc(f.path) + (conflicted ? ' — Resolve conflict' : '') + '</button>' +
       '<span class="gh-file-actions">' + stageBtn + discardBtn + '</span>' +
-    '</label>';
+    '</div>';
+  }
+  var rows = [
+    { title: 'Conflicts', staged: false, conflict: true, files: files.filter(function(f) { return f.conflicted; }) },
+    { title: 'Staged changes', staged: true, files: files.filter(function(f) { return f.staged && !f.conflicted; }) },
+    { title: 'Changes', staged: false, files: files.filter(function(f) { return f.unstaged && !f.untracked && !f.conflicted; }) },
+    { title: 'Untracked files', staged: false, files: files.filter(function(f) { return f.untracked; }) },
+  ].filter(function(group) { return group.files.length; }).map(function(group) {
+    return '<section class="gh-file-group" aria-label="' + group.title + '"><h4>' + group.title + ' (' + group.files.length + ')</h4>' +
+      group.files.map(function(file) { return row(file, group.staged, group.conflict); }).join('') + '</section>';
   }).join('');
 
   var hdr = '<div class="gh-files-header">' +
@@ -5146,7 +5315,9 @@ function _onGhFileToggle(projId, sid, el) {
 
 function _ghSelectAll(projId, sid, on) {
   var sel = _getGhSel(projId, sid);
-  var nodes = document.querySelectorAll('#gh-section-' + projId + ' .gh-file-check');
+  var section = document.getElementById('gh-section-' + projId);
+  var target = section && Array.from(section.querySelectorAll('[data-git-source]')).find(function(row) { return row.getAttribute('data-git-source') === sid; });
+  var nodes = target ? target.querySelectorAll('.gh-file-check') : [];
   nodes.forEach(function(n) {
     n.checked = !!on;
     var p = n.getAttribute('data-path');
@@ -5164,34 +5335,90 @@ async function gitBulkOp(projId, sourceId, op, explicitFiles) {
   var files = explicitFiles || Array.from(_getGhSel(projId, sourceId));
   if (!files.length) { _showToast('Select at least one file first', true); return; }
   if (op === 'discard' && !explicitFiles && !confirm('Discard local changes in ' + files.length + ' file(s)? This cannot be undone.')) return;
-  // Use `sid` consistently to mirror the parameter name in the URL builder
-  // below and avoid shadowing surprises.
-  var sid = sourceId;
-  try {
-    var r = await fetch('/api/projects/' + encodeURIComponent(projId) + '/github/' + encodeURIComponent(sid) + '/' + op, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ files: files }),
-    });
-    var data = null; try { data = await r.json(); } catch (_) {}
-    if (!r.ok) {
-      if (data && Array.isArray(data.ignoredPaths) && data.ignoredPaths.length) {
-        var sel = _getGhSel(projId, sid);
-        data.ignoredPaths.forEach(function(p) { sel.delete(p); });
-      }
-      throw new Error((data && data.error) || ('HTTP ' + r.status));
+  return gitOp(projId, sourceId, op, { body: { files: files } });
+}
+
+function _gitReviewDialog(title) {
+  var previous = document.activeElement;
+  var overlay = document.createElement('div');
+  overlay.className = 'proj-picker-overlay';
+  overlay.setAttribute('role', 'dialog');
+  overlay.setAttribute('aria-modal', 'true');
+  overlay.setAttribute('aria-label', title);
+  overlay.innerHTML = '<div class="proj-picker-panel gh-review-panel"><div class="proj-picker-header"><span>' + _projEsc(title) +
+    '</span><button aria-label="Close review"><i class="ti ti-x"></i></button></div><div class="gh-review-body">Loading...</div></div>';
+  function close() { overlay.remove(); if (previous && previous.isConnected) previous.focus(); }
+  overlay.querySelector('button').onclick = close;
+  overlay.addEventListener('keydown', function(event) {
+    if (event.key === 'Escape') { event.preventDefault(); close(); }
+    if (event.key === 'Tab') {
+      var buttons = Array.from(overlay.querySelectorAll('button:not(:disabled), textarea, input, summary'));
+      var first = buttons[0], last = buttons[buttons.length - 1];
+      if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
+      if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
     }
-    if (op === 'discard' || op === 'stage' || op === 'unstage') {
-      _getGhSel(projId, sid).clear();
+  });
+  document.body.appendChild(overlay);
+  overlay.querySelector('button').focus();
+  return { overlay: overlay, body: overlay.querySelector('.gh-review-body'), close: close };
+}
+
+async function openGitDiff(pid, sid, file, staged) {
+  var view = _gitReviewDialog((staged ? 'Staged: ' : 'Changes: ') + file);
+  async function load() {
+    try {
+      var response = await fetch(_gitApi(pid, sid, 'diff?path=' + encodeURIComponent(file) + (staged ? '&staged=1' : '')));
+      var data = await response.json();
+      if (!response.ok) throw new Error(data.error);
+      if (!view.overlay.isConnected) return;
+      view.body.innerHTML = '<p class="gh-source-hint">' + (data.binary ? 'Binary change. Use the file controls to stage or unstage the whole file.'
+        : 'Review the complete diff below. Individual hunks can be staged or unstaged when available.') + '</p><pre class="gh-diff-text"></pre><div class="gh-hunk-actions"></div>';
+      view.body.querySelector('pre').textContent = data.diff || 'No differences.';
+      (data.hunks || []).forEach(function(hunk) {
+        var button = document.createElement('button');
+        button.className = 'gh-op-btn';
+        button.textContent = (staged ? 'Unstage' : 'Stage') + ' hunk ' + (hunk.index + 1);
+        button.onclick = async function() {
+          button.disabled = true;
+          var ok = await gitOp(pid, sid, 'hunk', { body: { path: file, staged: !!staged, hunk: hunk.index, fingerprint: data.fingerprint } });
+          if (ok) await load(); else button.disabled = false;
+        };
+        view.body.querySelector('.gh-hunk-actions').appendChild(button);
+      });
+    } catch (error) {
+      view.body.textContent = 'Cannot load diff: ' + error.message;
+      view.body.setAttribute('role', 'alert');
     }
-    _showToast(op + ' ok');
-  } catch (e) {
-    _showToast(op + ' failed: ' + e.message, true);
-  } finally {
-    // Always refresh — even on failure the working tree state may have
-    // partially changed and the UI must reflect reality.
-    delete _ghTargetsCache[projId];
-    _refreshGitHubSection(projId);
   }
+  await load();
+}
+
+async function openGitConflict(pid, sid, file) {
+  var view = _gitReviewDialog('Resolve conflict: ' + file);
+  try {
+    var response = await fetch(_gitApi(pid, sid, 'conflict?path=' + encodeURIComponent(file)));
+    var data = await response.json();
+    if (!response.ok) throw new Error(data.error);
+    if (!view.overlay.isConnected) return;
+    view.body.innerHTML = '<p class="gh-source-hint">Review the versions, edit the merge result, then stage it. During a rebase, ours is the branch being rebased onto; theirs is the replayed commit.</p>' +
+      ['base', 'ours', 'theirs'].map(function(side) { return '<details><summary>' + side + '</summary><pre class="gh-diff-text" data-side="' + side + '"></pre></details>'; }).join('') +
+      '<label>Merge result<textarea class="proj-input gh-merge-editor" aria-label="Merge result" spellcheck="false"></textarea></label><div class="gh-hunk-actions"></div>';
+    ['base', 'ours', 'theirs'].forEach(function(side) { view.body.querySelector('[data-side="' + side + '"]').textContent = data[side] === null ? '(File deleted in this version)' : data[side]; });
+    var editor = view.body.querySelector('textarea');
+    editor.value = data.working;
+    ['ours', 'theirs', 'edited'].forEach(function(choice) {
+      var button = document.createElement('button');
+      button.className = 'gh-op-btn';
+      button.textContent = choice === 'edited' ? 'Stage merge result' : 'Keep ' + choice + ' and stage';
+      button.onclick = async function() {
+        if (choice !== 'edited' && !confirm('Replace the working file with ' + choice + ' and stage this resolution? Any edits in the merge result will be replaced.')) return;
+        button.disabled = true;
+        var ok = await gitOp(pid, sid, 'resolve', { body: { path: file, choice: choice, content: editor.value, fingerprint: data.fingerprint } });
+        if (ok) view.close(); else button.disabled = false;
+      };
+      view.body.querySelector('.gh-hunk-actions').appendChild(button);
+    });
+  } catch (error) { view.body.textContent = 'Cannot open conflict: ' + error.message; view.body.setAttribute('role', 'alert'); }
 }
 
 // ── Branch picker popover ───────────────────────────────────────────────
@@ -5200,8 +5427,11 @@ var _ghBranchPopover = null;
 
 async function openBranchPicker(projId, sid, anchorBtn) {
   closeBranchPicker();
+  if (!anchorBtn || _ghBusy[projId]) return;
   var pop = document.createElement('div');
   pop.className = 'gh-branch-popover';
+  pop.setAttribute('role', 'dialog');
+  pop.setAttribute('aria-label', 'Git branches');
   pop.innerHTML = '<div class="gh-popover-loading"><i class="ti ti-loader-2"></i> Loading branches…</div>';
   document.body.appendChild(pop);
   _ghBranchPopover = pop;
@@ -5211,12 +5441,16 @@ async function openBranchPicker(projId, sid, anchorBtn) {
   // One-shot dismiss when clicking outside.
   setTimeout(function() {
     document.addEventListener('mousedown', _onBranchDocDown, true);
+    document.addEventListener('keydown', _onBranchKeyDown, true);
   }, 0);
   try {
     var r = await fetch('/api/projects/' + encodeURIComponent(projId) + '/github/' + encodeURIComponent(sid) + '/branches');
     var data = await r.json();
     if (!r.ok) throw new Error(data.error || ('HTTP ' + r.status));
+    if (_ghBranchPopover !== pop) return;
     pop.innerHTML = _renderBranchPopover(projId, sid, data);
+    var firstButton = pop.querySelector('button:not(:disabled)');
+    if (firstButton) firstButton.focus();
   } catch (e) {
     pop.innerHTML = '<div class="gh-popover-err">' + _projEsc(e.message) + '</div>';
   }
@@ -5228,6 +5462,11 @@ function closeBranchPicker() {
     _ghBranchPopover = null;
   }
   document.removeEventListener('mousedown', _onBranchDocDown, true);
+  document.removeEventListener('keydown', _onBranchKeyDown, true);
+}
+
+function _onBranchKeyDown(event) {
+  if (event.key === 'Escape') { event.preventDefault(); closeBranchPicker(); }
 }
 
 function _onBranchDocDown(e) {
@@ -5237,48 +5476,47 @@ function _onBranchDocDown(e) {
 }
 
 function _renderBranchPopover(projId, sid, data) {
+  var args = _gitJsArg(projId) + ',' + _gitJsArg(sid);
   var local = (data.local || []).map(function(b) {
     var cls = b.current ? 'gh-branch-row gh-branch-current' : 'gh-branch-row';
     var actions = b.current ? '<span class="gh-branch-flag">current</span>' :
-      '<button class="gh-mini-btn" title="Delete branch" onclick="event.stopPropagation();deleteBranch(\'' + projId + '\',\'' + sid + '\',\'' + _projEsc(b.name) + '\')"><i class="ti ti-trash"></i></button>';
-    var click = b.current ? '' : ' onclick="checkoutBranch(\'' + projId + '\',\'' + sid + '\',\'' + _projEsc(b.name) + '\')"';
-    return '<div class="' + cls + '"' + click + '><i class="ti ti-git-branch"></i> ' + _projEsc(b.name) +
+      '<button class="gh-mini-btn" title="Delete branch" onclick="deleteBranch(' + args + ',' + _gitJsArg(b.name) + ')"><i class="ti ti-trash"></i></button>';
+    return '<div class="' + cls + '"><button class="gh-branch-select"' + (b.current ? ' disabled' : '') +
+      ' onclick="checkoutBranch(' + args + ',' + _gitJsArg(b.name) + ')"><i class="ti ti-git-branch"></i> ' + _projEsc(b.name) +
       (b.upstream ? ' <span class="gh-branch-upstream">→ ' + _projEsc(b.upstream) + '</span>' : '') +
-      '<span class="gh-ops-spacer"></span>' + actions + '</div>';
+      '</button><span class="gh-ops-spacer"></span>' + actions + '</div>';
   }).join('') || '<div class="gh-empty-sub">No local branches.</div>';
   var remote = (data.remote || []).map(function(b) {
-    return '<div class="gh-branch-row gh-branch-remote" onclick="createBranchFromRemote(\'' + projId + '\',\'' + sid + '\',\'' + _projEsc(b.name) + '\')">' +
+    return '<button class="gh-branch-row gh-branch-remote" onclick="createBranchFromRemote(' + args + ',' + _gitJsArg(b.name) + ')">' +
       '<i class="ti ti-cloud"></i> ' + _projEsc(b.name) +
       '<span class="gh-ops-spacer"></span>' +
       '<span class="gh-branch-flag">checkout</span>' +
-    '</div>';
+    '</button>';
   }).join('') || '';
   return '<div class="gh-branch-section">' +
       '<div class="gh-branch-section-title">Local</div>' + local +
     '</div>' +
     (remote ? '<div class="gh-branch-section"><div class="gh-branch-section-title">Remote</div>' + remote + '</div>' : '') +
     '<div class="gh-branch-actions">' +
-      '<button class="gh-op-btn gh-op-btn-primary" onclick="createBranchFlow(\'' + projId + '\',\'' + sid + '\')"><i class="ti ti-plus"></i> New branch from HEAD</button>' +
+      '<button class="gh-op-btn gh-op-btn-primary" onclick="createBranchFlow(' + args + ')"><i class="ti ti-plus"></i> New branch from HEAD</button>' +
+      '<button class="gh-op-btn" onclick="createBranchFlow(' + args + ',true)">New branch from...</button>' +
     '</div>';
 }
 
 async function checkoutBranch(projId, sid, name) {
   closeBranchPicker();
-  try {
-    var r = await fetch('/api/projects/' + encodeURIComponent(projId) + '/github/' + encodeURIComponent(sid) + '/checkout', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name: name }),
-    });
-    var data = null; try { data = await r.json(); } catch (_) {}
-    if (!r.ok) throw new Error((data && data.error) || ('HTTP ' + r.status));
-    _showToast('Switched to ' + name);
-    delete _ghTargetsCache[projId];
-    _refreshGitHubSection(projId);
-  } catch (e) { _showToast('Checkout failed: ' + e.message, true); }
+  return gitOp(projId, sid, 'checkout', { body: { name: name }, successMessage: 'Switched to ' + name });
 }
 
-async function createBranchFlow(projId, sid) {
+async function createBranchFlow(projId, sid, chooseBase) {
   closeBranchPicker();
+  var from = null;
+  if (chooseBase) {
+    from = await _projPrompt({ title: 'Choose starting point', label: 'Branch, tag or commit', defaultValue: 'HEAD', submit: 'Next',
+      validate: function(value) { return value.trim() ? null : 'Starting point is required.'; } });
+    if (from === null) return;
+    from = from.trim();
+  }
   var name = await _projPrompt({
     title: 'Create branch',
     label: 'New branch name',
@@ -5289,17 +5527,8 @@ async function createBranchFlow(projId, sid) {
   if (name === null) return;
   name = name.trim();
   if (!name) return;
-  try {
-    var r = await fetch('/api/projects/' + encodeURIComponent(projId) + '/github/' + encodeURIComponent(sid) + '/branches', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name: name.trim(), checkout: true }),
-    });
-    var data = null; try { data = await r.json(); } catch (_) {}
-    if (!r.ok) throw new Error((data && data.error) || ('HTTP ' + r.status));
-    _showToast('Created and checked out ' + name);
-    delete _ghTargetsCache[projId];
-    _refreshGitHubSection(projId);
-  } catch (e) { _showToast('Create branch failed: ' + e.message, true); }
+  return gitOp(projId, sid, 'branches', { body: { name: name, checkout: true, ...(from ? { from: from } : {}) },
+    successMessage: 'Created and switched to ' + name });
 }
 
 async function createBranchFromRemote(projId, sid, remoteName) {
@@ -5316,17 +5545,8 @@ async function createBranchFromRemote(projId, sid, remoteName) {
   if (local === null) return;
   local = local.trim();
   if (!local) return;
-  try {
-    var r = await fetch('/api/projects/' + encodeURIComponent(projId) + '/github/' + encodeURIComponent(sid) + '/branches', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name: local.trim(), from: remoteName, checkout: true }),
-    });
-    var data = null; try { data = await r.json(); } catch (_) {}
-    if (!r.ok) throw new Error((data && data.error) || ('HTTP ' + r.status));
-    _showToast('Checked out ' + local);
-    delete _ghTargetsCache[projId];
-    _refreshGitHubSection(projId);
-  } catch (e) { _showToast('Checkout failed: ' + e.message, true); }
+  return gitOp(projId, sid, 'branches', { body: { name: local, from: remoteName, checkout: true },
+    successMessage: 'Created and switched to ' + local });
 }
 
 async function deleteBranch(projId, sid, name) {
@@ -5455,32 +5675,75 @@ function _renderGitStatusPill(status) {
 }
 
 async function _refreshGitHubSection(projId) {
+  if (_ghBusy[projId]) return;
+  var host = document.getElementById('gh-section-' + projId);
+  if (!host) return;
+  if (_ghRefreshing[projId]) {
+    var pendingHost = _ghRefreshHosts[projId];
+    await _ghRefreshing[projId];
+    if (pendingHost !== host && document.getElementById('gh-section-' + projId) === host) return _refreshGitHubSection(projId);
+    return;
+  }
+  var version = _ghVersions[projId] || 0;
+  var sourceControl = host.getAttribute('data-source-control') === 'true';
+  var refresh = (async function() {
   try {
     var r = await fetch('/api/projects/' + encodeURIComponent(projId) + '/github');
-    if (!r.ok) return;
     var data = await r.json();
+    if (!r.ok) throw new Error(data.error || ('HTTP ' + r.status));
+    if (sourceControl) {
+      await Promise.all((data.targets || []).filter(function(target) { return target.isGitRepo && !target.requiresTrust; }).map(async function(target) {
+        try {
+          var response = await fetch('/api/projects/' + encodeURIComponent(projId) + '/github/' + encodeURIComponent(target.sourceId) + '/history');
+          var history = await response.json();
+          if (!response.ok) throw new Error(history.error || ('HTTP ' + response.status));
+          target.history = history;
+        } catch (error) { target.historyError = 'Could not load commit history: ' + error.message; }
+      }));
+    }
+    if (_ghBusy[projId] || version !== (_ghVersions[projId] || 0) || document.getElementById('gh-section-' + projId) !== host) return;
     // Stamp each target with the parent projId so row markup can reference it.
     (data.targets || []).forEach(function(t) { t._projId = projId; });
     _ghTargetsCache[projId] = data;
-    var host = document.getElementById('gh-section-' + projId);
-    if (!host) return;
     var proj = _activeProject();
     if (!proj || proj.id !== projId) return;
     // Replace only the body to avoid wiping the section header. If the
     // header isn't there for some reason (DOM mutated by another renderer),
     // fall back to re-rendering the whole section so we never end up in a
     // state where the cache is fresh but the DOM still shows old data.
-    var headerEl = host.querySelector('.gh-section-header');
-    if (headerEl) {
-      host.innerHTML = headerEl.outerHTML + _renderGitTargetsBody(projId);
-    } else {
-      host.outerHTML = _renderGitHubSection(proj);
+    var targetBody = host.querySelector('[data-git-targets]');
+    if (targetBody && !(host.contains(document.activeElement) && /^(INPUT|TEXTAREA)$/.test(document.activeElement.tagName))) {
+      host.querySelectorAll('[data-git-history]').forEach(function(details) {
+        _ghHistoryOpen[details.getAttribute('data-git-history')] = details.open;
+      });
+      targetBody.innerHTML = _renderGitTargetsBody(projId, sourceControl);
     }
+    (data.targets || []).forEach(function(target) {
+      if (target.operation) _monitorGitOperation(projId, target.sourceId, false);
+      var row = Array.from(host.querySelectorAll('[data-git-source]')).find(function(item) { return item.getAttribute('data-git-source') === target.sourceId; });
+      var controls = row && row.querySelector('fieldset');
+      if (controls) controls.disabled = !!target.operation;
+    });
+    _ensureGitStream(projId, data.targets || []);
+    var errorEl = host.querySelector('[data-git-error]');
+    if (errorEl) { errorEl.hidden = true; errorEl.textContent = ''; }
     _ensureGitHubSectionPolling(projId);
   } catch (e) {
     // Don't swallow silently — at least log so the devtools console has a
     // trail when refresh fails mid-op.
     console.warn('[projects] gh refresh failed:', e && e.message);
+    if (document.getElementById('gh-section-' + projId) === host) {
+      var errorEl = host.querySelector('[data-git-error]');
+      if (errorEl) { errorEl.hidden = false; errorEl.textContent = 'Could not refresh Git status: ' + e.message; }
+      var targetBody = host.querySelector('[data-git-targets]');
+      if (targetBody && !_ghTargetsCache[projId]) targetBody.innerHTML = '<p class="gh-source-hint">Git status unavailable. Use Refresh to try again.</p>';
+    }
+  }
+  })();
+  _ghRefreshing[projId] = refresh;
+  _ghRefreshHosts[projId] = host;
+  try { await refresh; } finally {
+    if (_ghRefreshing[projId] === refresh) { delete _ghRefreshing[projId]; delete _ghRefreshHosts[projId]; }
   }
 }
 
@@ -5489,6 +5752,84 @@ async function _refreshGitHubSection(projId) {
 // IDE saves, dev-server file rewrites, another window's git ops) catch up
 // without the user having to leave settings and come back.
 var _ghPollTimers = {};
+function _ensureGitStream(pid, targets) {
+  if (typeof EventSource === 'undefined') return;
+  var key = targets.filter(function(target) { return target.isGitRepo && !target.requiresTrust; }).map(function(target) { return target.cwd; }).sort().join('\n');
+  if (_ghStreams[pid] && _ghStreams[pid].key === key) return;
+  if (_ghStreams[pid]) _ghStreams[pid].source.close();
+  var route = '/api/projects/' + encodeURIComponent(pid) + '/source-control/events';
+  var source = new EventSource(window.faunaStreamUrl ? window.faunaStreamUrl(route) : route);
+  _ghStreams[pid] = { key: key, source: source };
+  function hint(message) {
+    var host = document.getElementById('gh-section-' + pid);
+    var node = host && host.querySelector('[data-git-live]');
+    if (node) node.textContent = message;
+  }
+  source.addEventListener('change', function() { _refreshGitHubSection(pid); });
+  source.addEventListener('ready', function() { hint(''); _refreshGitHubSection(pid); });
+  source.addEventListener('watch-error', function() { hint('Live Git notifications unavailable. Status refreshes every four seconds.'); });
+  source.onerror = function() { hint('Live Git notifications interrupted. Polling remains active while reconnecting.'); };
+}
+
+function _monitorGitOperation(pid, sid, local) {
+  var key = _ghSelKey(pid, sid);
+  if (_ghOperationMonitors[key]) { if (local) _ghOperationMonitors[key].local = true; return _ghOperationMonitors[key].stop; }
+  var controller = new AbortController();
+  var monitor = { local: local, seen: new Set(), timer: null, stop: function() {
+    clearTimeout(monitor.timer);
+    controller.abort();
+    if (monitor.prompt) monitor.prompt.controller.abort();
+    if (_ghOperationMonitors[key] === monitor) delete _ghOperationMonitors[key];
+  } };
+  _ghOperationMonitors[key] = monitor;
+  async function poll() {
+    if (controller.signal.aborted) return;
+    var host = document.getElementById('gh-section-' + pid);
+    if (!host && !monitor.local) return monitor.stop();
+    try {
+      var response = await fetch(_gitApi(pid, sid, 'operation'));
+      var data = await response.json();
+      if (!response.ok) throw new Error(data.error || ('HTTP ' + response.status));
+      if (controller.signal.aborted) return;
+      var operation = data.operation;
+      var row = host && Array.from(host.querySelectorAll('[data-git-source]')).find(function(item) { return item.getAttribute('data-git-source') === sid; });
+      var progress = row && row.querySelector('[data-git-progress]');
+      if (progress) progress.innerHTML = _renderGitOperation(pid, sid, operation);
+      if (monitor.prompt && monitor.prompt.id !== (operation && operation.prompt && operation.prompt.id)) monitor.prompt.controller.abort();
+      if (!operation && !(monitor.local && _ghBusy[pid])) { monitor.stop(); _refreshGitHubSection(pid); return; }
+      if (operation && operation.prompt && !monitor.seen.has(operation.prompt.id)) {
+        monitor.seen.add(operation.prompt.id);
+        var promptController = new AbortController();
+        monitor.prompt = { id: operation.prompt.id, controller: promptController };
+        (async function(prompt, signal) {
+          try {
+            var answer = await _projPrompt({ title: 'Git authentication', label: prompt.text, secret: prompt.secret, signal: signal, submit: 'Continue' });
+            if (controller.signal.aborted || signal.aborted) return;
+            var sent = await fetch(_gitApi(pid, sid, 'operation/answer'), { method: 'POST', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ promptId: prompt.id, password: answer, cancel: answer === null }) });
+            answer = null;
+            if (!sent.ok) throw new Error((await sent.json()).error || 'Git authentication failed.');
+          } catch (error) { if (!controller.signal.aborted && !signal.aborted) _showToast('Git authentication: ' + error.message, true); }
+        })(operation.prompt, promptController.signal);
+      }
+      monitor.lastError = null;
+    } catch (error) {
+      if (!controller.signal.aborted && monitor.lastError !== error.message) _showToast('Git operation status: ' + error.message, true);
+      monitor.lastError = error.message;
+    }
+    if (!controller.signal.aborted) monitor.timer = setTimeout(poll, 750);
+  }
+  monitor.timer = setTimeout(poll, 500);
+  return monitor.stop;
+}
+
+async function cancelGitRequest(pid, sid, operationId) {
+  try {
+    var response = await fetch(_gitApi(pid, sid, 'operation/cancel'), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ operationId: operationId }) });
+    if (!response.ok) throw new Error((await response.json()).error);
+  } catch (error) { _showToast('Cannot cancel Git operation: ' + error.message, true); }
+}
+
 function _ensureGitHubSectionPolling(projId) {
   if (_ghPollTimers[projId]) return;
   _ghPollTimers[projId] = setInterval(function() {
@@ -5496,13 +5837,20 @@ function _ensureGitHubSectionPolling(projId) {
     if (!host) {
       clearInterval(_ghPollTimers[projId]);
       delete _ghPollTimers[projId];
+      if (_ghStreams[projId]) { _ghStreams[projId].source.close(); delete _ghStreams[projId]; }
       return;
     }
     // Only refresh when the section is actually visible — avoids hammering
     // git when the user has scrolled away or collapsed settings.
     var rect = host.getBoundingClientRect();
     var visible = rect.bottom > 0 && rect.top < (window.innerHeight || document.documentElement.clientHeight);
-    if (!visible) return;
+    if (!visible || document.hidden || _ghBusy[projId]) return;
+    ((_ghTargetsCache[projId] || {}).targets || []).filter(function(target) { return target.autoFetch && !target.requiresTrust && !target.operation; }).forEach(function(target) {
+      var key = _ghSelKey(projId, target.sourceId);
+      if (Date.now() - (_ghAutoFetchAt[key] || 0) < 180000 || (target.lastFetched && Date.now() - Date.parse(target.lastFetched) < 180000)) return;
+      _ghAutoFetchAt[key] = Date.now();
+      gitOp(projId, target.sourceId, 'fetch', { body: { background: true, interactive: false } });
+    });
     _refreshGitHubSection(projId);
   }, 4000);
 }
@@ -5675,15 +6023,26 @@ async function initGitRepo(projId, sourceId) {
 
 async function gitOp(projId, sourceId, op, opts) {
   opts = opts || {};
+  if (_ghBusy[projId]) return false;
+  _ghBusy[projId] = true;
+  _ghVersions[projId] = (_ghVersions[projId] || 0) + 1;
   var section = document.getElementById('gh-section-' + projId);
-  var btnHosts = section ? section.querySelectorAll('.gh-op-btn') : [];
+  var btnHosts = section ? section.querySelectorAll('button,textarea,input') : [];
+  var previousDisabled = Array.from(btnHosts).map(function(button) { return button.disabled; });
   for (var i = 0; i < btnHosts.length; i++) btnHosts[i].disabled = true;
+  var stopMonitoring;
   try {
-    var r = await fetch('/api/projects/' + encodeURIComponent(projId) + '/github/' + encodeURIComponent(sourceId) + '/' + op, {
+    var body = Object.assign({}, opts.body || {});
+    if (/^(fetch|push|pull|sync|commit|rebase(?:\/continue)?|merge\/continue)$/.test(op)) body.interactive = !body.background && _canPromptGit();
+    var remote = _ghSelectedRemotes[_ghSelKey(projId, sourceId)];
+    if (remote && /^(fetch|push|pull|sync)$/.test(op)) body.remote = remote;
+    var pending = fetch('/api/projects/' + encodeURIComponent(projId) + '/github/' + encodeURIComponent(sourceId) + '/' + op, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(opts.body || {}),
+      body: JSON.stringify(body),
     });
-    var data = null; try { data = await r.json(); } catch (_) {}
+    stopMonitoring = _monitorGitOperation(projId, sourceId, true);
+    var r = await pending;
+    var data = await r.json();
     if (!r.ok) {
       // Ignored-paths errors are user-fixable: drop them from the selection
       // so the next click works without the user having to hunt them down.
@@ -5691,9 +6050,9 @@ async function gitOp(projId, sourceId, op, opts) {
         var sel = _getGhSel(projId, sourceId);
         data.ignoredPaths.forEach(function(p) { sel.delete(p); });
       }
-      throw new Error((data && data.error) || ('HTTP ' + r.status));
+      throw new Error((data && data.error ? data.error + (data.stderr && !data.error.includes(data.stderr) ? ': ' + data.stderr : '') : 'HTTP ' + r.status));
     }
-    var msg = op[0].toUpperCase() + op.slice(1) + ' ok';
+    var msg = opts.successMessage || op[0].toUpperCase() + op.slice(1) + ' ok';
     if (data && data.status) {
       var s = data.status;
       var bits = [];
@@ -5704,20 +6063,28 @@ async function gitOp(projId, sourceId, op, opts) {
       if (bits.length) msg += ' — ' + bits.join(', ');
     }
     _showToast(msg);
-    if (op === 'commit') _getGhSel(projId, sourceId).clear();
+    if (op === 'commit') { _getGhSel(projId, sourceId).clear(); delete _ghCommitDrafts[_ghSelKey(projId, sourceId)]; }
+    if (op === 'stage' || op === 'unstage' || op === 'discard') _getGhSel(projId, sourceId).clear();
+    return true;
   } catch (e) {
     // Surface as much of the real error as we can — the server already
     // includes the git stderr in `data.error` for commit/push failures.
     _showToast(op + ' failed: ' + e.message, true);
+    return false;
   } finally {
+    if (stopMonitoring) stopMonitoring();
     // Always re-enable buttons AND refresh the section, even on failure.
     // Otherwise a 500 leaves the UI showing stale "Commit (N selected)" with
     // disabled buttons and the user has to leave settings and come back to
     // see the real state.
-    for (var j = 0; j < btnHosts.length; j++) btnHosts[j].disabled = false;
+    for (var j = 0; j < btnHosts.length; j++) btnHosts[j].disabled = previousDisabled[j];
+    delete _ghBusy[projId];
     delete _ghTargetsCache[projId];
     var proj = _activeProject();
-    if (proj && proj.id === projId) _refreshGitHubSection(projId);
+    if (proj && proj.id === projId) {
+      if (_ghRefreshing[projId]) await _ghRefreshing[projId];
+      await _refreshGitHubSection(projId);
+    }
   }
 }
 
@@ -6116,9 +6483,12 @@ function _projPrompt(opts) {
   return new Promise(function(resolve) {
     var overlay = document.createElement('div');
     overlay.className = 'proj-picker-overlay';
+    overlay.setAttribute('role', 'dialog');
+    overlay.setAttribute('aria-modal', 'true');
+    overlay.setAttribute('aria-label', opts.title || 'Input');
     var inputHtml = opts.multiline
       ? '<textarea class="proj-input proj-modal-textarea" id="_pp-input" placeholder="' + _projEsc(opts.placeholder || '') + '">' + _projEsc(opts.defaultValue || '') + '</textarea>'
-      : '<input class="proj-input" id="_pp-input" type="text" placeholder="' + _projEsc(opts.placeholder || '') + '" autocomplete="off" value="' + _projEsc(opts.defaultValue || '') + '">';
+      : '<input class="proj-input" id="_pp-input" type="' + (opts.secret ? 'password' : 'text') + '" placeholder="' + _projEsc(opts.placeholder || '') + '" autocomplete="off" value="' + _projEsc(opts.secret ? '' : opts.defaultValue || '') + '">';
     overlay.innerHTML =
       '<div class="proj-picker-panel">' +
         '<div class="proj-picker-header">' +
@@ -6139,8 +6509,10 @@ function _projPrompt(opts) {
       '</div>';
     document.body.appendChild(overlay);
     var done = false;
-    function close(value) { if (done) return; done = true; overlay.remove(); resolve(value); }
+    function aborted() { close(null); }
+    function close(value) { if (done) return; done = true; if (opts.secret) input.value = ''; opts.signal && opts.signal.removeEventListener('abort', aborted); overlay.remove(); resolve(value); }
     var input = overlay.querySelector('#_pp-input');
+    if (opts.signal) { opts.signal.addEventListener('abort', aborted, { once: true }); if (opts.signal.aborted) return close(null); }
     setTimeout(function() {
       try { input.focus(); if (!opts.multiline) input.select(); } catch (_) {}
     }, 50);

@@ -417,6 +417,7 @@ registerGitHubRoutes(app, {
   getGitHubAccountToken,
   getProject,
   updateProject,
+  resolveProjectSourceRoot,
 });
 
 registerProviderRoutes(app, { faunaConfigDir: FAUNA_CONFIG_DIR });

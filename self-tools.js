@@ -162,6 +162,30 @@ const _TMP_PREFIXES = (() => {
   return Array.from(set);
 })();
 
+const _WORKSPACE_SCOPED_TOOLS = new Set([
+  'fauna_read_file', 'fauna_write_file', 'fauna_write_files', 'fauna_write_offloaded',
+  'fauna_replace_string', 'fauna_apply_patch', 'fauna_file_search', 'fauna_grep',
+  'fauna_workspace_search', 'fauna_language_diagnostics', 'fauna_symbols',
+  'fauna_definition', 'fauna_references', 'fauna_rename_symbol', 'fauna_shell_exec',
+]);
+
+export function scopeSelfToolArgs(toolName, args, cwd) {
+  if (!cwd || !_WORKSPACE_SCOPED_TOOLS.has(toolName)) return args;
+  const key = args?.cwd ? 'cwd' : args?.scope ? 'scope' : 'cwd';
+  const explicit = args?.[key];
+  const root = explicit
+    ? path.resolve(cwd, String(explicit).replace(/^~(?=$|[/\\])/, HOME))
+    : cwd;
+  return { ...args, [key]: root };
+}
+
+function _isFaunaPathAllowed(value) {
+  return [HOME, ..._TMP_PREFIXES].some(root => {
+    const base = path.resolve(root);
+    return value === base || value.startsWith(base + path.sep);
+  });
+}
+
 function _runCmd(cmd, argv, input) {
   return new Promise((resolve, reject) => {
     const child = spawn(cmd, argv);
@@ -865,7 +889,7 @@ function _resolveFaunaWritePath(filePath, cwd) {
   else if (cwd) resolved = path.join(String(cwd).replace(/^~/, HOME), String(filePath));
   else resolved = path.join(HOME, String(filePath));
   resolved = path.resolve(resolved);
-  if (!resolved.startsWith(HOME) && !_TMP_PREFIXES.some(p => resolved.startsWith(p))) {
+  if (!_isFaunaPathAllowed(resolved)) {
     throw new Error('Path outside allowed directories: ' + resolved);
   }
   return resolved;
@@ -2235,15 +2259,16 @@ export const SELF_TOOL_DEFS = [
           waitMs: { type: 'number', description: 'Milliseconds to wait for the wait action.' },
           steps: {
             type: 'array',
-            description: 'For verify: ordered ad-hoc journey (max 20), including click/type and an assert AFTER an interaction. Each assert uses a CSS selector and one expected DOM property (count, text, value, visible). No arbitrary JS or screenshots as assertions.',
+            description: 'For verify: ordered ad-hoc journey (max 20), including click/type and an assert AFTER an interaction. Assert DOM content, computed CSS (style), an attribute, or measured geometry (rect). Use style/rect to catch absent theme providers or incorrect spacing. No arbitrary JS or screenshots as assertions.',
             items: {
               type: 'object',
               properties: {
                 action: { type: 'string', enum: ['click', 'type', 'assert'] },
                 selector: { type: 'string' },
                 text: { type: 'string' },
-                property: { type: 'string', enum: ['count', 'text', 'value', 'visible'] },
-                expected: { description: 'Exact expected value: string for text/value, number for count, boolean for visible.' },
+                property: { type: 'string', enum: ['count', 'text', 'value', 'visible', 'style', 'attribute', 'rect'] },
+                name: { type: 'string', description: 'For style: CSS property or custom token (e.g. padding-left, --spacing). For attribute: attribute name. For rect: width, height, x, y, top, right, bottom, left.' },
+                expected: { description: 'Exact expected value: string for text/value/style/attribute, number for count/rect, boolean for visible. Rect comparisons allow 0.5 CSS pixels of rounding.' },
               },
               required: ['action', 'selector'],
             },
@@ -3824,6 +3849,7 @@ async function _emitBoardEventSafe(evt) {
 }
 
 export async function executeSelfTool(toolName, args, context = {}) {
+  args = scopeSelfToolArgs(toolName, args, context.cwd);
   switch (toolName) {
     // ── Memory ──
     case 'fauna_remember': {
@@ -3997,7 +4023,7 @@ export async function executeSelfTool(toolName, args, context = {}) {
         } else {
           rootAbs = process.cwd() && process.cwd() !== '/' ? process.cwd() : HOME;
         }
-        if (!rootAbs.startsWith(HOME) && !rootAbs.startsWith('/tmp')) {
+        if (!_isFaunaPathAllowed(rootAbs)) {
           return JSON.stringify({ ok: false, error: 'cwd outside allowed directories: ' + rootAbs });
         }
         const re = _faunaGlobToRegex(pattern);
@@ -4023,7 +4049,7 @@ export async function executeSelfTool(toolName, args, context = {}) {
         const rootAbs = args.cwd
           ? (String(args.cwd).startsWith('/') ? path.resolve(String(args.cwd)) : _resolveFaunaWritePath(args.cwd, null))
           : (process.cwd() && process.cwd() !== '/' ? process.cwd() : HOME);
-        if (!rootAbs.startsWith(HOME) && !rootAbs.startsWith('/tmp')) {
+        if (!_isFaunaPathAllowed(rootAbs)) {
           return JSON.stringify({ ok: false, error: 'cwd outside allowed directories: ' + rootAbs });
         }
         return JSON.stringify(await searchWorkspace({ cwd: rootAbs, query: args.query, maxResults: args.maxResults }));
@@ -4045,7 +4071,7 @@ export async function executeSelfTool(toolName, args, context = {}) {
         } else {
           rootAbs = process.cwd() && process.cwd() !== '/' ? process.cwd() : HOME;
         }
-        if (!rootAbs.startsWith(HOME) && !rootAbs.startsWith('/tmp')) {
+        if (!_isFaunaPathAllowed(rootAbs)) {
           return JSON.stringify({ ok: false, error: 'cwd outside allowed directories: ' + rootAbs });
         }
         const flags = (args.caseInsensitive === false ? '' : 'i') + 'g';
@@ -5514,12 +5540,13 @@ ${cardsHtml}
         // this, the model can drop a brand-new plan in the next request
         // because `context._activePlanState` was just initialised empty.
         const convId = context && context.convId;
-        if (convId && !context._activePlanState) {
+        if (convId && context._activePlanState === undefined) {
           const stored = _activePlansByConv.get(convId);
           if (stored) context._activePlanState = stored;
         }
         const prev = context && context._activePlanState;
-        if (prev && Array.isArray(prev.items) && prev.items.length) {
+        if (prev && Array.isArray(prev.items)
+          && prev.items.some(item => !['completed', 'cancelled'].includes(item.status))) {
           const norm_ = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
           const prevTitles = new Set(prev.items.map(it => norm_(it.title)));
           const newTitles  = norm.map(it => norm_(it.title));

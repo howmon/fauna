@@ -12029,6 +12029,32 @@ body.proj-sp-hub-open .project-hub-header > span[style] { display: none; }
   border-radius: 6px;
 }
 .gh-target + .gh-target { margin-top: 0; }
+.gh-repository-controls {
+  display: flex; flex-direction: column; gap: 8px;
+  min-width: 0; margin: 0; padding: 0; border: 0;
+}
+.gh-repository-controls:disabled { opacity: .7; }
+.gh-remote-controls, .gh-operation, .gh-hunk-actions {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+}
+.gh-remote-controls label { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; }
+.gh-remote-controls select { width: auto; max-width: 200px; }
+.gh-operation { padding: 8px; border: 1px solid var(--fau-border); border-radius: 6px; font-size: 12px; }
+.gh-file-group h4 { margin: 8px 0 4px; color: var(--fau-text-dim); font-size: 12px; }
+.gh-file-diff {
+  text-align: left; color: inherit; background: none; border: 0;
+  cursor: pointer; font: inherit; min-width: 0;
+}
+.gh-file-diff:hover { text-decoration: underline; }
+.gh-review-panel { width: min(1000px, 94vw); max-width: 1000px; max-height: 90vh; }
+.gh-review-body { padding: 16px; overflow: auto; min-height: 0; }
+.gh-diff-text {
+  padding: 12px; overflow: auto; max-height: 55vh; white-space: pre;
+  background: var(--fau-surface); color: var(--fau-text); border: 1px solid var(--fau-border);
+  font: 12px/1.6 var(--mono, monospace); tab-size: 4;
+}
+.gh-merge-editor { display: block; min-height: 240px; width: 100%; font-family: var(--mono, monospace); tab-size: 4; }
+.gh-review-body summary { cursor: pointer; }
 .gh-target-label {
   display: flex; align-items: center; gap: 6px;
   font-size: 13px; font-weight: 600; color: var(--fau-text, #e6edf3);
@@ -12130,6 +12156,29 @@ body.proj-sp-hub-open .project-hub-header > span[style] { display: none; }
 }
 .gh-branch-actions { padding: 6px 4px 2px; border-top: 1px solid var(--fau-border); margin-top: 4px; }
 .gh-empty-sub { padding: 6px 8px; font-size: 12px; color: var(--fau-text-dim); font-style: italic; }
+
+.gh-section [data-git-targets] { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.gh-section-header, .gh-target-toolbar { flex-wrap: wrap; }
+.gh-branch-picker { min-width: 0; max-width: 100%; }
+.gh-branch-btn { max-width: 100%; overflow-wrap: anywhere; }
+.gh-source-hint { margin: 0; color: var(--fau-text-dim); font-size: 12px; line-height: 1.5; }
+.gh-refresh-error { padding: 8px; color: var(--color-danger); font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.gh-refresh-error[hidden] { display: none; }
+.gh-commit-form, .gh-commit-label { display: flex; flex-direction: column; gap: 8px; }
+.gh-commit-label { font-size: 12px; color: var(--fau-text); }
+.gh-commit-message { width: 100%; box-sizing: border-box; resize: vertical; min-height: 64px; }
+.gh-history { display: flex; flex-direction: column; gap: 8px; border-top: 1px solid var(--fau-border); padding-top: 12px; }
+.gh-history-group summary { cursor: pointer; font-size: 12px; font-weight: 600; padding: 8px 0; color: var(--fau-text); }
+.gh-history-list { list-style: none; margin: 0; padding: 0; }
+.gh-history-list li { display: flex; flex-direction: column; gap: 4px; padding: 8px 0; border-top: 1px solid var(--fau-border); }
+.gh-commit-subject { color: var(--fau-text); font-size: 12px; overflow-wrap: anywhere; }
+.gh-commit-meta { color: var(--fau-text-dim); font-size: 11px; overflow-wrap: anywhere; }
+.gh-branch-select { display: flex; flex: 1; align-items: center; gap: 6px; min-width: 0; background: none; border: 0; color: inherit; font: inherit; text-align: left; cursor: pointer; overflow-wrap: anywhere; }
+.gh-branch-select:disabled { cursor: default; opacity: 1; }
+button.gh-branch-row { width: 100%; background: none; border: 0; text-align: left; }
+.gh-branch-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.gh-section button:focus-visible, .gh-section textarea:focus-visible, .gh-history summary:focus-visible,
+.gh-branch-popover button:focus-visible { outline: 2px solid var(--color-primary); outline-offset: 2px; }
 
 /* File list */
 .gh-files {

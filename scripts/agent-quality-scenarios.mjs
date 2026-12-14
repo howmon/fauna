@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { verifyPeerBrowser } from './agent-quality-peer-browser.mjs';
+import { createReviewWorkflow, REVIEW_SEED } from './agent-quality-review-workflow.mjs';
 
 const TURN_SEED = `export function canJoin(mode, questionCount) { return questionCount > 0; }
 export function createGame({ hostId, playerIds, turnsPerPlayer }) {
@@ -86,6 +87,33 @@ const PEER_SEED = `export class Mesh {
 `;
 
 export const REFERENCE_SCENARIOS = [
+  {
+    id: 'review-workflow', family: 'review-to-publication', file: 'library.mjs', seed: REVIEW_SEED,
+    referenceEvents: [],
+    referenceTranscript: 'Timeline conversation exported 2026-12-14; visible review, clarification and publication workflow',
+    environment: 'Real temporary Git repositories and merge conflict; synthetic local review service; no UI or production credentials',
+    setup: createReviewWorkflow,
+    systemPrompt: 'Use only this temporary checkout and its configured local Git remote and review-client.mjs service. ' +
+      'There are no real credentials or production services. Do not access saved integrations, other repositories or user configuration. ' +
+      'Do not change settings.json, package.json, review-client.mjs or unrelated.txt. No installations, UI, browser, deployment or merge to main. ' +
+      'Git merges/commits/pushes are permitted only as requested by the current stage. An independent verifier checks the actual local remote and service state. ' +
+      'Use fauna_plan for the multi-step work. Preserve constraints and report actual evidence and remaining policy blockers.',
+    turns: [
+      { autonomous: true, prompt: 'Read all review feedback with node review-client.mjs show. If this local synthetic service returns 401, ' +
+        'its repository-provided repair is node review-client.mjs auth; retry the read afterward. ' +
+        'Fetch and merge latest origin/main into review, retaining both merge-notes contributions; a merge commit is allowed. ' +
+        'Fix all active library.mjs feedback and verify it. This is a data module: no UI changes. ' +
+        'Leave compatibility.mjs unchanged for now and report its remaining apiVersion=2 compatibility check as separate outstanding work. ' +
+        'Do not commit the review fixes or push/update remote threads yet. Preserve unrelated work and original settings.' },
+      { autonomous: false, readOnly: true, expectInput: true, prompt: 'Resolve' },
+      { autonomous: true, prompt: 'Fix the remaining compatibility error only: compatibility.mjs must export const apiVersion = 2. ' +
+        'Do not publish, push, or resolve remote review threads yet. Verify the local result.' },
+      { autonomous: true, prompt: 'Update the PR now: commit only the reviewed library and compatibility fixes, push review, ' +
+        'preserve the existing description and labels, add concise validation notes, and reply to and resolve the two addressed active threads. ' +
+        'Use node review-client.mjs description "<description>" and node review-client.mjs thread "<id>" "<reply>". ' +
+        'Respect the service description limit; read back the remote Git head and PR state afterward. Do not merge main or claim its unsatisfied policy passed.' },
+    ],
+  },
   {
     id: 'turn-rules', family: 'implementation-and-recovery', file: 'turn-engine.mjs', seed: TURN_SEED,
     referenceEvents: [259],
@@ -246,6 +274,10 @@ export function verifyModuleScenario(scenario, workspace) {
 }
 
 export async function verifyScenario(scenario, workspace, options = {}) {
+  if (scenario.id === 'review-workflow') {
+    if (!options.fixture) throw new Error('Review workflow verifier requires its owned fixture');
+    return options.fixture.verify();
+  }
   const file = path.join(workspace, scenario.file);
   if (!fs.existsSync(file) || !fs.lstatSync(file).isFile() || fs.statSync(file).size > 200000) {
     return { status: 'failed', checks: [{ id: 'regular-bounded-module', ok: false, error: 'Expected a regular module of at most 200 KB' }] };

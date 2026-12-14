@@ -19,6 +19,46 @@ vi.mock('../project-manager.js', () => ({
 }));
 
 describe('self-tools', () => {
+  it('allows the next workflow stage to create its plan after the restored prior stage is complete', async () => {
+    const context = { _activePlanState: { items: [
+      { id: 1, title: 'Verify local review fixes', status: 'completed' },
+    ] } };
+    const result = JSON.parse(await executeSelfTool('fauna_plan', { items: [
+      { id: 1, title: 'Publish the authorized fixes', status: 'in-progress' },
+      { id: 2, title: 'Verify remote state', status: 'not-started' },
+    ] }, context));
+    expect(result).toMatchObject({ ok: true });
+    expect(context._activePlanState.items[0].title).toBe('Publish the authorized fixes');
+  });
+
+  it('uses the task working directory consistently for relative writes, reads, search and grep in canonical temporary paths', async () => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'fauna-scoped-files-')));
+    try {
+      const context = { cwd: root };
+      const write = JSON.parse(await executeSelfTool('fauna_write_file', { path: 'scoped.txt', content: 'task-specific marker' }, context));
+      expect(write.ok).toBe(true);
+      expect(write.result.path).toBe(path.join(root, 'scoped.txt'));
+      const read = JSON.parse(await executeSelfTool('fauna_read_file', { path: 'scoped.txt' }, context));
+      expect(read).toMatchObject({ ok: true, content: 'task-specific marker' });
+      const files = JSON.parse(await executeSelfTool('fauna_file_search', { pattern: '**/*.txt' }, context));
+      expect(files).toMatchObject({ ok: true, root, files: ['scoped.txt'] });
+      const grep = JSON.parse(await executeSelfTool('fauna_grep', { query: 'task-specific', include: '*.txt' }, context));
+      expect(grep).toMatchObject({ ok: true, root, count: 1 });
+      const nested = path.join(root, 'explicit');
+      fs.mkdirSync(nested);
+      fs.writeFileSync(path.join(nested, 'other.txt'), 'explicit scope');
+      const override = JSON.parse(await executeSelfTool('fauna_file_search', { pattern: '*.txt', scope: nested }, context));
+      expect(override).toMatchObject({ ok: true, root: nested, files: ['other.txt'] });
+      const relative = JSON.parse(await executeSelfTool('fauna_file_search', { pattern: '*.txt', scope: 'explicit' }, context));
+      expect(relative).toMatchObject({ ok: true, root: nested, files: ['other.txt'] });
+      const explicitCwd = JSON.parse(await executeSelfTool('fauna_read_file', { path: 'scoped.txt', cwd: '.' }, context));
+      expect(explicitCwd).toMatchObject({ ok: true, path: path.join(root, 'scoped.txt') });
+      const runShell = vi.fn().mockResolvedValue('{"ok":true}');
+      await executeSelfTool('fauna_shell_exec', { command: 'pwd', cwd: '.' }, { ...context, runShell });
+      expect(runShell).toHaveBeenCalledWith(expect.objectContaining({ cwd: root }));
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  });
+
   const routingEvidenceFile = path.join(os.tmpdir(), `fauna-self-tools-routing-${process.pid}.jsonl`);
   const mockContext = {
     getModels: () => [{ id: 'gpt-4.1', name: 'GPT-4.1' }],
