@@ -23,6 +23,24 @@ const LAST_KEEP = 6;     // always keep the last N array items (recency/summary)
 const QUERY_KEEP = 10;   // at most this many query-relevant items
 const MAX_ITEMS = 60;    // soft ceiling on kept items before the char-budget trim
 
+const CURATED_TOOLS = new Set([
+  'fauna_definition', 'fauna_references', 'fauna_symbols', 'fauna_workspace_context',
+  'fauna_diagnostics', 'fauna_language_diagnostics', 'fauna_plan',
+  'fauna_ask_user_decision', 'fauna_connect_mcp', 'fauna_manage',
+]);
+
+export function toolOutputBudget(toolName, text, defaultCap = 40000) {
+  let control = CURATED_TOOLS.has(toolName);
+  const parsed = typeof text === 'string' ? tryParseJson(text) : text;
+  if (parsed && !Array.isArray(parsed) && typeof parsed === 'object') {
+    control ||= parsed.ok === false || parsed.isError === true || parsed.authRequired === true
+      || parsed.requiresUserAction === true || parsed.paused === true || !!parsed.requiredAction
+      || parsed.code === 'AWAITING_USER_DECISION'
+      || ['pending', 'paused', 'approval_required', 'auth_required', 'requires_user_action'].includes(parsed.status);
+  }
+  return control ? { cap: Math.max(defaultCap, 120000), preserveStructure: true } : { cap: defaultCap, preserveStructure: false };
+}
+
 /**
  * Compress an oversized tool-output string.
  * @param {string} text  raw tool output
@@ -36,6 +54,10 @@ export function compressToolOutput(text, opts = {}) {
   const query = typeof opts.query === 'string' ? opts.query : '';
   if (typeof text !== 'string' || text.length <= cap) {
     return { text: typeof text === 'string' ? text : String(text ?? ''), modified: false, original: text, strategy: 'passthrough' };
+  }
+  if (opts.preserveStructure) {
+    return { text: '[Structured tool result exceeds its safe context budget. The full contract must be read from saved output; no sampled structure is shown.]',
+      modified: true, original: text, strategy: 'structured_offload' };
   }
 
   // 1. Structured JSON path (arrays, or objects wrapping a big array).

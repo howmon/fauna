@@ -20,7 +20,7 @@ function categoryFor(name) {
   if (/window|mouse|keyboard|screen|ui_tree/.test(name)) return 'desktop';
   if (/circuit|pcb|footprint/.test(name)) return 'circuit';
   if (/video|image|stock|lesson|speak|podcast|voice/.test(name)) return 'media';
-  if (/model|settings|doctor|retrieve|plan|substep|consult/.test(name)) return 'assistant';
+  if (/model|settings|doctor|retrieve|search_outputs|plan|substep|consult/.test(name)) return 'assistant';
   return 'other';
 }
 

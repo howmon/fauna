@@ -93,6 +93,13 @@ function _projectTaskAnalyticsLabel(metrics) {
   return metrics.completionPct + '% · ' + progressed + '/' + metrics.total;
 }
 
+function updateProjectTaskMetrics(projectId, columns) {
+  var metrics = _computeProjectTaskMetrics(columns);
+  _projectTaskMetricsCache[projectId] = metrics;
+  _projSpUpdateBoardTags(projectId, metrics);
+  return metrics;
+}
+
 async function refreshProjectTaskMetrics(projectId, opts) {
   opts = opts || {};
   if (!projectId) return null;
@@ -102,8 +109,7 @@ async function refreshProjectTaskMetrics(projectId, opts) {
       var r = await fetch('/api/projects/' + projectId + '/board');
       if (!r.ok) return _getProjectTaskMetrics(projectId);
       var board = await r.json();
-      var metrics = _computeProjectTaskMetrics(board && board.columns);
-      _projectTaskMetricsCache[projectId] = metrics;
+      var metrics = updateProjectTaskMetrics(projectId, board && board.columns);
       if (!opts.silent) {
         renderProjectSidebarList();
         if (typeof renderConvList === 'function') renderConvList();
@@ -142,6 +148,7 @@ async function openProjectTaskboard(projectId, e) {
 window.openProjectTaskboard = openProjectTaskboard;
 window.getProjectTaskAnalyticsInlineHtml = getProjectTaskAnalyticsInlineHtml;
 window.refreshProjectTaskMetrics = refreshProjectTaskMetrics;
+window.updateProjectTaskMetrics = updateProjectTaskMetrics;
 
 function _startProjectTaskMetricsRealtime() {
   if (!window.EventSource || window._projectTaskMetricsEvents) return;
@@ -1113,6 +1120,29 @@ window.reloadProjSidebarTree = reloadProjSidebarTree;
 
 var _projSpFactoryRequest = null;
 
+function _projSpBoardTagsHtml(metrics) {
+  var counts = metrics && metrics.counts;
+  return [
+    { label: 'Ongoing', count: counts ? counts.inProgress + counts.review : null, hint: 'In progress and review' },
+    { label: 'Backlog', count: counts ? counts.backlog : null, hint: 'Backlog' },
+    { label: 'Completed', count: counts ? counts.done : null, hint: 'Done, excluding archived' },
+  ].map(function(tag) {
+    return '<span class="proj-board-tag" title="' + tag.hint + '">' + tag.label +
+      ' <b>' + (tag.count === null ? '...' : tag.count) + '</b></span>';
+  }).join('');
+}
+
+function _projSpUpdateBoardTags(projectId, metrics) {
+  if (state.activeProjectId !== projectId) return;
+  var tags = document.getElementById('proj-sp-board-tags');
+  if (!tags || tags.dataset.projectId !== projectId) return;
+  var html = _projSpBoardTagsHtml(metrics);
+  if (tags._boardTagsHTML !== html) {
+    tags.innerHTML = html;
+    tags._boardTagsHTML = html;
+  }
+}
+
 function _projSpSetFactoryEnabled(projectId, enabled) {
   if (!state.projSidebarPanelOpen || state.activeProjectId !== projectId) return;
   _projSpFactoryRequest?.abort();
@@ -1151,9 +1181,13 @@ function _projSpRenderProjectSection(proj) {
     { id: 'settings', icon: 'ti-adjustments-horizontal', label: 'Project Configuration' },
   ];
   body.innerHTML = ITEMS.map(function(it) {
-    return '<button class="proj-sp-project-item"' + (it.id === 'factory' ? ' id="proj-sp-factory" hidden' :
+    var label = it.id === 'tasks'
+      ? '<span class="proj-sp-board-content"><span>Board</span><span class="proj-board-tags" id="proj-sp-board-tags" data-project-id="' +
+        _projEsc(proj.id) + '">' + _projSpBoardTagsHtml(_getProjectTaskMetrics(proj.id)) + '</span></span>'
+      : it.label;
+    return '<button class="proj-sp-project-item' + (it.id === 'tasks' ? ' proj-sp-board-item' : '') + '"' + (it.id === 'factory' ? ' id="proj-sp-factory" hidden' :
       ' onclick="openProjHubInline(\'' + it.id + '\')"') + '>' +
-      '<i class="ti ' + it.icon + '"></i>' + it.label + '</button>';
+      '<i class="ti ' + it.icon + '"></i>' + label + '</button>';
   }).join('');
   document.getElementById('proj-sp-factory').addEventListener('click', function() { window.openProjHubInline('factory'); });
   return _projSpRefreshFactoryEntry(proj.id);
@@ -5050,6 +5084,34 @@ function _rememberGitSections(host) {
   });
 }
 
+function _updateGitTargetsBody(host, body, html) {
+  if (body._gitRenderedHTML === html) return;
+  var lists = new Map();
+  host.querySelectorAll('[data-git-source]').forEach(function(row) {
+    var list = row.querySelector('.gh-files-list');
+    if (list) lists.set(row.getAttribute('data-git-source'), { top: list.scrollTop, left: list.scrollLeft });
+  });
+  var ancestors = [];
+  for (var node = body; node; node = node.parentElement) {
+    if (node.scrollTop || node.scrollLeft) ancestors.push({ node: node, top: node.scrollTop, left: node.scrollLeft });
+  }
+  // Capture at replacement time, not before the fetch: the user may still be scrolling.
+  body.innerHTML = html;
+  body._gitRenderedHTML = html;
+  host.querySelectorAll('[data-git-source]').forEach(function(row) {
+    var saved = lists.get(row.getAttribute('data-git-source'));
+    var list = row.querySelector('.gh-files-list');
+    if (saved && list) {
+      list.scrollTop = saved.top;
+      list.scrollLeft = saved.left;
+    }
+  });
+  ancestors.forEach(function(saved) {
+    saved.node.scrollTop = saved.top;
+    saved.node.scrollLeft = saved.left;
+  });
+}
+
 function _selectGitRepository(projId, sourceId) {
   var cached = _ghTargetsCache[projId];
   if (!cached || !(cached.targets || []).some(function(target) { return target.sourceId === sourceId; })) {
@@ -5062,7 +5124,9 @@ function _selectGitRepository(projId, sourceId) {
   closeBranchPicker();
   _rememberGitSections(host);
   _ghActiveTargets[projId] = sourceId;
-  body.innerHTML = _renderGitTargetsBody(projId, true);
+  var html = _renderGitTargetsBody(projId, true);
+  body.innerHTML = html;
+  body._gitRenderedHTML = html;
   var picker = host.querySelector('[data-git-repository]');
   if (picker) picker.focus();
 }
@@ -5820,7 +5884,7 @@ async function _refreshGitHubSection(projId) {
     if (targetBody && !host.querySelector('.gh-actions-menu[open]') &&
       !(host.contains(document.activeElement) && /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName))) {
       _rememberGitSections(host);
-      targetBody.innerHTML = _renderGitTargetsBody(projId, sourceControl);
+      _updateGitTargetsBody(host, targetBody, _renderGitTargetsBody(projId, sourceControl));
     }
     (data.targets || []).forEach(function(target) {
       if (target.operation) _monitorGitOperation(projId, target.sourceId, false);

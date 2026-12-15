@@ -57,6 +57,7 @@ app.asar.bak
 !RELEASING.md
 !.github/**/*.md
 !docs/code-intelligence-parity-plan.md
+!docs/context-output-reliability-plan.md
 !docs/engineering/mattpocock-skills-analysis.md
 !docs/engineering/ruflo-analysis.md
 !docs/features-future/factory-implementation.md

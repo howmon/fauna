@@ -1598,8 +1598,8 @@ var _userScrolledUp = false;
   function _onMsgScroll() {
     var el = document.getElementById('messages');
     if (!el) return;
-    // Consider "at bottom" if within 80px
-    _userScrolledUp = el.scrollHeight - el.scrollTop - el.clientHeight > 80;
+    // Only tolerate subpixel rounding; small upward gestures must stop following.
+    _userScrolledUp = el.scrollHeight - el.scrollTop - el.clientHeight > 1;
   }
   document.addEventListener('DOMContentLoaded', function () {
     var el = document.getElementById('messages');

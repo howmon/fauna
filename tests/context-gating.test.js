@@ -169,6 +169,7 @@ describe('computeToolFlags — offload tools always available', () => {
     const sample = [
       { type: 'function', function: { name: 'fauna_write_offloaded', parameters: {} } },
       { type: 'function', function: { name: 'fauna_retrieve_output', parameters: {} } },
+      { type: 'function', function: { name: 'fauna_search_outputs', parameters: {} } },
       { type: 'function', function: { name: 'fauna_video_create', parameters: {} } },
     ];
     const flags = withUserText('what is 2+2');
@@ -176,6 +177,7 @@ describe('computeToolFlags — offload tools always available', () => {
     const names = filtered.map(t => t.function.name);
     expect(names).toContain('fauna_write_offloaded');
     expect(names).toContain('fauna_retrieve_output');
+    expect(names).toContain('fauna_search_outputs');
     expect(names).not.toContain('fauna_video_create');
   });
 

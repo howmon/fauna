@@ -63,6 +63,7 @@
     "bench:core": "node scripts/benchmark-core.mjs",
     "bench:agent": "node scripts/benchmark-agent-quality.mjs",
     "bench:reference": "node scripts/benchmark-agent-reference.mjs",
+    "bench:context": "node scripts/benchmark-output-context.mjs",
     "routing:report": "node scripts/report-routing-evidence.mjs",
     "skills:import": "node scripts/import-ecc.js",
     "skills:update": "node scripts/import-ecc.js --force",

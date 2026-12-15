@@ -72,6 +72,8 @@
   function renderKanbanBoard(opts, mountEl) {
     opts = opts || {};
     var s = window._kbState;
+    s.renderVersion = (s.renderVersion || 0) + 1;
+    s.refreshInFlight = false;
     s.scope = opts.scope === 'global' ? 'global' : 'project';
     s.projectId = opts.projectId || null;
     s.mountEl = mountEl;
@@ -139,8 +141,10 @@
     if (!s.mountEl) return;
     if (s.refreshInFlight) return;
     s.refreshInFlight = true;
+    var renderVersion = s.renderVersion;
     var loader = s.scope === 'global' ? _fetchGlobal() : _fetchProjectBoard(s.projectId);
     loader.then(function(data) {
+      if (s.renderVersion !== renderVersion) return;
       if (s.scope === 'global') {
         s.items = data.items || [];
         s.projectsById = {};
@@ -166,6 +170,7 @@
             s.items.push(it);
           });
         });
+        if (typeof window.updateProjectTaskMetrics === 'function') window.updateProjectTaskMetrics(s.projectId, cols);
         // Capture project kanban config so the toolbar can render the
         // autopilot toggle in sync with the server.
         s.kanban = (data && data.kanban) || {};
@@ -176,9 +181,9 @@
       }
       _renderGrid();
     }).catch(function(e) {
-      if (!opts.silent) _toast('Board load failed: ' + e.message, true);
+      if (s.renderVersion === renderVersion && !opts.silent) _toast('Board load failed: ' + e.message, true);
     }).finally(function() {
-      s.refreshInFlight = false;
+      if (s.renderVersion === renderVersion) s.refreshInFlight = false;
     });
   }
 
@@ -191,7 +196,7 @@
       return true;
     });
     var cols = COLUMNS.filter(function(c) { return s.showArchived || c.id !== 'archived'; });
-    grid.innerHTML = cols.map(function(col) {
+    var html = cols.map(function(col) {
       var items = filtered.filter(function(it) { return it.column === col.id; });
       if (col.id === 'backlog') items.sort(_compareBacklogPriority);
       return '<div class="kb-column" data-col="' + col.id + '" ' +
@@ -205,6 +210,24 @@
         '</div>' +
       '</div>';
     }).join('');
+    if (grid._kbRenderedHTML === html) return;
+    var positions = new Map();
+    grid.querySelectorAll('.kb-column').forEach(function(column) {
+      var list = column.querySelector('.kb-col-list');
+      positions.set(column.dataset.col, { top: list.scrollTop, left: list.scrollLeft });
+    });
+    var left = grid.scrollLeft, top = grid.scrollTop;
+    grid.innerHTML = html;
+    grid._kbRenderedHTML = html;
+    grid.querySelectorAll('.kb-column').forEach(function(column) {
+      var saved = positions.get(column.dataset.col);
+      if (!saved) return;
+      var list = column.querySelector('.kb-col-list');
+      list.scrollTop = saved.top;
+      list.scrollLeft = saved.left;
+    });
+    grid.scrollLeft = left;
+    grid.scrollTop = top;
   }
 
   function _compareBacklogPriority(a, b) {

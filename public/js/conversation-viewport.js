@@ -155,7 +155,7 @@
       return;
     }
     var following = !view.restore && !view.pendingAnchor &&
-      (typeof _userScrolledUp === 'undefined' ? scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80 : !_userScrolledUp);
+      (typeof _userScrolledUp === 'undefined' ? scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 1 : !_userScrolledUp);
     var saved = view.restore || view.pendingAnchor || anchor(view);
     view.restore = view.pendingAnchor = null;
     var values = offsets(view);
@@ -257,7 +257,7 @@
     var view = views.get(id);
     if (view && active(view)) positions.set(id, {
       anchor: anchor(view),
-      bottom: scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80,
+      bottom: scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 1,
     });
   }
 

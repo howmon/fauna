@@ -1738,19 +1738,28 @@ body.is-resizing webview { pointer-events: none !important; }
   margin: 10px 0; border: 1px solid var(--fau-border); border-radius: 8px;
   background: var(--fau-surface2); overflow: hidden;
 }
-.long-response-details > summary {
+.long-response-details > summary,
+.long-response-toggle {
   display: flex; align-items: center; gap: 8px; padding: 8px 10px;
   cursor: pointer; list-style: none; user-select: none;
+}
+.long-response-toggle {
+  width: 100%; border: 0; background: transparent; color: inherit;
+  font: inherit; text-align: left;
 }
 .long-response-details > summary::-webkit-details-marker { display: none; }
 .long-response-icon { color: var(--fau-text-muted); font-size: 13px; display: inline-flex; }
 .long-response-title { font-weight: 700; font-size: 12px; color: var(--fau-text); }
 .long-response-meta { flex: 1; min-width: 0; color: var(--fau-text-muted); font-size: 11.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .long-response-action { font-size: 10.5px; color: var(--accent2); border: 1px solid var(--accent-glow); border-radius: 999px; padding: 2px 7px; }
-.long-response-details[open] .long-response-action { font-size: 0; color: var(--fau-text-muted); }
-.long-response-details[open] .long-response-action::before { content: 'Hide full'; font-size: 10.5px; }
+.long-response-details[open] .long-response-action,
+.long-response-details[data-expanded="1"] .long-response-action { font-size: 0; color: var(--fau-text-muted); }
+.long-response-details[open] .long-response-action::before,
+.long-response-details[data-expanded="1"] .long-response-action::before { content: 'Hide full'; font-size: 10.5px; }
 .long-response-preview { padding: 0 10px 9px 31px; color: var(--fau-text-dim); font-size: 12px; line-height: 1.45; }
-.long-response-details[open] .long-response-preview { display: none; }
+.long-response-details[open] .long-response-preview,
+.long-response-details[data-expanded="1"] .long-response-preview { display: none; }
+.long-response-details[data-expanded="0"] > .long-response-content { display: none; }
 .long-response-content { padding: 10px 14px 14px; border-top: 1px solid var(--fau-border); background: var(--fau-ai-bg); }
 
 /* ── Compact thinking status ───────────────────────────────────────────── */
@@ -10982,6 +10991,16 @@ mark.find-hit.find-hit-active {
 .proj-sp-project-item:hover { background: var(--fau-surface2); color: var(--fau-text); }
 .proj-sp-project-item[hidden] { display: none; }
 .proj-sp-project-item .ti { font-size: 13px; flex-shrink: 0; width: 16px; }
+.proj-sp-board-item { align-items: flex-start; }
+.proj-sp-board-item > .ti { margin-top: 2px; }
+.proj-sp-board-content { display: flex; flex-direction: column; gap: 4px; min-width: 0; flex: 1; }
+.proj-board-tags { display: flex; flex-wrap: wrap; gap: 3px; min-width: 0; }
+.proj-board-tag {
+  display: inline-flex; gap: 3px; align-items: center; white-space: nowrap;
+  padding: 1px 4px; border: 1px solid var(--fau-border); border-radius: 4px;
+  background: var(--fau-surface2); font-size: 10px; line-height: 14px;
+}
+.proj-board-tag b { color: var(--fau-text); font-weight: 600; font-variant-numeric: tabular-nums; }
 
 /* ── Hub in inline mode: side-by-side with chat ─────────────────────────── */
 body.proj-sp-hub-open .project-hub-panel {

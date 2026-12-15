@@ -10,6 +10,7 @@ import * as shellRunner from '../server/lib/shell-runner.js';
 import * as projectManager from '../project-manager.js';
 import * as memoryStore from '../memory-store.js';
 import * as selfTools from '../self-tools.js';
+import * as outputCache from '../server/lib/tool-output-cache.js';
 import { startEvaluationRuntime } from '../scripts/agent-quality-runtime.mjs';
 import { FAUNA_CORE_GUIDELINES, FAUNA_FRONTEND_QUALITY } from '../server/prompts/core-guidelines.js';
 import { buildTaskRequirements } from '../server/lib/task-requirements.js';
@@ -144,6 +145,134 @@ describe('POST /api/chat lifecycle hooks', () => {
   afterEach(() => {
     vi.restoreAllMocks();
     fs.rmSync(workspaceRoot, { recursive: true, force: true });
+  });
+
+  it('persists tool observations without a plan and restores the checkpoint only for the matching task after restart', async () => {
+    const configDir = path.join(workspaceRoot, 'state');
+    const runStore = createRunStore({ configDir });
+    registerChatRoute(app, { ...makeDeps(workspaceRoot), runStore });
+    const goal = 'Inspect the saved log without publishing.';
+    llm.supportsTools = true;
+    vi.spyOn(selfTools, 'executeSelfTool').mockResolvedValue(JSON.stringify({ ok: false, error: 'fixture unavailable' }));
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_read_file', { path: path.join(workspaceRoot, 'missing.log') }))
+      .mockResolvedValueOnce(mockStopStream('The log is unavailable; inspection remains blocked.'));
+    await app.invoke('POST', '/api/chat', { body: { conversationId: 'checkpoint-conversation',
+      messages: [{ role: 'user', content: goal }] } });
+    const previous = runStore.list({ conversationId: 'checkpoint-conversation' })[0];
+    expect(previous.checkpoint.observations).toContainEqual(expect.objectContaining({
+      source: 'host-tool-result', status: 'failed', summary: 'fixture unavailable',
+    }));
+    expect(previous.taskPlan).toBeUndefined();
+    registerChatRoute(app, { ...makeDeps(workspaceRoot), runStore: createRunStore({ configDir }) });
+    llm.create.mockClear();
+    mockTextStream('Inspection is still blocked on the missing fixture.');
+    await app.invoke('POST', '/api/chat', { body: { conversationId: 'checkpoint-conversation', noTools: true,
+      messages: [{ role: 'user', content: goal }, { role: 'user', content: 'continue' }] } });
+    const prompt = JSON.stringify(llm.create.mock.calls[0][0].messages);
+    expect(prompt).toContain('Prior run checkpoint');
+    expect(prompt).toContain('fixture unavailable');
+    expect(prompt).toContain(previous.id);
+    llm.create.mockClear();
+    mockTextStream('DNS resolves names.');
+    await app.invoke('POST', '/api/chat', { body: { conversationId: 'checkpoint-conversation', noTools: true,
+      messages: [{ role: 'user', content: goal }, { role: 'user', content: 'Explain DNS.' }] } });
+    expect(JSON.stringify(llm.create.mock.calls[0][0].messages)).not.toContain('Prior run checkpoint');
+  });
+
+  it('keeps large curated code intelligence intact in the real chat result path', async () => {
+    llm.supportsTools = true;
+    const result = JSON.stringify({ references: [{ code: 'export const original = true;\n'.repeat(2000) }] });
+    vi.spyOn(selfTools, 'executeSelfTool').mockResolvedValue(result);
+    const stash = vi.spyOn(outputCache, 'stashOutput');
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_references', { symbol: 'original', path: workspaceRoot }))
+      .mockResolvedValueOnce(mockStopStream('Read the references.'));
+    await app.invoke('POST', '/api/chat', { body: { isolatedContext: true,
+      messages: [{ role: 'user', content: 'Find references for the original symbol.' }] } });
+    const tool = llm.create.mock.calls.at(-1)[0].messages.find(message => message.role === 'tool');
+    expect(tool.content).toBe(result);
+    expect(stash).not.toHaveBeenCalled();
+  });
+
+  it('pauses on the original user-action contract even when its large structured result is offloaded', async () => {
+    llm.supportsTools = true;
+    vi.spyOn(selfTools, 'executeSelfTool').mockResolvedValue(JSON.stringify({
+      ok: true, paused: true, code: 'AWAITING_USER_DECISION', data: 'x'.repeat(150000),
+      action: { id: 'large-contract-decision', kind: 'agent-decision', title: 'Choose a destination',
+        prompt: 'Choose before continuing.', options: [
+          { id: 'a', label: 'Destination A', response: 'Use A' },
+          { id: 'b', label: 'Destination B', response: 'Use B' },
+        ] },
+    }));
+    vi.spyOn(outputCache, 'stashOutput').mockResolvedValue('123456abcdef');
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_read_file', { path: path.join(workspaceRoot, 'decision.json') }))
+      .mockResolvedValueOnce(mockStopStream('Paused for your destination choice.'));
+    const res = await app.invoke('POST', '/api/chat', { body: { isolatedContext: true,
+      messages: [{ role: 'user', content: 'Read decision.json.' }] } });
+    expect(parseSse(res.chunks)).toContainEqual(expect.objectContaining({
+      type: 'requires_user_action', action: expect.objectContaining({ id: 'large-contract-decision' }),
+    }));
+    expect(JSON.stringify(llm.create.mock.calls)).toContain('no sampled structure');
+  });
+
+  it('passes exact paginated output through the chat loop without recompressing it', async () => {
+    llm.supportsTools = true;
+    const page = {
+      hash: 'deadbeefcafe', content: '\0'.repeat(4096), offset: 0, endOffset: 4096,
+      totalBytes: 90000, complete: false, hasMore: true, nextOffset: 4096,
+    };
+    const retrieve = vi.spyOn(outputCache, 'retrieveOutputPage').mockResolvedValue(page);
+    const stash = vi.spyOn(outputCache, 'stashOutput');
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_retrieve_output', { hash: page.hash }))
+      .mockResolvedValueOnce(mockStopStream('Read the first page; more bytes remain.'));
+    await app.invoke('POST', '/api/chat', { body: { isolatedContext: true,
+      messages: [{ role: 'user', content: 'Read offloaded output deadbeefcafe.' }] } });
+    expect(retrieve).toHaveBeenCalledWith(page.hash, expect.objectContaining({
+      offset: undefined, limit: undefined, scope: expect.objectContaining({ conversationId: null }),
+    }));
+    const results = llm.create.mock.calls.at(-1)[0].messages.filter(message => message.role === 'tool');
+    expect(results).toHaveLength(1);
+    expect(results[0].content).toBe(JSON.stringify({ ok: true, ...page }));
+    expect(results[0].content.length).toBeLessThan(40000);
+    expect(stash).not.toHaveBeenCalled();
+  });
+
+  it('awaits original-output persistence before advertising the retrieval hash', async () => {
+    llm.supportsTools = true;
+    vi.spyOn(selfTools, 'executeSelfTool').mockResolvedValue('full log line\n'.repeat(9000));
+    let persisted = false;
+    vi.spyOn(outputCache, 'stashOutput').mockImplementation(async () => {
+      await new Promise(resolve => setImmediate(resolve));
+      persisted = true;
+      return '123456abcdef';
+    });
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_read_file', { path: path.join(workspaceRoot, 'large.log') }))
+      .mockImplementationOnce(() => {
+        expect(persisted).toBe(true);
+        return mockStopStream('The original is available for paginated inspection.');
+      });
+    await app.invoke('POST', '/api/chat', { body: { isolatedContext: true,
+      messages: [{ role: 'user', content: 'Read large.log.' }] } });
+    const tool = llm.create.mock.calls.at(-1)[0].messages.find(message => message.role === 'tool');
+    expect(tool.content).toContain('offloaded as hash "123456abcdef"');
+    expect(tool.content).toContain('"offset":0');
+    expect(tool.content).toContain('Follow nextOffset while hasMore is true');
+  });
+
+  it('explicitly reports unavailable originals on persistence failure without fabricating a retrieval pointer', async () => {
+    llm.supportsTools = true;
+    vi.spyOn(selfTools, 'executeSelfTool').mockResolvedValue('original tool output\n'.repeat(9000));
+    vi.spyOn(outputCache, 'stashOutput').mockRejectedValue(new Error('disk full'));
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_read_file', { path: path.join(workspaceRoot, 'large.log') }))
+      .mockResolvedValueOnce(mockStopStream('Only the compressed sample is available because storage failed.'));
+    await app.invoke('POST', '/api/chat', { body: { isolatedContext: true,
+      messages: [{ role: 'user', content: 'Read large.log.' }] } });
+    const tool = llm.create.mock.calls.at(-1)[0].messages.find(message => message.role === 'tool');
+    expect(tool.content).toContain('OUTPUT TRUNCATED. Full output could not be saved: disk full');
+    expect(tool.content).toContain('missing content cannot be retrieved');
+    expect(tool.content).not.toContain('offloaded as hash');
+    expect(tool.content).not.toContain('fauna_retrieve_output(');
+    expect(warn).toHaveBeenCalledWith('[chat] Full tool output could not be saved:', 'disk full');
   });
 
   it('recovers the scoped durable plan after a new host instance and does not import it into a new topic', async () => {

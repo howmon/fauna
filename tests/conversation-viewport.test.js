@@ -1,15 +1,16 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { chromium } from 'playwright-core';
+import { chromium, _electron } from 'playwright-core';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 const read = file => fs.readFileSync(path.join(process.cwd(), file), 'utf8');
 const ui = read('public/js/ui.js');
 const messageRenderer = ui.slice(ui.indexOf('function createMessageEl('), ui.indexOf('function sendButtonAction('));
+const scrollController = ui.slice(ui.indexOf('var _userScrolledUp = false;'), ui.indexOf('// ── Copy & Regen'));
 let browser;
 
-async function fixture({ count = 1000, virtual = true } = {}) {
-  const page = await browser.newPage({ viewport: { width: 1000, height: 800 } });
+async function fixture({ count = 1000, virtual = true, existingPage } = {}) {
+  const page = existingPage || await browser.newPage({ viewport: { width: 1000, height: 800 } });
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
   await page.route('**/*', route => route.abort());
@@ -24,7 +25,7 @@ async function fixture({ count = 1000, virtual = true } = {}) {
   await page.addScriptTag({ content: `
     var state = { currentId: null, model: 'test', activeProjectId: null, artifacts: [], conversations: [] };
     var _codePreviewRegistry = {}, _wfContentStore = {}, _convCwd = {};
-    var _promptHistIdx = -1, _promptHistDraft = '', _userScrolledUp = false;
+    var _promptHistIdx = -1, _promptHistDraft = '';
     function escHtml(s) { return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c]); }
     function dbg() {}
     function sanitizeWriteFileBlocks(value) { return value; }
@@ -41,12 +42,9 @@ async function fixture({ count = 1000, virtual = true } = {}) {
     function renderContextArchiveDivider() { return '<div class="msg-body">Archived context</div>'; }
     function showMessages() { document.getElementById('messages').style.display = 'block'; }
     function showEmpty() { document.getElementById('messages').style.display = 'none'; }
-    function forceScrollBottom() { _userScrolledUp = false; var el = document.getElementById('messages'); el.scrollTop = el.scrollHeight; }
-    function scrollBottom() { if (!_userScrolledUp) forceScrollBottom(); }
     var hljs = { getLanguage: () => true, highlight: value => ({value:escHtml(value)}) };
-    document.getElementById('messages').addEventListener('scroll', function() {
-      _userScrolledUp = this.scrollHeight - this.scrollTop - this.clientHeight > 80;
-    });
+    ${scrollController}
+    document.dispatchEvent(new Event('DOMContentLoaded'));
     ${messageRenderer}
   ` });
   for (const script of ['markdown', 'writefile', 'gen-ui', ...(virtual ? ['conversation-viewport'] : []), 'conversations', 'find-in-conv']) {
@@ -96,6 +94,63 @@ describe('conversation viewport lifecycle', () => {
     browser = await chromium.launch({ executablePath, headless: true });
   });
   afterAll(async () => { if (browser) await browser.close(); });
+
+  it.each(['chromium', ...(process.platform === 'darwin' ? ['electron'] : [])])(
+    'lets small upward wheel gestures escape the streaming bottom and keeps the reading position (%s)', async engine => {
+    const application = engine === 'electron' ? await _electron.launch({
+      args: [path.join(process.cwd(), 'tests/fixtures/conversation-viewport-electron.cjs')],
+    }) : null;
+    let page;
+    try {
+      const current = await fixture({ count: 300, existingPage: application ? await application.firstWindow() : undefined });
+      page = current.page;
+      await page.evaluate(() => {
+        const live = createMessageEl('ai');
+        live.id = 'scroll-live';
+        live.dataset.streamingLive = '1';
+        live.querySelector('.msg-body').textContent = 'Streaming reply';
+        getConvInner('one').appendChild(live);
+        forceScrollBottom();
+      });
+      await settle(page);
+      const bottom = await page.locator('#messages').evaluate(el => el.scrollTop);
+      await page.locator('#messages').hover();
+      await page.mouse.wheel(0, -12);
+      await page.waitForTimeout(100);
+      await settle(page);
+      const reading = await page.locator('#messages').evaluate(el => el.scrollTop);
+      expect(bottom - reading).toBeGreaterThan(6);
+      expect(await page.evaluate(() => {
+        faunaConversationViewport.savePosition('one');
+        forceScrollBottom();
+        return faunaConversationViewport.restorePosition('one');
+      })).toBe(true);
+      await settle(page);
+      expect(await page.locator('#messages').evaluate((el, top) => Math.abs(el.scrollTop - top), reading)).toBeLessThan(2);
+      for (let index = 0; index < 6; index++) {
+        await page.evaluate(() => {
+          document.querySelector('#scroll-live .msg-body').textContent += '\n\n' + 'More streamed text. '.repeat(15);
+          scrollBottom();
+          faunaConversationViewport.refresh();
+        });
+        await settle(page);
+      }
+      expect(await page.locator('#messages').evaluate((el, top) => Math.abs(el.scrollTop - top), reading)).toBeLessThan(2);
+      await page.mouse.wheel(0, 10000);
+      await page.waitForTimeout(100);
+      await settle(page);
+      await page.evaluate(() => {
+        document.querySelector('#scroll-live .msg-body').textContent += '\n\n' + 'Follow again. '.repeat(30);
+        scrollBottom();
+      });
+      await settle(page);
+      expect(await page.locator('#messages').evaluate(el => el.scrollHeight - el.scrollTop - el.clientHeight)).toBeLessThan(2);
+      expect(current.errors).toEqual([]);
+    } finally {
+      if (application) await application.close();
+      else if (page) await page.close();
+    }
+  }, 30000);
 
   it('bounds actual DOM and preview buffers while traversing 1,000 messages, compared with eager rendering', async () => {
     const { page, errors } = await fixture();
@@ -186,6 +241,60 @@ describe('conversation viewport lifecycle', () => {
       expect(await page.locator('[data-conv-messages]').count()).toBe(1);
       expect(errors).toEqual([]);
     } finally { await page.close(); }
+  }, 30000);
+
+  it.each(['chromium', ...(process.platform === 'darwin' ? ['electron'] : [])])(
+    'expands a compacted live response with Show full and restores its state (%s)', async engine => {
+    const application = engine === 'electron' ? await _electron.launch({
+      args: [path.join(process.cwd(), 'tests/fixtures/conversation-viewport-electron.cjs')],
+    }) : null;
+    let page;
+    try {
+      const current = await fixture({ count: 30, existingPage: application ? await application.firstWindow() : undefined });
+      page = current.page;
+      const source = Array.from({ length: 236 }, (_, index) =>
+        'Response line ' + index + ': ' + 'Full response text remains available. '.repeat(3)).join('\n\n');
+      await page.evaluate(content => {
+        const message = { role: 'assistant', content };
+        getConv('one').messages.push(message);
+        const row = createMessageEl('ai');
+        row.querySelector('.msg-body').innerHTML = renderMarkdown(content);
+        getConvInner('one').appendChild(row);
+        extractAndRenderGenUI(content, row, true);
+        wrapInActivityDetails(row);
+        compactProcessClusters(row);
+        compactLongAssistantMessage(row, content);
+        trackConversationMessageDOM('one', message, row);
+        forceScrollBottom();
+      }, source);
+      await settle(page);
+      expect(await page.locator('.long-response-content').isVisible()).toBe(false);
+      expect(await page.locator('.long-response-details').evaluate(disclosure => disclosure.getBoundingClientRect().height)).toBeLessThan(100);
+      await page.locator('.long-response-action').click();
+      await settle(page);
+      expect(await page.locator('.long-response-details').getAttribute('data-expanded')).toBe('1');
+      expect(await page.locator('.long-response-toggle').getAttribute('aria-expanded')).toBe('true');
+      expect(await page.locator('.long-response-content').isVisible()).toBe(true);
+      expect(await page.locator('.long-response-content').evaluate(content => content.getBoundingClientRect().height)).toBeGreaterThan(100);
+      expect(await page.locator('.long-response-content').textContent()).toContain('Response line 235:');
+      expect(await page.locator('.long-response-toggle').evaluate(button =>
+        button.getAttribute('aria-controls') === button.parentElement.querySelector('.long-response-content').id)).toBe(true);
+      await page.locator('.long-response-toggle').press('Space');
+      expect(await page.locator('.long-response-content').isVisible()).toBe(false);
+      await page.locator('.long-response-toggle').press('Enter');
+      expect(await page.locator('.long-response-content').isVisible()).toBe(true);
+      await page.evaluate(() => loadConversation('two'));
+      await settle(page);
+      expect(await page.locator('[data-conv-messages="one"]').count()).toBe(0);
+      await page.evaluate(() => loadConversation('one'));
+      await settle(page);
+      expect(await page.locator('.long-response-toggle').getAttribute('aria-expanded')).toBe('true');
+      expect(await page.locator('.long-response-content').isVisible()).toBe(true);
+      expect(current.errors).toEqual([]);
+    } finally {
+      if (page) await page.close();
+      if (application) await application.close();
+    }
   }, 30000);
 
   it('does not relayout conversation history for composer keystrokes, but releases cleared message selections', async () => {

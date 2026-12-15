@@ -1,5 +1,28 @@
 import { describe, it, expect } from 'vitest';
-import { compressToolOutput } from '../server/lib/compress-tool-output.js';
+import { compressToolOutput, toolOutputBudget } from '../server/lib/compress-tool-output.js';
+
+describe('tool-aware output budgets', () => {
+  it('keeps curated source and control-plane results whole rather than sampling their contracts', () => {
+    const source = JSON.stringify({ results: [{ source: 'source-code\n'.repeat(6000) }] });
+    for (const name of ['fauna_definition', 'fauna_references', 'fauna_diagnostics', 'fauna_plan']) {
+      expect(compressToolOutput(source, toolOutputBudget(name, source)).text).toBe(source);
+    }
+    for (const result of [{ paused: true, action: { prompt: 'Choose', detail: 'x'.repeat(60000) } },
+      { ok: false, error: 'failed', details: 'x'.repeat(60000) }, { isError: true, content: 'x'.repeat(60000) }]) {
+      const raw = JSON.stringify(result);
+      expect(compressToolOutput(raw, toolOutputBudget('custom_mcp_tool', raw)).text).toBe(raw);
+    }
+    expect(compressToolOutput(source, toolOutputBudget('bulk_log', source)).modified).toBe(true);
+  });
+
+  it('offloads oversized structured contracts without producing fake sampled JSON', () => {
+    const raw = JSON.stringify({ ok: false, error: 'failure', details: 'x'.repeat(150000) });
+    const output = compressToolOutput(raw, toolOutputBudget('custom_mcp_tool', raw));
+    expect(output.strategy).toBe('structured_offload');
+    expect(output.original).toBe(raw);
+    expect(output.text).toContain('no sampled structure');
+  });
+});
 
 describe('compressToolOutput', () => {
   it('passes through output under the cap byte-identical', () => {

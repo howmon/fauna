@@ -35,6 +35,7 @@ describe('isFreeTool', () => {
     expect(isFreeTool('fauna_file_search')).toBe(true);
     expect(isFreeTool('fauna_semantic_search')).toBe(true);
     expect(isFreeTool('fauna_context_search')).toBe(true);
+    expect(isFreeTool('fauna_search_outputs')).toBe(true);
     expect(isFreeTool('fauna_read_file')).toBe(true);
     expect(isFreeTool('fauna_route_engineering_flow')).toBe(true);
     expect(isFreeTool('fauna_evaluate_worktree_parallelism')).toBe(true);

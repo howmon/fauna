@@ -90,6 +90,7 @@ const FREE_TOOLS = new Set([
   'fauna_ui_tree',
   'fauna_doctor',
   'fauna_retrieve_output',
+  'fauna_search_outputs',
   // Catalogue lookups
   'fauna_list_voices',
   'fauna_video_list',

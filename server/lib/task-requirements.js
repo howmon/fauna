@@ -1,3 +1,5 @@
+import { isUserRequest } from './message-provenance.js';
+
 const MAX_REQUESTS = 8;
 const MAX_REQUEST_CHARS = 1000;
 const CONTINUATION = /^\s*(?:continue|proceed|go ahead|keep going|do it|fix|resolve|yes|ok|okay)[.! ]*$/i;
@@ -10,7 +12,7 @@ export function isImplementationIntent(text) {
 }
 
 function textOf(message) {
-  if (message?.role !== 'user') return '';
+  if (!isUserRequest(message)) return '';
   if (typeof message.content === 'string') return message.content.trim();
   if (!Array.isArray(message.content)) return '';
   return message.content.filter(part => part?.type === 'text' && typeof part.text === 'string')

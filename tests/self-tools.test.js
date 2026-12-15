@@ -140,7 +140,7 @@ describe('self-tools', () => {
       // Bumped to 116 after adding feedback-loop diagnosis recording.
       // Bumped to 117 after adding repository engineering-contract setup.
       // Bumped to 118 after adding worktree-parallel evaluation.
-      expect(SELF_TOOL_DEFS).toHaveLength(119);
+      expect(SELF_TOOL_DEFS).toHaveLength(120);
     });
 
     it('each tool has required OpenAI function format', () => {

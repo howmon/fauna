@@ -1,6 +1,7 @@
 import fs from 'node:fs';
+import path from 'node:path';
 import vm from 'node:vm';
-import { chromium } from 'playwright-core';
+import { chromium, _electron } from 'playwright-core';
 import { describe, expect, it, vi } from 'vitest';
 
 const source = fs.readFileSync(new URL('../public/js/projects.js', import.meta.url), 'utf8');
@@ -38,6 +39,97 @@ function setup() {
 }
 
 describe('Project Source Control UI', () => {
+  it.each(['chromium', ...(process.platform === 'darwin' ? ['electron'] : [])])(
+    'preserves changes-list and workspace scrolling during unchanged and in-flight status refreshes (%s)', async engine => {
+    const executablePath = [
+      '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+      '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+      '/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser',
+    ].find(file => fs.existsSync(file));
+    if (engine === 'chromium' && !executablePath) throw new Error('Chrome/Edge is required to verify Source Control scrolling.');
+    const application = engine === 'electron' ? await _electron.launch({
+      args: [path.join(process.cwd(), 'tests/fixtures/conversation-viewport-electron.cjs')],
+    }) : await chromium.launch({ executablePath, headless: true });
+    try {
+      const page = engine === 'electron' ? await application.firstWindow() : await application.newPage();
+      const errors = [];
+      page.on('pageerror', error => errors.push(error.message));
+      await page.route('**/*', route => route.abort());
+      await page.setContent('<main id="workspace-host"></main>');
+      await page.addStyleTag({ content: fs.readFileSync(new URL('../public/css/styles.css', import.meta.url), 'utf8') +
+        '\nbody{display:block}#workspace-host{height:400px;overflow:auto}' });
+      const item = target();
+      item.status.files = Array.from({ length: 100 }, (_, index) => ({
+        path: 'src/file-' + index + '.js', unstaged: true, indexStatus: ' ', workStatus: 'M',
+      }));
+      item.status.dirty = item.status.files.length;
+      await page.evaluate(target => {
+        window.state = { projects: [{ id: 'p' }], activeProjectId: 'p', projectHubTab: 'git' };
+        window.fixtureTarget = target;
+        window.fetch = async url => {
+          if (url.endsWith('/github') && window.holdRefresh) {
+            await new Promise(resolve => window.finishRefresh = resolve);
+          }
+          const result = url.endsWith('/history')
+            ? { recent: [], incoming: [], outgoing: [], limit: 20 }
+            : { targets: [window.fixtureTarget], orphans: [] };
+          return new Response(JSON.stringify(result), { headers: { 'Content-Type': 'application/json' } });
+        };
+      }, item);
+      await page.addScriptTag({ content: source });
+      await page.evaluate(() => {
+        _ensureGitStream = () => {};
+        _ensureGitHubSectionPolling = () => {};
+        _ghHistoryOpen['p|__root|settings'] = true;
+        document.getElementById('workspace-host').innerHTML = _renderGitHubSection({ id: 'p' }, true);
+      });
+      await page.waitForFunction(() => _ghTargetsCache.p && !_ghRefreshing.p);
+      await page.locator('.gh-files-list').hover();
+      await page.mouse.wheel(0, 400);
+      await page.waitForTimeout(100);
+      const reading = await page.locator('.gh-files-list').evaluate(list => {
+        window.previousList = list;
+        return list.scrollTop;
+      });
+      expect(reading).toBeGreaterThan(100);
+      await page.evaluate(() => _refreshGitHubSection('p'));
+      expect(await page.locator('.gh-files-list').evaluate(list => list.scrollTop)).toBeCloseTo(reading, 0);
+      expect(await page.locator('.gh-files-list').evaluate(list => list === window.previousList)).toBe(true);
+
+      await page.evaluate(() => {
+        window.holdRefresh = true;
+        fixtureTarget.status.files.push({ path: 'new-file.js', untracked: true, indexStatus: '?', workStatus: '?' });
+        fixtureTarget.status.dirty++;
+        window.pendingRefresh = _refreshGitHubSection('p');
+      });
+      await page.mouse.wheel(0, 250);
+      await page.waitForTimeout(100);
+      const latestReading = await page.locator('.gh-files-list').evaluate(list => list.scrollTop);
+      expect(latestReading).toBeGreaterThan(reading);
+      const workspaceTop = await page.locator('#workspace-host').evaluate(host => {
+        host.scrollTop = 90;
+        return host.scrollTop;
+      });
+      expect(workspaceTop).toBeGreaterThan(0);
+      await page.evaluate(async () => {
+        window.holdRefresh = false;
+        window.finishRefresh();
+        await window.pendingRefresh;
+      });
+      expect(await page.locator('.gh-files-list').evaluate(list => list.scrollTop)).toBeCloseTo(latestReading, 0);
+      expect(await page.locator('#workspace-host').evaluate(host => host.scrollTop)).toBeCloseTo(workspaceTop, 0);
+      expect(await page.getByRole('button', { name: 'new-file.js', exact: true }).count()).toBe(1);
+      await page.evaluate(async () => {
+        fixtureTarget.status.files = fixtureTarget.status.files.slice(0, 2);
+        fixtureTarget.status.dirty = 2;
+        await _refreshGitHubSection('p');
+      });
+      expect(await page.locator('.gh-files-list').evaluate(list => list.scrollTop)).toBe(0);
+      expect(await page.locator('.gh-file-row').count()).toBe(2);
+      expect(errors).toEqual([]);
+    } finally { await application.close(); }
+  }, 30000);
+
   it('switches one repository workspace at a time without mixing drafts or making Git requests', () => {
     const { context, body } = setup();
     const first = target(), second = { ...target(), sourceId: 'other', cwd: '/fixture/other', label: 'Other checkout' };

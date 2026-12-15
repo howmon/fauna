@@ -334,6 +334,7 @@ function sidebar() {
     state: { activeProjectId: 'p', projSidebarPanelOpen: true },
     document: { getElementById: id => id === 'proj-sp-project-body' ? body : id === 'proj-sp-factory' ? entry : null },
     window: { openProjHubInline: vi.fn() }, AbortController, console: { warn: vi.fn() },
+    _getProjectTaskMetrics: () => null, _projEsc: value => String(value),
     fetch: vi.fn(async () => ({ ok: true, json: async () => ({ enabled: true }) })),
   };
   vm.createContext(context);
