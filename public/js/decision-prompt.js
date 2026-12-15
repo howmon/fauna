@@ -65,6 +65,19 @@ function renderDecisionPrompt(action, conv) {
   var heading = _decisionPromptEl('div', 'decision-prompt-title', decision.title);
   heading.id = titleId;
   header.appendChild(heading);
+  if (action.kind === 'mcp-auth' && action.serverId) {
+    var signIn = _decisionPromptEl('button', 'decision-prompt-button secondary', 'Sign in again');
+    signIn.type = 'button';
+    signIn.addEventListener('click', async function() {
+      signIn.disabled = true;
+      try {
+        await mcpMgr.signIn(action.serverId);
+      } finally {
+        signIn.disabled = false;
+      }
+    });
+    header.appendChild(signIn);
+  }
   var dismiss = _decisionPromptEl('button', 'decision-prompt-dismiss');
   dismiss.type = 'button';
   dismiss.title = 'Dismiss';
@@ -191,6 +204,10 @@ function renderDecisionPrompt(action, conv) {
     hideDecisionPrompt();
     var input = document.getElementById('msg-input');
     if (!input) return;
+    if (action.kind === 'model-selection' && option && option.modelPolicy && option.modelPolicy.model) {
+      conv._pendingModelPolicy = option.modelPolicy;
+      if (typeof onModelChange === 'function') onModelChange(option.modelPolicy.model);
+    }
     input.value = response;
     if (typeof resizeTextarea === 'function') resizeTextarea(input);
     if (typeof sendMessage === 'function') sendMessage();

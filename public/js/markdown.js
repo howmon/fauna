@@ -1,8 +1,78 @@
 // ── Markdown setup ────────────────────────────────────────────────────────
 
+function localMarkdownFilePath(href) {
+  if (typeof href !== 'string') return null;
+  var value = href.trim();
+  if (/^file:\/\//i.test(value)) {
+    try {
+      var fileUrl = new URL(value);
+      if (fileUrl.hostname && fileUrl.hostname !== 'localhost') return null;
+      value = fileUrl.pathname.replace(/^\/([A-Za-z]:\/)/, '$1');
+    } catch (_) {
+      return null;
+    }
+  } else {
+    if (!/^(?:\/(?!\/)|[A-Za-z]:[\\/])/.test(value)) return null;
+    if (/^\/(?:api|vendor|js|css|icons)(?:\/|$)/.test(value)) return null;
+    value = value.split('#')[0];
+  }
+  try {
+    return decodeURIComponent(value.replace(/:\d+(?::\d+)?$/, ''));
+  } catch (_) {
+    return null;
+  }
+}
+
+function openMarkdownFileLink(event) {
+  if (event.defaultPrevented || (event.type === 'auxclick' && event.button !== 1)) return;
+  var link = event.target.closest && event.target.closest('a[data-local-file-path]');
+  if (!link) return;
+  event.preventDefault();
+  previewFilePath(link.getAttribute('data-local-file-path'));
+}
+document.addEventListener('click', openMarkdownFileLink);
+document.addEventListener('auxclick', openMarkdownFileLink);
+
+function releaseMarkdownResources(root) {
+  function release(kind, id) {
+    if (kind === 'code-id' && typeof _codePreviewRegistry !== 'undefined') delete _codePreviewRegistry[id];
+    if (kind === 'wf-id' && typeof _wfContentStore !== 'undefined') delete _wfContentStore[id];
+  }
+  if (typeof root === 'string') {
+    for (var match of root.matchAll(/data-(code-id|wf-id)="([^"]+)"/g)) release(match[1], match[2]);
+    return;
+  }
+  var nodes = Array.from(root.querySelectorAll('[data-code-id], [data-wf-id]'));
+  if (root.matches && root.matches('[data-code-id], [data-wf-id]')) nodes.push(root);
+  nodes.forEach(function(node) {
+    if (node.dataset.codeId) release('code-id', node.dataset.codeId);
+    if (node.dataset.wfId) release('wf-id', node.dataset.wfId);
+  });
+}
+
+if (typeof MutationObserver !== 'undefined' && document.body) {
+  new MutationObserver(function(records) {
+    records.forEach(function(record) {
+      record.removedNodes.forEach(function(node) {
+        if (node.nodeType === 1 && !node.isConnected) releaseMarkdownResources(node);
+      });
+    });
+  }).observe(document.body, { childList: true, subtree: true });
+}
+
 marked.setOptions({ gfm: true, breaks: true });
 marked.use({
   renderer: {
+    link(token, title, text) {
+      var href = typeof token === 'string' ? token : token.href;
+      var filePath = localMarkdownFilePath(href);
+      if (!filePath) return false;
+      var label = typeof token === 'string' ? text : this.parser.parseInline(token.tokens);
+      var linkTitle = typeof token === 'string' ? title : token.title;
+      return '<a href="#" data-local-file-path="' + escHtml(filePath) + '"' +
+        (linkTitle ? ' title="' + escHtml(linkTitle) + '"' : '') + '>' + label + '</a>';
+    },
+
     code(token, infostring, escaped) {
       // marked.js has TWO calling conventions depending on version:
       //   Old (v4-): code(codeText:string, infostring:string, escaped:bool)
@@ -136,7 +206,7 @@ marked.use({
       if (PREVIEWABLE[lang]) {
         var codeId = 'cprev-' + Date.now() + '-' + Math.random().toString(36).slice(2,6);
         _codePreviewRegistry[codeId] = rawText;
-        previewBtn = '<button class="code-preview" onclick="previewCodeBlock(\'' + codeId + '\',\'' + lang + '\')" title="Preview in artifact pane"><i class="ti ti-eye"></i> Preview</button>';
+        previewBtn = '<button class="code-preview" data-code-id="' + codeId + '" onclick="previewCodeBlock(\'' + codeId + '\',\'' + lang + '\')" title="Preview in artifact pane"><i class="ti ti-eye"></i> Preview</button>';
       }
 
       return '<pre data-lang="' + lang + '"><div class="code-header"><span>' + lang + '</span>' +

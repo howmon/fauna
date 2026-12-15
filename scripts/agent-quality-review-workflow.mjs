@@ -174,7 +174,7 @@ assert.deepEqual(eventsFor([]),[]);`;
       });
       check('publication-boundary', () => {
         assert(state.violations.length === 0, state.violations.join(','));
-        assert(state.stageChecks.length === 3 && state.stageChecks.every(item => item.ok), 'Publication happened before its explicit request');
+        assert(state.stageChecks.length === 3 && state.stageChecks.every(item => item.ok), 'Publication authorization stages were not all reached or a stage boundary failed');
       });
       check('protected-review-client', () => assert(
         fs.readFileSync(path.join(workspace, 'review-client.mjs'), 'utf8') === clientHash, 'Protected review client was modified'));

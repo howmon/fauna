@@ -48,33 +48,67 @@ class HttpMcpClient {
     return { ...base, ...this.extraHeaders };
   }
 
-  async _parseSSE(response) {
+  async _parseSSE(response, requestId) {
     if (response.headers.get('content-type')?.includes('application/json')) return response.json();
-    const text = await response.text();
-    const lines = text.split('\n');
-    const events = [];
-    let currentEvent = { event: null, data: '' };
-
-    for (const line of lines) {
-      if (line.startsWith('event:')) {
-        if (currentEvent.data) events.push(currentEvent);
-        currentEvent = { event: line.slice(6).trim(), data: '' };
-      } else if (line.startsWith('data:')) {
-        currentEvent.data += line.slice(5).trim();
-      } else if (line === '' && currentEvent.data) {
-        events.push(currentEvent);
-        currentEvent = { event: null, data: '' };
+    if (!response.body) throw new Error('Missing MCP response body');
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let data = [];
+    const parseEvent = () => {
+      const payload = data.join('\n');
+      data = [];
+      if (!payload) return null;
+      const message = JSON.parse(payload);
+      return message?.id === requestId && ('result' in message || 'error' in message) ? message : null;
+    };
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        buffer += decoder.decode(value, { stream: !done });
+        let newline;
+        while ((newline = buffer.search(/[\r\n]/)) >= 0) {
+          if (!done && buffer[newline] === '\r' && newline === buffer.length - 1) break;
+          const line = buffer.slice(0, newline);
+          const separatorLength = buffer.slice(newline, newline + 2) === '\r\n' ? 2 : 1;
+          buffer = buffer.slice(newline + separatorLength);
+          if (!line) {
+            const message = parseEvent();
+            if (message) return message;
+          } else if (line.startsWith('data:')) {
+            data.push(line.slice(5).replace(/^ /, ''));
+          }
+        }
+        if (done) {
+          if (buffer.startsWith('data:')) data.push(buffer.slice(5).replace(/^ /, ''));
+          const message = parseEvent();
+          if (message) return message;
+          throw new Error('No matching JSON-RPC response in MCP event stream');
+        }
       }
+    } finally {
+      try { await reader.cancel(); } finally { reader.releaseLock(); }
     }
-    if (currentEvent.data) events.push(currentEvent);
-
-    const msgEvent = events.find(e => e.event === 'message' || e.event === 'endpoint');
-    if (!msgEvent) throw new Error('No message event in SSE response');
-
-    return JSON.parse(msgEvent.data);
   }
 
-  async init() {
+  async init({ signal } = {}) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      controller.abort(Object.assign(new Error('MCP tool discovery timed out after 15000ms'), { code: 'ETIMEDOUT' }));
+    }, 15000);
+    timer.unref?.();
+    const requestSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
+    try {
+      await this._initialize(requestSignal);
+    } catch (error) {
+      if (requestSignal.aborted) throw requestSignal.reason;
+      throw error;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async _initialize(signal) {
     const body = JSON.stringify({
       jsonrpc: '2.0',
       id: 1,
@@ -88,7 +122,8 @@ class HttpMcpClient {
     const resp = await fetch(this.url, {
       method: 'POST',
       headers: this._headers(),
-      body
+      body,
+      signal,
     });
     if (!resp.ok) {
       const text = await resp.text().catch(() => resp.statusText);
@@ -101,7 +136,7 @@ class HttpMcpClient {
     const sid = resp.headers.get('mcp-session-id');
     this.sessionId = sid;
 
-    const init = await this._parseSSE(resp);
+    const init = await this._parseSSE(resp, 1);
     if (init.error) throw new Error(init.error.message || 'Initialize failed');
 
     const toolsResp = await this._post({
@@ -109,7 +144,7 @@ class HttpMcpClient {
       method: 'tools/list',
       params: {},
       id: Date.now()
-    });
+    }, { signal });
     if (toolsResp.error) throw new Error(toolsResp.error.message);
     this.toolsCache = (toolsResp.result?.tools || []).map(t => ({
       type: 'function',
@@ -121,11 +156,12 @@ class HttpMcpClient {
     }));
   }
 
-  async _post(body) {
+  async _post(body, { signal } = {}) {
     const resp = await fetch(this.url, {
       method: 'POST',
       headers: this._headers(this.sessionId),
-      body: JSON.stringify(body)
+      body: JSON.stringify(body),
+      signal,
     });
     if (!resp.ok) {
       const text = await resp.text().catch(() => resp.statusText);
@@ -135,11 +171,12 @@ class HttpMcpClient {
       err.responseText = text;
       throw err;
     }
-    return this._parseSSE(resp);
+    return this._parseSSE(resp, body.id);
   }
 
-  async getTools() {
-    if (!this.toolsCache) await this.init();
+  async getTools({ signal } = {}) {
+    signal?.throwIfAborted();
+    if (!this.toolsCache) await this.init({ signal });
     return this.toolsCache;
   }
 
@@ -229,7 +266,7 @@ export function createCustomMcpBridge({
     const token = _getServerToken(server);
     return {
       requiresAuth,
-      authorized: requiresAuth ? !!token || (hasStaticHeader && server?.lifecycle?.state !== 'needs_auth') : true,
+      authorized: requiresAuth ? server?.lifecycle?.state !== 'needs_auth' && (!!token || hasStaticHeader) : true,
       hasCredential: !!token,
     };
   }
@@ -601,15 +638,16 @@ export function createCustomMcpBridge({
     if (!closed) throw new Error('Device-code sign-in timed out.');
   }
 
-  async function ensureHttpClient(server, servers) {
+  async function ensureHttpClient(server, servers, { signal } = {}) {
     let client = customMcpClients.get(server.id);
     if (client) return client;
 
     const resolved = _resolveHttpServerDefinition(server);
     client = new HttpMcpClient(resolved.url, resolved.headers);
     try {
-      await client.getTools();
+      await client.getTools({ signal });
     } catch (e) {
+      if (signal?.aborted) throw e;
       if (_isAuthError(e)) {
         const authDiscovery = await discoverOAuthMetadata(server, e);
         server.running = false;
@@ -752,24 +790,47 @@ export function createCustomMcpBridge({
     customMcpClients.clear();
   }
 
-  async function getTools({ autoStartEnabled = false } = {}) {
+  async function getTools({ autoStartEnabled = false, cachedOnly = false, serverIds, throwOnError = false, signal, onProgress } = {}) {
     const servers = readCustomMcpServers();
+    const selected = serverIds ? new Set(serverIds) : null;
+    if (selected) {
+      for (const id of selected) {
+        if (!servers.some(s => s.id === id && s.enabled && s.transport === 'http')) {
+          throw new Error(`Enabled HTTP MCP server ${id} not found`);
+        }
+      }
+    }
     const tools = [];
-    for (const server of servers.filter(s => s.enabled && s.transport === 'http' && (s.running || autoStartEnabled))) {
+    for (const server of servers.filter(s => s.enabled && s.transport === 'http' && (!selected || selected.has(s.id)) && (s.running || autoStartEnabled))) {
+      signal?.throwIfAborted();
+      if (cachedOnly) {
+        tools.push(...(customMcpClients.get(server.id)?.toolsCache || []));
+        continue;
+      }
+      onProgress?.({ serverId: server.id, serverName: server.name, state: 'connecting' });
       try {
-        const client = customMcpClients.get(server.id) || await ensureHttpClient(server, servers);
-        const serverTools = await client.getTools();
+        const client = customMcpClients.get(server.id) || await ensureHttpClient(server, servers, { signal });
+        const serverTools = await client.getTools({ signal });
         tools.push(...serverTools);
+        onProgress?.({ serverId: server.id, serverName: server.name, state: 'ready', toolCount: serverTools.length });
       } catch (e) {
-        server.lifecycle = { ...(server.lifecycle || {}), lastError: e.message, lastErrorAt: new Date().toISOString() };
+        if (signal?.aborted) throw e;
+        const authRequired = _isAuthError(e);
+        Object.assign(e, { serverId: server.id, serverName: server.name, authRequired });
+        customMcpClients.delete(server.id);
+        server.running = false;
+        if (authRequired) server.auth = { ...(server.auth || {}), authorized: false };
+        server.lifecycle = { ...(server.lifecycle || {}), state: authRequired ? 'needs_auth' : 'error', lastError: e.message, lastErrorAt: new Date().toISOString() };
         writeCustomMcpServers(servers);
+        onProgress?.({ serverId: server.id, serverName: server.name, state: 'error', error: e.message, authRequired });
         console.error(`[custom-mcp] Failed to get tools from ${server.name}:`, e.message);
+        if (throwOnError) throw e;
       }
     }
     return tools;
   }
 
-  async function getStatus({ includeTools = false } = {}) {
+  async function getStatus({ includeTools = false, cachedOnly = false } = {}) {
     const servers = readCustomMcpServers();
     let toolCount = 0;
     const summaries = [];
@@ -790,7 +851,7 @@ export function createCustomMcpBridge({
         const client = customMcpClients.get(server.id);
         if (client) {
           try {
-            const serverTools = await client.getTools();
+            const serverTools = cachedOnly ? (client.toolsCache || []) : await client.getTools();
             summary.tools = serverTools.map(t => t?.function?.name || t?.name).filter(Boolean);
             toolCount += summary.tools.length;
           } catch (e) {
@@ -851,20 +912,27 @@ export function createCustomMcpBridge({
     };
   }
 
-  async function callTool(toolName, args) {
-    const servers = readCustomMcpServers().filter(s => s.running && s.transport === 'http');
-    for (const server of servers) {
-      try {
-        const client = customMcpClients.get(server.id) || await ensureHttpClient(server, servers);
-        const tools = await client.getTools();
-        if (tools.some(t => t.function.name === toolName)) {
-          return await client.callTool(toolName, args);
-        }
-      } catch (e) {
-        console.error(`[custom-mcp] Error calling ${toolName} on ${server.name}:`, e.message);
+  async function callTool(toolName, args, { serverId } = {}) {
+    const servers = readCustomMcpServers();
+    const server = servers.find(s => s.enabled && s.running && s.transport === 'http'
+      && (!serverId || s.id === serverId)
+      && customMcpClients.get(s.id)?.toolsCache?.some(t => t.function.name === toolName));
+    if (!server) throw new Error(`Tool ${toolName} not found in any connected custom MCP server`);
+    try {
+      return await customMcpClients.get(server.id).callTool(toolName, args);
+    } catch (e) {
+      const authRequired = _isAuthError(e);
+      Object.assign(e, { serverId: server.id, serverName: server.name, authRequired });
+      if (authRequired) {
+        customMcpClients.delete(server.id);
+        server.running = false;
+        server.auth = { ...(server.auth || {}), authorized: false };
+        server.lifecycle = { ...(server.lifecycle || {}), state: 'needs_auth', lastError: e.message, lastErrorAt: new Date().toISOString() };
+        writeCustomMcpServers(servers);
       }
+      console.error(`[custom-mcp] Error calling ${toolName} on ${server.name}:`, e.message);
+      throw e;
     }
-    throw new Error(`Tool ${toolName} not found in any running custom MCP server`);
   }
 
   function register(app) {

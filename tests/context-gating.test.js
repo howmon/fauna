@@ -20,6 +20,16 @@ it('keeps editing tools for the exact compacted dropdown implementation request'
   expect(withUserText('Finish the model dropdown implementation').code).toBe(true);
 });
 
+it('keeps requirement/checklist tools for review fixes without enabling unrelated project creation', async () => {
+  const { filterToolSchemas } = await import('../server/prompts/context-gating.js');
+  const tools = ['fauna_plan', 'fauna_substep', 'fauna_create_project', 'fauna_shell_exec']
+    .map(name => ({ type: 'function', function: { name } }));
+  const names = filterToolSchemas(tools, withUserText('Fix all active library.mjs review feedback and verify it.'))
+    .map(tool => tool.function.name);
+  expect(names).toEqual(['fauna_plan', 'fauna_substep', 'fauna_shell_exec']);
+  expect(filterToolSchemas(tools, withUserText('What is the weather?'))).toEqual([]);
+});
+
 describe('frontend quality routing', () => {
   it.each([
     'Design a web app for booking music lessons.',

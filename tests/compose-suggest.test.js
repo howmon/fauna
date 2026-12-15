@@ -1,4 +1,6 @@
-import { describe, it, expect } from 'vitest';
+import fs from 'node:fs';
+import vm from 'node:vm';
+import { afterEach, describe, it, expect, vi } from 'vitest';
 import { sanitizeSuggestion } from '../server/routes/compose-suggest.js';
 
 describe('sanitizeSuggestion', () => {
@@ -37,5 +39,40 @@ describe('sanitizeSuggestion', () => {
 
   it('removes carriage returns', () => {
     expect(sanitizeSuggestion('done\r', 'all ')).toBe('done');
+  });
+});
+
+describe('composer suggestion request budget', () => {
+  afterEach(() => vi.useRealTimers());
+
+  it('sends bounded recent context without scanning old message bodies', async () => {
+    vi.useFakeTimers();
+    const draft = 'Draft '.repeat(1000);
+    const input = { value: draft, selectionStart: draft.length, selectionEnd: draft.length };
+    const oldContent = vi.fn(() => 'Old message');
+    const messages = Array.from({ length: 1000 }, () => ({
+      role: 'assistant', get content() { return oldContent(); },
+    }));
+    messages.push(
+      ...['user', 'assistant', 'user', 'assistant'].map(role => ({ role, content: 'Recent context '.repeat(10000) })),
+      { role: 'system', content: 'Not suggestion context' },
+      { role: 'assistant', content: '   ' },
+    );
+    const request = vi.fn().mockResolvedValue({ json: async () => ({ suggestion: '' }) });
+    const context = {
+      window: {}, document: { getElementById: id => id === 'msg-input' ? input : null },
+      localStorage: { getItem: () => null }, state: { currentId: 'one' },
+      getConv: () => ({ messages }), fetch: request, AbortController, setTimeout, clearTimeout, Date,
+    };
+    vm.runInNewContext(fs.readFileSync(new URL('../public/js/ai-autocomplete.js', import.meta.url), 'utf8'), context);
+    context.window.aiAutocompleteOnInput();
+    await vi.advanceTimersByTimeAsync(500);
+    expect(request).toHaveBeenCalledOnce();
+    const body = JSON.parse(request.mock.calls[0][1].body);
+    expect(body.text).toBe(draft.slice(-2000));
+    expect(body.context.map(message => message.role)).toEqual(['user', 'assistant', 'user', 'assistant']);
+    expect(body.context.every(message => message.content.length <= 600)).toBe(true);
+    expect(request.mock.calls[0][1].body.length).toBeLessThan(5000);
+    expect(oldContent).not.toHaveBeenCalled();
   });
 });

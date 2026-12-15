@@ -1665,7 +1665,7 @@ async function streamResponse(conv) {
     _toolStatusEl.innerHTML = html;
   }
 
-  function _showInlineNotice(message) {
+  function _showInlineNotice(message, action) {
     if (!message || !bodyEl) return;
     _ensureLiveMessageAttached();
     var notice = bodyEl.querySelector('.stream-inline-notice');
@@ -1679,6 +1679,23 @@ async function streamResponse(conv) {
     }
     var text = notice.querySelector('span');
     if (text) text.textContent = message;
+    var previousAction = notice.querySelector('.stream-inline-notice-action');
+    if (previousAction) previousAction.remove();
+    if (action && action.kind === 'mcp-sign-in' && typeof action.serverId === 'string') {
+      var signIn = document.createElement('button');
+      signIn.type = 'button';
+      signIn.className = 'stream-inline-notice-action decision-prompt-button secondary';
+      signIn.textContent = 'Sign in again';
+      signIn.onclick = async function() {
+        signIn.disabled = true;
+        try {
+          await mcpMgr.signIn(action.serverId);
+        } finally {
+          signIn.disabled = false;
+        }
+      };
+      notice.insertBefore(signIn, notice.querySelector('.stream-inline-notice-close'));
+    }
     scrollBottom();
   }
 
@@ -1700,8 +1717,6 @@ async function streamResponse(conv) {
         var renderStart = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
         var liveBuffer = typeof redactWriteFileBlocksForStreaming === 'function' ? redactWriteFileBlocksForStreaming(buffer) : buffer;
         var rendered = (typeof renderStreamingActivity === 'function' ? renderStreamingActivity : renderStreamingCOT)(liveBuffer);
-        var renderEnd = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
-        _lastLiveRenderMs = renderEnd - renderStart;
         var visibleChanged = rendered !== _lastLiveRenderHtml;
         if (rendered && rendered.trim()) {
           if (visibleChanged) {
@@ -1711,6 +1726,8 @@ async function streamResponse(conv) {
         } else {
           _ensureStreamingStatus('Fauna is working…');
         }
+        var renderEnd = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+        _lastLiveRenderMs = renderEnd - renderStart;
         var now = Date.now();
         var renderMs = renderEnd - renderStart;
         if (visibleChanged || renderMs > 25 || now - _lastRenderTraceAt > 5000) {
@@ -1721,7 +1738,7 @@ async function streamResponse(conv) {
       } else {
         _ensureStreamingStatus('Fauna is working…');
       }
-    });
+    }, renderDelay);
   }
 
   function _updateReasoningPanel(durationSeconds, completed, keepActivityRunning) {
@@ -1982,20 +1999,6 @@ async function streamResponse(conv) {
     if (conv && conv.config && typeof conv.config.autonomousMode === 'boolean') {
       chatBody.autonomousMode = conv.config.autonomousMode;
     }
-    // If the selected model is a Local model, echo provider info so the
-    // server routes the request to the configured OpenAI-compatible endpoint
-    // instead of Copilot. Lookup is by id in the picker-model list.
-    if (typeof allModels !== 'undefined') {
-      var _selectedModel = allModels.find(function(m) { return m.id === state.model; });
-      if (_selectedModel && _selectedModel.local) {
-        chatBody.llm = {
-          providerId: _selectedModel.providerId,
-          baseURL:    _selectedModel.baseURL,
-          apiKey:     _selectedModel.apiKey,
-          model:      _selectedModel.id,
-        };
-      }
-    }
     if (typeof isAgentActive === 'function' && isAgentActive()) {
       chatBody.agentName = getActiveAgentName();
       chatBody.agentPermissions = getActiveAgentPermissions();
@@ -2007,19 +2010,6 @@ async function streamResponse(conv) {
         }
       }
     }
-    conv.lastRequestSnapshot = {
-      capturedAt: Date.now(),
-      model: chatBody.model,
-      agentName: chatBody.agentName || null,
-      thinkingBudget: chatBody.thinkingBudget,
-      maxContextTurns: chatBody.maxContextTurns,
-      autonomousMode: typeof chatBody.autonomousMode === 'boolean' ? chatBody.autonomousMode : null,
-      useFigmaMCP: !!chatBody.useFigmaMCP,
-      usePlaywrightMCP: !!chatBody.usePlaywrightMCP,
-      enableDynamicWidgets: !!chatBody.enableDynamicWidgets,
-      autoCompact: chatBody.autoCompact !== false,
-      systemPromptChars: typeof systemPrompt === 'string' ? systemPrompt.length : 0,
-    };
     var _latestUserWithPolicy = null;
     for (var _tp = conv.messages.length - 1; _tp >= 0; _tp--) {
       if (conv.messages[_tp] && conv.messages[_tp].role === 'user') { _latestUserWithPolicy = conv.messages[_tp]; break; }
@@ -2047,6 +2037,32 @@ async function streamResponse(conv) {
       var enabledCtxIds = Object.keys(state.projectContextEnabled || {}).filter(function(k) { return state.projectContextEnabled[k]; });
       if (enabledCtxIds.length) chatBody.projectContextIds = enabledCtxIds;
     }
+
+    // Resolve the provider and snapshot after all agent/prompt/user overrides.
+    if (typeof allModels !== 'undefined') {
+      var _selectedModel = allModels.find(function(m) { return m.id === chatBody.model; });
+      if (_selectedModel && _selectedModel.local) {
+        chatBody.llm = {
+          providerId: _selectedModel.providerId,
+          baseURL:    _selectedModel.baseURL,
+          apiKey:     _selectedModel.apiKey,
+          model:      _selectedModel.id,
+        };
+      }
+    }
+    conv.lastRequestSnapshot = {
+      capturedAt: Date.now(),
+      model: chatBody.model,
+      agentName: chatBody.agentName || null,
+      thinkingBudget: chatBody.thinkingBudget,
+      maxContextTurns: chatBody.maxContextTurns,
+      autonomousMode: typeof chatBody.autonomousMode === 'boolean' ? chatBody.autonomousMode : null,
+      useFigmaMCP: !!chatBody.useFigmaMCP,
+      usePlaywrightMCP: !!chatBody.usePlaywrightMCP,
+      enableDynamicWidgets: !!chatBody.enableDynamicWidgets,
+      autoCompact: chatBody.autoCompact !== false,
+      systemPromptChars: typeof systemPrompt === 'string' ? systemPrompt.length : 0,
+    };
 
     _armStreamWatchdog();
     var response = await fetch('/api/chat', {
@@ -2108,7 +2124,7 @@ async function streamResponse(conv) {
 
           if (evt.type === 'content')   { _clearToolStatuses(); buffer += evt.content; _syncPublicReasoningSummary(); if (_hasVisibleAssistantStreamContent()) _finalizeReasoningPhase(); tokenCount++; if (tokenCount === 1) dbg('first token received', 'ok'); if (tokenCount % 25 === 0) dbg('stream chunk: tokens=' + tokenCount + ' buffer=' + buffer.length + 'ch elapsed=' + (Date.now() - _streamStartedAt) + 'ms lastChunk=' + (evt.content || '').length + 'ch', 'info'); if (typeof processDesignStreamChunk === 'function') processDesignStreamChunk(evt.content, buffer); scheduleRender(); }
           if (evt.type === 'error')     { _stopReasoningTicker(); _clearToolStatuses(); dbg('SSE error: ' + evt.error, 'err'); buffer += '\n\nError: ' + evt.error; scheduleRender(); }
-          if (evt.type === 'notice')    { dbg('notice: ' + (evt.message || ''), 'warn'); _showInlineNotice(evt.message || ''); }
+          if (evt.type === 'notice')    { dbg('notice: ' + (evt.message || ''), 'warn'); _showInlineNotice(evt.message || '', evt.action); }
           if (evt.type === 'reasoning') {
             if (!_reasoning) _reasoning = { startedAt: Date.now() };
             if (evt.summary) _reasoningSummary += String(evt.summary);
@@ -2571,6 +2587,9 @@ async function streamResponse(conv) {
     conv.updatedAt = aiMsg.timestamp;
     conv._streaming = false;
     conv._abortController = null;
+    if (isActive() && conv._waitingForUserAction && typeof renderDecisionPrompt === 'function') {
+      renderDecisionPrompt(conv._waitingForUserAction, conv);
+    }
     if (_stalledByWatchdog) {
       var _stallRetries = Number(conv._stallAutoResumeCount || 0);
       var _MAX_STALL_RETRIES = 2;
@@ -2851,6 +2870,9 @@ async function streamResponse(conv) {
       if (typeof ensureAssistantBubbleNotEmpty === 'function') ensureAssistantBubbleNotEmpty(msgEl);
       delete conv._suppressShellAutoRunOnce;
     }
+    if (!conv._streaming) delete msgEl.dataset.streamingLive;
+    if (typeof trackConversationMessageDOM === 'function') trackConversationMessageDOM(convId, aiMsg, msgEl);
+    if (typeof releaseInactiveConversationDoms === 'function') releaseInactiveConversationDoms();
   }
 }
 
@@ -2925,14 +2947,17 @@ async function maybeCompressConversation(conv, opts) {
 
     // Show an indicator in the active conversation
     if (state.currentId === conv.id) {
-      var _inner = getConvInner(conv.id);
-      var indicator = _inner.querySelector('.conv-archive-divider');
-      if (!indicator) {
-        indicator = document.createElement('div');
-        indicator.className = 'msg system-msg conv-archive-divider';
-        _inner.appendChild(indicator);
+      if (window.faunaConversationViewport) syncConversationViewport(conv.id);
+      else {
+        var _inner = getConvInner(conv.id);
+        var indicator = _inner.querySelector('.conv-archive-divider');
+        if (!indicator) {
+          indicator = document.createElement('div');
+          indicator.className = 'msg system-msg conv-archive-divider';
+          _inner.appendChild(indicator);
+        }
+        indicator.innerHTML = renderContextArchiveDivider(conv);
       }
-      indicator.innerHTML = renderContextArchiveDivider(conv);
       if (typeof reconcileBusyState === 'function') reconcileBusyState();
     }
   } catch (e) {

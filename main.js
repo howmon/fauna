@@ -16,6 +16,7 @@ import { buildShellEnv } from './server/lib/shell-env.js';
 import { createSelfUpdater } from './lib/self-updater.js';
 import { buildV8SafetyRelaunchArgs, V8_SAFETY_MARKER, V8_SAFETY_MODE } from './lib/v8-runtime-guard.js';
 import { nativeHttpsFetch } from './server/copilot/native-https-fetch.js';
+import { classifyWindowNavigation, loadWindowWhenReady } from './lib/window-startup.js';
 
 process.noDeprecation = true;
 // Raise the libuv thread pool before first use. The default of 4 threads is
@@ -344,7 +345,9 @@ async function createWindow({ convId, projectId, bounds, blank, restored } = {})
       }
     } catch (_) {}
   }
+  writeRuntimeDiagnostic('window-create-started');
   const win = new BrowserWindow(winOpts);
+  writeRuntimeDiagnostic('window-created', { windowId: win.id });
 
   windows.add(win);
   mainWindow = win;
@@ -365,12 +368,6 @@ async function createWindow({ convId, projectId, bounds, blank, restored } = {})
   // falling back to the global last-active-project default in localStorage.
   if (restored)  params.set('restored', '1');
   const qs = params.toString();
-  win.loadURL(`http://localhost:${PORT}${qs ? '?' + qs : ''}`);
-
-  win.once('ready-to-show', () => {
-    win.show();
-    win.focus();
-  });
   // Capture renderer console messages to main-process stdout for debugging.
   win.webContents.on('console-message', (_e, level, message, line, source) => {
     if (level >= 2) { // 2=warn, 3=error
@@ -381,9 +378,6 @@ async function createWindow({ convId, projectId, bounds, blank, restored } = {})
   // Once the renderer has fully loaded, deliver any files that were opened via
   // a file association / dock drop / command line while no window was ready.
   win.webContents.once('did-finish-load', () => flushOpenFiles());
-  // Fallback: if ready-to-show is delayed (common on Windows), show after 4 s
-  setTimeout(() => { if (!win.isDestroyed() && !win.isVisible()) win.show(); }, 4000);
-
   // Open external links in the default browser, not in Electron.
   // Guard against about:blank / data: / empty URLs — those must never reach
   // shell.openExternal() or they open a blank system browser window.
@@ -393,10 +387,11 @@ async function createWindow({ convId, projectId, bounds, blank, restored } = {})
   });
 
   win.webContents.on('will-navigate', (e, url) => {
-    if (!url.startsWith(`http://localhost:${PORT}`)) {
-      e.preventDefault();
-      if (/^https?:\/\//i.test(url)) shell.openExternal(url);
-    }
+    const action = classifyWindowNavigation(url, PORT);
+    if (action === 'allow') return;
+    e.preventDefault();
+    if (action === 'external') shell.openExternal(url);
+    else writeRuntimeDiagnostic('window-navigation-blocked', { url });
   });
 
   // Track focus so menu actions target the most recently used window
@@ -442,6 +437,14 @@ async function createWindow({ convId, projectId, bounds, blank, restored } = {})
     });
   });
 
+  loadWindowWhenReady(win, `http://localhost:${PORT}/${qs ? '?' + qs : ''}`, {
+    onDiagnostic: writeRuntimeDiagnostic,
+    onFailure: ({ message }) => {
+      console.error('[Electron] Window failed to load:', message);
+      dialog.showErrorBox('Fauna failed to load',
+        `The app window could not load: ${message}\n\nQuit and reopen Fauna to try again.\n\nStartup diagnostics: ${RUNTIME_DIAGNOSTICS_FILE}`);
+    },
+  });
   return win;
 }
 

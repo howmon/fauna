@@ -565,15 +565,33 @@ export function registerAgentSandboxFileRoutes(app) {
   });
 
   // ── /api/read-file ──────────────────────────────────────────────────────
-  app.post('/api/read-file', (req, res) => {
-    const { path: filePath, encoding } = req.body;
-    if (!filePath) return res.status(400).json({ error: 'path required' });
+  app.post('/api/read-file', async (req, res) => {
+    const { path: filePath, encoding, maxBytes } = req.body;
+    if (typeof filePath !== 'string' || !filePath) return res.status(400).json({ error: 'path required' });
+    if (maxBytes !== undefined && (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > 1024 * 1024)) {
+      return res.status(400).json({ error: 'maxBytes must be an integer between 1 and 1048576' });
+    }
     try {
-      const abs = path.isAbsolute(filePath) ? filePath : path.join(os.homedir(), filePath);
-      const content = fs.readFileSync(abs, encoding || 'utf8');
+      const abs = path.isAbsolute(filePath) ? filePath : path.join(os.homedir(), filePath.replace(/^~[/\\]/, ''));
+      let content;
+      if (maxBytes !== undefined) {
+        const chunks = [];
+        let bytes = 0;
+        // Read at most one byte over budget, including files that grow during the read.
+        for await (const chunk of fs.createReadStream(abs, { start: 0, end: maxBytes })) {
+          chunks.push(chunk);
+          bytes += chunk.length;
+        }
+        if (bytes > maxBytes) {
+          return res.status(413).json({ error: 'File is too large for inline preview. Open it in an external editor.', maxBytes });
+        }
+        content = Buffer.concat(chunks).toString(encoding || 'utf8');
+      } else {
+        content = await fs.promises.readFile(abs, encoding || 'utf8');
+      }
       res.json({ ok: true, path: abs, content, bytes: Buffer.byteLength(content, encoding || 'utf8') });
     } catch (e) {
-      res.status(500).json({ error: e.message });
+      res.status(e.code === 'ENOENT' ? 404 : 500).json({ error: e.message });
     }
   });
 

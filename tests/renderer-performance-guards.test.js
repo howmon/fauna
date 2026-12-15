@@ -1,23 +1,66 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import vm from 'node:vm';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 const chatSource = fs.readFileSync(path.join(process.cwd(), 'public/js/chat.js'), 'utf8');
 const appSource = fs.readFileSync(path.join(process.cwd(), 'public/js/app.js'), 'utf8');
-const conversationsSource = fs.readFileSync(path.join(process.cwd(), 'public/js/conversations.js'), 'utf8');
 const mainSource = fs.readFileSync(path.join(process.cwd(), 'main.js'), 'utf8');
 
-describe('renderer performance guards', () => {
-  it('throttles full-buffer rendering more aggressively as streams grow', () => {
-    expect(chatSource).toContain('buffer.length > 64000 ? 150');
-    expect(chatSource).toContain('buffer.length > 12000 ? 75 : 32');
-    expect(chatSource).toContain('renderInterval - (Date.now() - _lastLiveRenderAt)');
-    expect(chatSource).toContain('Math.ceil(_lastLiveRenderMs * 3)');
-  });
+function streamingHarness(size, domCost = 0) {
+  let renderClock = 0;
+  const bodyEl = { classList: { add() {} } };
+  Object.defineProperty(bodyEl, 'innerHTML', { set() { renderClock += domCost; } });
+  const context = {
+    buffer: 'x'.repeat(size), bodyEl, renderTimer: null,
+    _lastLiveRenderMs: 0, _lastLiveRenderAt: 0, _lastLiveRenderHtml: '',
+    _lastRenderTraceAt: 0, lastScrolled: 0, Date, setTimeout, performance: { now: () => renderClock },
+    _ensureLiveMessageAttached() {}, isActive: () => true,
+    _ensureStreamingStatus() {}, scrollBottom() {}, dbg() {},
+    renderStreamingActivity: vi.fn(value => { renderClock += 2; return value; }),
+  };
+  const start = chatSource.indexOf('  function scheduleRender() {');
+  const end = chatSource.indexOf('\n  function _updateReasoningPanel', start);
+  vm.runInNewContext(chatSource.slice(start, end), context);
+  return context;
+}
 
-  it('bounds hidden conversation DOM while protecting active streams', () => {
-    expect(conversationsSource).toContain('MAX_CACHED_CONVERSATION_DOMS = 8');
-    expect(conversationsSource).toContain("cachedId !== id && !(conv && conv._streaming)");
+describe('renderer performance guards', () => {
+  afterEach(() => vi.useRealTimers());
+
+  it.each([{ size: 9325, maxRenders: 33 }, { size: 70000, maxRenders: 8 }])(
+    'coalesces 200 chunks/second into bounded actual renders for $size characters',
+    ({ size, maxRenders }) => {
+      vi.useFakeTimers();
+      vi.setSystemTime(100000);
+      const context = streamingHarness(size);
+      for (let i = 0; i < 200; i++) {
+        context.buffer += 'x';
+        context.scheduleRender();
+        context.scheduleRender();
+        expect(vi.getTimerCount()).toBeLessThanOrEqual(1);
+        vi.advanceTimersByTime(5);
+      }
+      vi.runOnlyPendingTimers();
+      expect(context.renderStreamingActivity.mock.calls.length).toBeGreaterThan(1);
+      expect(context.renderStreamingActivity.mock.calls.length).toBeLessThanOrEqual(maxRenders);
+      expect(context.renderStreamingActivity).toHaveBeenLastCalledWith(context.buffer);
+    }
+  );
+
+  it('includes DOM replacement cost when yielding between expensive renders', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(100000);
+    const context = streamingHarness(9325, 60);
+    context.scheduleRender();
+    vi.advanceTimersByTime(0);
+    expect(context.renderStreamingActivity).toHaveBeenCalledOnce();
+    context.buffer += 'next';
+    context.scheduleRender();
+    vi.advanceTimersByTime(100);
+    expect(context.renderStreamingActivity).toHaveBeenCalledOnce();
+    vi.advanceTimersByTime(150);
+    expect(context.renderStreamingActivity).toHaveBeenCalledTimes(2);
   });
 
   it('uses pushed SSE records instead of full hydration for upserts', () => {

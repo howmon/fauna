@@ -148,10 +148,13 @@ function _captureArtifactSnapshot(a) {
     frame.setAttribute('sandbox', 'allow-scripts allow-forms allow-modals allow-popups');
     frame.style.cssText = 'position:fixed;left:-10000px;top:-10000px;width:640px;height:400px;border:0;pointer-events:none;opacity:0;';
     var done = false;
+    var timer = null;
     function finish(value) {
       if (done) return;
       done = true;
+      clearTimeout(timer);
       window.removeEventListener('message', onMessage);
+      if (typeof releaseMarkdownResources === 'function') releaseMarkdownResources(src);
       try { frame.remove(); } catch (_) {}
       resolve(value || '');
     }
@@ -168,7 +171,7 @@ function _captureArtifactSnapshot(a) {
     window.addEventListener('message', onMessage);
     document.body.appendChild(frame);
     frame.srcdoc = _artifactSnapshotSourceWithCollector(src, reqId);
-    setTimeout(function() { finish(''); }, 2500);
+    timer = setTimeout(function() { finish(''); }, 2500);
   });
 }
 
@@ -2317,18 +2320,19 @@ async function previewFilePath(filePath) {
     return;
   }
   try {
-    var r = await fetch('/api/shell-exec', { method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({ command: 'cat ' + JSON.stringify(filePath) + ' 2>/dev/null | head -500' }) });
+    var r = await fetch('/api/read-file', { method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({ path: filePath, maxBytes: 1024 * 1024 }), signal: AbortSignal.timeout(15000) });
     var d = await r.json();
-    if (d.stdout) {
-      var type = ['md','markdown'].includes(ext) ? 'markdown'
-               : ext === 'json' ? 'json'
-               : ext === 'csv'  ? 'csv'
-               : ['html','htm'].includes(ext) ? 'html'
-               : 'text';
-      openArtifact(addArtifact({ type: type, title: filePath.split('/').pop(), path: filePath, content: d.stdout }));
-    }
-  } catch (_) {}
+    if (!r.ok || !d.ok) throw new Error(d.error || 'Failed to read file');
+    var type = ['md','markdown'].includes(ext) ? 'markdown'
+             : ext === 'json' ? 'json'
+             : ext === 'csv'  ? 'csv'
+             : ['html','htm'].includes(ext) ? 'html'
+             : 'text';
+    openArtifact(addArtifact({ type: type, title: filePath.split('/').pop(), path: filePath, content: d.content }));
+  } catch (error) {
+    showToast('Could not preview file: ' + error.message);
+  }
 }
 
 // Called from code-block Preview buttons

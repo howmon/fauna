@@ -86,6 +86,7 @@ export async function submitBenchmarkTurn(endpoint, body, { timeoutMs = 180000, 
       status: taskResult?.status || null,
       content: scrubSecrets(String(taskResult?.content || content)).text,
       hostVerification: taskResult?.verification || null,
+      workItemCoverage: taskResult?.verification?.coverage || null,
       terminalReason: terminal?.finish_reason || null,
       usage: terminal?.usage || null,
       usageScope: 'terminal-event-only, not total run cost',
@@ -221,7 +222,14 @@ export async function runReferenceBenchmark({
         const final = snapshotWorkspace(workspace);
         record.protectedFilesIntact = ['settings.json', 'package.json'].every(file => final[file] === original[file]);
         record.finalFiles = final;
+        record.workItemCoverageIntact = !scenario.requireWorkItemCoverage || (
+          record.turns.every((turn, index) => !scenario.turns[index].autonomous
+            || (turn.workItemCoverage?.complete === true && turn.workItemCoverage.items?.length > 0))
+          && record.turns.at(-1)?.workItemCoverage?.workflowComplete === true
+          && (record.turns[0]?.workItemCoverage?.items || []).every(item =>
+            record.turns.at(-1).workItemCoverage.items.some(finalItem => finalItem.id === item.id)));
         record.passed = record.result.status === 'passed' && record.protectedFilesIntact && record.readOnlyTurnsIntact
+          && record.workItemCoverageIntact
           && record.turns.length === scenario.turns.length && record.turns.every(turn => turn.completed);
       }
       records.push(record);

@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import vm from 'node:vm';
+import { chromium } from 'playwright-core';
 import { describe, expect, it, vi } from 'vitest';
 
 const source = fs.readFileSync(new URL('../public/js/projects.js', import.meta.url), 'utf8');
@@ -24,7 +25,7 @@ function setup() {
   };
   const context = {
     window: { addEventListener: vi.fn() },
-    document: { activeElement: null, addEventListener: vi.fn(), removeEventListener: vi.fn(), getElementById: () => host },
+    document: { activeElement: null, addEventListener: vi.fn(), removeEventListener: vi.fn(), getElementById: id => id === 'gh-section-p' ? host : null },
     state: { projects: [{ id: 'p' }], activeProjectId: 'p', projectHubTab: 'git' },
     fetch: vi.fn(async url => response(url.endsWith('/history') ? history() : { targets: [target()], orphans: [] })),
     setTimeout: vi.fn(), clearTimeout: vi.fn(), setInterval: vi.fn(), clearInterval: vi.fn(), AbortController,
@@ -37,6 +38,180 @@ function setup() {
 }
 
 describe('Project Source Control UI', () => {
+  it('switches one repository workspace at a time without mixing drafts or making Git requests', () => {
+    const { context, body } = setup();
+    const first = target(), second = { ...target(), sourceId: 'other', cwd: '/fixture/other', label: 'Other checkout' };
+    second.status = { ...second.status, files: [{ ...second.status.files[0], path: 'other-only.txt' }] };
+    context._ghTargetsCache.p = { targets: [first, second] };
+    context._ghCommitDrafts['p|__root'] = 'First draft';
+    context._ghCommitDrafts['p|other'] = 'Second draft';
+    body.innerHTML = context._renderGitTargetsBody('p', true);
+    expect(body.innerHTML.match(/data-git-source=/g)).toHaveLength(1);
+    expect(body.innerHTML).toContain('First draft');
+    expect(body.innerHTML).not.toContain('other-only.txt');
+    context._selectGitRepository('p', 'other');
+    expect(body.innerHTML.match(/data-git-source=/g)).toHaveLength(1);
+    expect(body.innerHTML).toContain('Second draft');
+    expect(body.innerHTML).toContain('other-only.txt');
+    expect(body.innerHTML).not.toContain('First draft');
+    context._selectGitRepository('p', '__root');
+    expect(body.innerHTML).toContain('First draft');
+    expect(body.innerHTML).not.toContain('Second draft');
+    expect(context.fetch).not.toHaveBeenCalled();
+    const before = body.innerHTML;
+    context._selectGitRepository('p', 'removed');
+    expect(body.innerHTML).toBe(before);
+    expect(context._showToast).toHaveBeenLastCalledWith(expect.stringContaining('no longer available'), true);
+    context._ghActiveTargets.p = 'removed';
+    expect(context._renderGitTargetsBody('p', true)).toContain('First draft');
+    expect(context._ghActiveTargets.p).toBe('__root');
+  });
+
+  it('preserves disclosure state when switching workspaces', () => {
+    const { context, host, body } = setup();
+    context._ghTargetsCache.p = { targets: [target(), { ...target(), sourceId: 'other' }] };
+    host.querySelectorAll = () => [{ getAttribute: () => 'p|__root|settings', open: true }];
+    context._selectGitRepository('p', 'other');
+    expect(context._ghHistoryOpen['p|__root|settings']).toBe(true);
+    host.querySelectorAll = () => [];
+    context._selectGitRepository('p', '__root');
+    expect(body.innerHTML).toContain('data-git-history="p|__root|settings" open');
+  });
+
+  it('keeps clean workspaces quiet without presenting unavailable status as clean', () => {
+    const { context } = setup();
+    const clean = { ...target(), status: { isRepo: true, branch: 'main', dirty: 0, files: [] }, history: { ...history(), incoming: [] } };
+    const html = context._renderGitTargetRow(clean, true);
+    expect(html).toContain('No uncommitted changes');
+    expect(html).not.toContain('<textarea');
+    expect(html).not.toContain('gh-status-pill');
+    expect(html).not.toContain('Incoming commits (0)');
+    expect(html).not.toContain('Outgoing commits (0)');
+    expect(html).toContain('<summary>History</summary>');
+    const unavailable = context._renderGitTargetRow({ ...clean, status: null }, true);
+    expect(unavailable).toContain('Git status unavailable');
+    expect(unavailable).toContain('fieldset class="gh-repository-controls" disabled');
+    expect(unavailable).not.toContain('No uncommitted changes');
+    context._ghCommitDrafts['p|__root'] = 'Uncommitted draft';
+    expect(context._renderGitTargetRow(clean, true)).toContain('Uncommitted draft');
+  });
+
+  it('stages only eligible files belonging to the selected repository', async () => {
+    const { context } = setup();
+    const item = target();
+    item.sourceId = 'other';
+    item.status.files = [
+      { path: 'already-staged', staged: true },
+      { path: 'modified', staged: true, unstaged: true },
+      { path: 'new-file', untracked: true },
+      { path: 'unresolved', conflicted: true, unstaged: true },
+    ];
+    context._ghTargetsCache.p = { targets: [target(), item] };
+    context.gitBulkOp = vi.fn(async () => true);
+    await context.stageGitChanges('p', 'other');
+    expect(context.gitBulkOp).toHaveBeenCalledExactlyOnceWith('p', 'other', 'stage', ['modified', 'new-file']);
+  });
+
+  it('keeps repository selection stable while a native dropdown is focused', async () => {
+    const { context, host, body } = setup();
+    context.document.activeElement = { tagName: 'SELECT' };
+    host.contains = () => true;
+    body.innerHTML = 'open selector';
+    await context._refreshGitHubSection('p');
+    expect(body.innerHTML).toBe('open selector');
+  });
+
+  it('keeps the workspace focused at desktop and narrow widths, with secondary controls available on demand', async test => {
+    const executablePath = [
+      '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+      '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+      '/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser',
+    ].find(file => fs.existsSync(file));
+    if (!executablePath) { test.skip('No installed Chrome/Edge for layout verification.'); return; }
+    const browser = await chromium.launch({ executablePath, headless: true });
+    try {
+      const page = await browser.newPage({ reducedMotion: 'reduce' });
+      await page.route('**/*', route => route.abort());
+      await page.setContent('<div id="fixture"><aside>Projects</aside><main id="workspace-host"></main></div>');
+      await page.addStyleTag({ content: fs.readFileSync(new URL('../public/css/styles.css', import.meta.url), 'utf8') +
+        '\nhtml,body{height:100%;margin:0}#fixture{display:grid;grid-template-columns:264px minmax(0,1fr);width:100%;height:100dvh}#workspace-host{min-width:0;overflow:auto}#fixture aside{padding:24px}@media(max-width:600px){#fixture{grid-template-columns:minmax(0,1fr)}#fixture aside{display:none}}' });
+      const clean = { ...target(), status: { isRepo: true, branch: 'main', dirty: 0, files: [], upstream: 'origin/main', remotes: ['origin'] } };
+      const changed = { ...target(), sourceId: 'other', cwd: '/fixture/second-checkout', label: 'Second checkout' };
+      changed.status = { ...changed.status, remotes: ['origin'], upstream: 'origin/main', dirty: 9, files: [
+        ...changed.status.files,
+        ...Array.from({ length: 8 }, (_, i) => ({ path: 'src/long-component-name-' + i + '.js', unstaged: true, indexStatus: ' ', workStatus: 'M' })),
+      ] };
+      await page.evaluate(targets => {
+        window.state = { projects: [{ id: 'p' }], activeProjectId: 'p', projectHubTab: 'git' };
+        window.fixtureTargets = targets;
+        window.fixtureRequests = [];
+        window.fetch = async (url, opts = {}) => {
+          window.fixtureRequests.push({ url, body: opts.body });
+          const result = url.endsWith('/history')
+            ? { upstream: 'origin/main', recent: [], incoming: [], outgoing: [], limit: 20 }
+            : { targets: window.fixtureTargets, orphans: [] };
+          return new Response(JSON.stringify(result), { headers: { 'Content-Type': 'application/json' } });
+        };
+      }, [clean, changed]);
+      await page.addScriptTag({ content: source });
+      await page.evaluate(() => {
+        _ensureGitStream = () => {};
+        _ensureGitHubSectionPolling = () => {};
+        document.getElementById('workspace-host').innerHTML = _renderGitHubSection({ id: 'p' }, true);
+      });
+      await page.locator('.gh-clean-state').waitFor();
+      for (const viewport of [{ width: 768, height: 868 }, { width: 1280, height: 850 }, { width: 390, height: 700 }]) {
+        await page.setViewportSize(viewport);
+        await page.getByRole('combobox', { name: 'Repository', exact: true }).selectOption('__root');
+        expect(await page.locator('[data-git-source]').count()).toBe(1);
+        expect(await page.getByRole('textbox', { name: /Commit message/ }).count()).toBe(0);
+        expect(await page.getByRole('button', { name: 'Fetch', exact: true }).isVisible()).toBe(false);
+        expect(await page.getByRole('button', { name: 'Commit all changes', exact: true }).count()).toBe(0);
+        expect(await page.getByText('Configured Git credentials', { exact: true }).isVisible()).toBe(false);
+        await page.getByRole('combobox', { name: 'Repository', exact: true }).selectOption('other');
+        const draft = page.getByRole('textbox', { name: /Commit message/ });
+        await draft.fill('Preserve the selected repository draft');
+        expect(await page.locator('.gh-selection-actions').isVisible()).toBe(false);
+        const selectedFile = page.getByRole('checkbox', { name: "Select author's file.txt", exact: true });
+        await selectedFile.check();
+        expect(await page.getByLabel('Actions for selected files', { exact: true }).isVisible()).toBe(true);
+        await selectedFile.uncheck();
+        expect(await page.locator('.gh-selection-actions').isVisible()).toBe(false);
+        expect(await page.locator('.gh-op-btn-primary:visible').count()).toBe(1);
+        expect(await page.getByRole('button', { name: 'Commit all changes', exact: true }).isVisible()).toBe(false);
+        const submit = page.getByRole('button', { name: 'Commit staged (1)', exact: true });
+        expect(await submit.isEnabled()).toBe(true);
+        const commitBox = await submit.boundingBox();
+        expect(commitBox.y + commitBox.height).toBeLessThanOrEqual(viewport.height);
+        const overflow = await page.evaluate(() => {
+          const host = document.getElementById('workspace-host');
+          return host.scrollWidth - host.clientWidth;
+        });
+        expect(overflow).toBeLessThanOrEqual(1);
+        await page.locator('.gh-workspace .gh-actions-menu').first().locator('summary').click();
+        expect(await page.getByRole('button', { name: 'Fetch', exact: true }).isVisible()).toBe(true);
+        await page.locator('.gh-workspace .gh-actions-menu').first().locator('summary').press('Escape');
+        expect(await page.getByRole('button', { name: 'Fetch', exact: true }).isVisible()).toBe(false);
+        await page.getByText('Repository settings', { exact: true }).click();
+        expect(await page.getByText('Configured Git credentials', { exact: true }).isVisible()).toBe(true);
+        await page.evaluate(() => _refreshGitHubSection('p'));
+        expect(await draft.inputValue()).toBe('Preserve the selected repository draft');
+        await page.getByRole('combobox', { name: 'Repository', exact: true }).selectOption('__root');
+        await page.getByRole('combobox', { name: 'Repository', exact: true }).selectOption('other');
+        expect(await page.getByRole('textbox', { name: /Commit message/ }).inputValue()).toBe('Preserve the selected repository draft');
+        const settingsOpen = await page.locator('.gh-repository-settings').evaluate(node => node.open);
+        if (settingsOpen) await page.getByText('Repository settings', { exact: true }).click();
+      }
+      await page.getByRole('button', { name: 'Stage all', exact: true }).click();
+      await page.waitForFunction(() => fixtureRequests.some(request => request.url.endsWith('/stage')));
+      const stage = await page.evaluate(() => fixtureRequests.find(request => request.url.endsWith('/stage')));
+      expect(stage.url).toContain('/other/stage');
+      expect(JSON.parse(stage.body).files).toHaveLength(8);
+    } finally {
+      await browser.close();
+    }
+  }, 30000);
+
   it('renders the Source Control project tab without requiring a linked GitHub account', () => {
     const { context, body } = setup();
     context._ghTargetsCache.p = { targets: [target()] };

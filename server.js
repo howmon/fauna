@@ -649,6 +649,7 @@ const playwrightMcp = registerPlaywrightMcpRoutes(app, {
   runtimeDir: FAUNA_CONFIG_DIR,
 });
 registerChatRoute(app, {
+  getAvailableModels: getAvailableBoardModels,
   resolveTelegramManagement: req => telegramManagement.resolve(req),
   resolveTelegramBrowser: req => telegramManagement.resolveBrowser(req),
   resolveTelegramConversationPermissions: req => telegramManagement.resolveConversationPermissions(req),

@@ -26,6 +26,9 @@
   var DEBOUNCE_MS = 500;         // idle time before asking the server
   var MIN_REQUEST_GAP_MS = 250;  // floor between network requests
   var ESC_COOLDOWN_MS = 1500;    // suppress re-suggesting right after Esc
+  var MAX_DRAFT_CHARS = 2000;
+  var MAX_CONTEXT_MESSAGES = 4;
+  var MAX_CONTEXT_CHARS = 600;
 
   var enabled = localStorage.getItem('fauna-ai-autocomplete') !== '0';
   var suggestion = '';           // current ghost text (the part after the caret)
@@ -181,10 +184,14 @@
     try {
       var conv = getConv(state.currentId);
       if (!conv || !Array.isArray(conv.messages)) return [];
-      return conv.messages
-        .filter(function (m) { return m && (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string' && m.content.trim(); })
-        .slice(-4)
-        .map(function (m) { return { role: m.role, content: m.content }; });
+      var recent = [];
+      for (var i = conv.messages.length - 1; i >= 0 && recent.length < MAX_CONTEXT_MESSAGES; i--) {
+        var message = conv.messages[i];
+        if (!message || (message.role !== 'user' && message.role !== 'assistant') || typeof message.content !== 'string') continue;
+        var content = message.content.trim();
+        if (content) recent.unshift({ role: message.role, content: content.slice(0, MAX_CONTEXT_CHARS) });
+      }
+      return recent;
     } catch (_) { return []; }
   }
 
@@ -202,7 +209,7 @@
     fetch('/api/compose/suggest', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text: draft, context: recentContext() }),
+      body: JSON.stringify({ text: draft.slice(-MAX_DRAFT_CHARS), context: recentContext() }),
       signal: controller.signal,
     }).then(function (r) { return r.json(); }).then(function (data) {
       controller = null;

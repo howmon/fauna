@@ -14,12 +14,12 @@ import { startEvaluationRuntime } from '../scripts/agent-quality-runtime.mjs';
 import { FAUNA_CORE_GUIDELINES, FAUNA_FRONTEND_QUALITY } from '../server/prompts/core-guidelines.js';
 import { buildTaskRequirements } from '../server/lib/task-requirements.js';
 
-const llm = vi.hoisted(() => ({ create: vi.fn(), supportsTools: false }));
+const llm = vi.hoisted(() => ({ create: vi.fn(), supportsTools: false, providerId: 'test' }));
 
 vi.mock('../server/llm/registry.js', () => ({
   getLLMClient: vi.fn(() => ({
     client: { chat: { completions: { create: llm.create } } },
-    providerId: 'test',
+    providerId: llm.providerId,
     supports: { tools: llm.supportsTools, vision: false, streaming: true, usageEvents: false },
   })),
 }));
@@ -137,6 +137,7 @@ describe('POST /api/chat lifecycle hooks', () => {
     app = makeFakeApp();
     llm.create.mockReset();
     llm.supportsTools = false;
+    llm.providerId = 'test';
     registerChatRoute(app, makeDeps(workspaceRoot));
   });
 
@@ -257,6 +258,332 @@ describe('POST /api/chat lifecycle hooks', () => {
     expect(results.find(message => message.tool_call_id === 'validation-2').content).toContain('validation output');
   });
 
+  it('links real passing tests to requirements and restores obligations without reviving prior-run proof', async () => {
+    llm.supportsTools = true;
+    const runStore = createRunStore({ configDir: path.join(workspaceRoot, 'state') });
+    registerChatRoute(app, { ...makeDeps(workspaceRoot), runStore });
+    write(path.join(workspaceRoot, 'feature.mjs'), 'export const value = 2;\n');
+    write(path.join(workspaceRoot, 'feature.test.mjs'), [
+      "import assert from 'node:assert/strict';",
+      "import {value} from './feature.mjs';",
+      'assert.equal(value, 2);',
+    ].join('\n'));
+    const items = [{ id: 1, title: 'Verify feature behavior', status: 'completed' }];
+    const requirement = { id: 'value', title: 'Feature returns two', files: ['feature.mjs', 'feature.test.mjs'], status: 'pending' };
+    const goal = 'Check the review fix using the existing tests.';
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_plan', { items, workItems: [requirement] }, 'register'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_shell_exec', { command: 'node --test feature.test.mjs' }, 'behavior-test'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_plan', { items, workItems: [
+        { ...requirement, status: 'verified', evidenceIds: ['behavior-test'] },
+      ] }, 'verify'))
+      .mockImplementation(() => mockStopStream('DONE: Feature behavior verified with node --test feature.test.mjs.'));
+    const res = await app.invoke('POST', '/api/chat', { body: { isolatedContext: true, autonomousMode: true,
+      conversationId: 'coverage-roundtrip', runId: 'coverage-first', taskCwd: workspaceRoot,
+      messages: [{ role: 'user', content: goal }] } });
+    const events = parseSse(res.chunks);
+    expect(events).toContainEqual(expect.objectContaining({ type: 'task_result', status: 'DONE',
+      verification: expect.objectContaining({ coverage: expect.objectContaining({ complete: true,
+        items: [expect.objectContaining({ id: 'value', checksCurrent: true })] }) }) }));
+    expect(runStore.get('coverage-first').taskCoverage.items[0].status).toBe('verified');
+    expect(JSON.stringify(llm.create.mock.calls)).toContain('[Host work-item evidence]');
+    expect(llm.create.mock.calls[0][0].tools.some(tool => tool.function?.name === 'fauna_plan')).toBe(true);
+
+    const resumed = makeFakeApp();
+    registerChatRoute(resumed, { ...makeDeps(workspaceRoot), runStore });
+    llm.create.mockReset().mockImplementation(() => mockStopStream('DONE: The earlier checks still pass.'));
+    const retry = await resumed.invoke('POST', '/api/chat', { body: { isolatedContext: true, autonomousMode: true,
+      conversationId: 'coverage-roundtrip', runId: 'coverage-second', taskCwd: workspaceRoot,
+      messages: [{ role: 'user', content: goal }, { role: 'assistant', content: 'Verified in the previous run.' },
+        { role: 'user', content: 'Continue' }] } });
+    expect(parseSse(retry.chunks)).toContainEqual(expect.objectContaining({
+      type: 'error', code: 'task_coverage_incomplete' }));
+    expect(runStore.get('coverage-second').taskCoverage.items[0].status).toBe('implemented');
+  });
+
+  it('pauses an unavailable agent model before MCP discovery or inference, without substitution', async () => {
+    llm.providerId = 'copilot';
+    const runStore = createRunStore({ configDir: workspaceRoot });
+    const customMcp = { getTools: vi.fn() };
+    const deps = makeDeps(workspaceRoot);
+    registerChatRoute(app, { ...deps, customMcp, runStore,
+      getAvailableModels: vi.fn(async () => [{ id: 'gemini-4-neon', name: 'Gemini 4 Neon' }]),
+    });
+    const res = await app.invoke('POST', '/api/chat', { body: {
+      model: 'claude-sonnet-4.6', agentName: 'sfe-component-expert',
+      messages: [{ role: 'user', content: 'Check the component and PR status.' }],
+    } });
+    const events = parseSse(res.chunks);
+    const action = events.find(event => event.type === 'requires_user_action').action;
+    expect(action).toMatchObject({
+      kind: 'model-selection', allowCustom: false,
+      prompt: expect.stringContaining('claude-sonnet-4.6'),
+      options: [{ id: 'gemini-4-neon', label: 'Gemini 4 Neon',
+        response: expect.stringContaining('previous request'),
+        modelPolicy: { source: 'user', model: 'gemini-4-neon', models: ['gemini-4-neon'] } }],
+    });
+    const run = runStore.list()[0];
+    expect(run.status).toBe('paused');
+    expect(run.pause.id).toBe(action.pauseId);
+    expect(events.at(-1)).toMatchObject({ type: 'done', finish_reason: 'awaiting_user_action' });
+    expect(res.writableEnded).toBe(true);
+    expect(llm.create).not.toHaveBeenCalled();
+    expect(customMcp.getTools).not.toHaveBeenCalled();
+    expect(deps.setActiveModel).not.toHaveBeenCalled();
+  });
+
+  it('uses the explicitly chosen available model without restoring the agent default', async () => {
+    llm.providerId = 'copilot';
+    mockTextStream('The component status requires checking its repository.');
+    const deps = makeDeps(workspaceRoot);
+    registerChatRoute(app, { ...deps,
+      getAvailableModels: vi.fn(async () => [{ id: 'gemini-4-neon', name: 'Gemini 4 Neon' }]),
+    });
+    const res = await app.invoke('POST', '/api/chat', { body: {
+      isolatedContext: true, model: 'gemini-4-neon', agentName: 'sfe-component-expert',
+      modelPolicy: { source: 'user', model: 'gemini-4-neon' },
+      messages: [{ role: 'user', content: 'Explain what a component PR status means.' }],
+    } });
+    expect(llm.create).toHaveBeenCalled();
+    expect(llm.create.mock.calls[0][0].model).toBe('gemini-4-neon');
+    expect(deps.setActiveModel).toHaveBeenCalledWith('gemini-4-neon');
+    expect(parseSse(res.chunks).some(event => event.type === 'requires_user_action')).toBe(false);
+  });
+
+  it.each(['failed', 'empty'])('blocks %s live model discovery instead of guessing an offline model', async outcome => {
+    llm.providerId = 'copilot';
+    const getAvailableModels = outcome === 'failed'
+      ? vi.fn().mockRejectedValue(new Error('models endpoint 503'))
+      : vi.fn().mockResolvedValue([]);
+    registerChatRoute(app, { ...makeDeps(workspaceRoot), getAvailableModels });
+    const res = await app.invoke('POST', '/api/chat', { body: {
+      model: 'claude-sonnet-4.6', messages: [{ role: 'user', content: 'Explain this component.' }],
+    } });
+    const events = parseSse(res.chunks);
+    expect(events).toContainEqual(expect.objectContaining({ type: 'error',
+      error: expect.stringMatching(/models endpoint 503|No chat models are available/) }));
+    expect(events.some(event => event.type === 'requires_user_action')).toBe(false);
+    expect(llm.create).not.toHaveBeenCalled();
+    expect(res.writableEnded).toBe(true);
+  });
+
+  it('does not validate another provider against the Copilot model catalog', async () => {
+    llm.providerId = 'local';
+    mockTextStream('A local response.');
+    const getAvailableModels = vi.fn();
+    registerChatRoute(app, { ...makeDeps(workspaceRoot), getAvailableModels });
+    await app.invoke('POST', '/api/chat', { body: {
+      isolatedContext: true, model: 'local-model',
+      messages: [{ role: 'user', content: 'Explain this component.' }],
+    } });
+    expect(getAvailableModels).not.toHaveBeenCalled();
+    expect(llm.create.mock.calls[0][0].model).toBe('local-model');
+  });
+
+  it('does not contact or warn about unrelated MCP servers during chat preparation', async () => {
+    llm.supportsTools = true;
+    const tool = { type: 'function', function: {
+      name: 'healthy_lookup', description: 'Read current status', parameters: { type: 'object', properties: {} },
+    } };
+    const customMcp = {
+      getTools: vi.fn(async ({ signal, cachedOnly }) => {
+        expect(signal.aborted).toBe(false);
+        if (!cachedOnly) throw new Error('Unrelated MCP connection attempted');
+        return [tool];
+      }),
+      getStatus: vi.fn(async () => ({ servers: [
+        { id: 'suno', name: 'Suno', enabled: true, transport: 'http', lifecycle: { lastError: '401 Unauthorized' } },
+        { id: 'figma', name: 'Figma', enabled: true, transport: 'http' },
+      ] })),
+    };
+    registerChatRoute(app, { ...makeDeps(workspaceRoot), customMcp });
+    mockTextStream('Current component status is available.');
+    const res = await app.invoke('POST', '/api/chat', { body: {
+      isolatedContext: true, model: 'test-model',
+      messages: [{ role: 'user', content: 'Check the current component and PR status.' }],
+    } });
+    const events = parseSse(res.chunks);
+    expect(customMcp.getTools).toHaveBeenCalledExactlyOnceWith({ cachedOnly: true, signal: expect.any(AbortSignal) });
+    expect(customMcp.getStatus).toHaveBeenCalledExactlyOnceWith({ includeTools: true, cachedOnly: true });
+    expect(events.some(event => event.callId?.startsWith('mcp-discovery-') || event.type === 'notice')).toBe(false);
+    expect(events.some(event => event.type === 'content' && event.content.includes('Current component status'))).toBe(true);
+    expect(llm.create.mock.calls[0][0].tools).toContainEqual(tool);
+    expect(llm.create.mock.calls[0][0].tools.some(t => t.function?.name === 'fauna_connect_mcp')).toBe(true);
+    expect(llm.create.mock.calls[0][0].messages[0].content).toContain('Never connect to unrelated servers');
+  });
+
+  it('loads only the requested MCP and exposes only policy-allowed tools on the next model round', async () => {
+    llm.supportsTools = true;
+    const defs = ['music_lookup', 'music_delete', 'fauna_shell_exec', 'fauna_connect_mcp'].map(name => ({
+      type: 'function', function: { name, description: name, parameters: { type: 'object', properties: {} } },
+    }));
+    const customMcp = {
+      getStatus: vi.fn(async () => ({ servers: [
+        { id: 'music', name: 'Music', enabled: true, transport: 'http' },
+        { id: 'figma', name: 'Figma', enabled: true, transport: 'http' },
+      ] })),
+      getTools: vi.fn(async opts => {
+        if (opts.cachedOnly) return [];
+        expect(opts.serverIds).toEqual(['music']);
+        opts.onProgress({ serverId: 'music', serverName: 'Music', state: 'connecting' });
+        opts.onProgress({ serverId: 'music', serverName: 'Music', state: 'ready', toolCount: defs.length });
+        return defs;
+      }),
+      callTool: vi.fn(async () => JSON.stringify({ title: 'Fixture song' })),
+    };
+    registerChatRoute(app, { ...makeDeps(workspaceRoot), customMcp });
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_connect_mcp', { serverId: 'music', reason: 'Find the requested music' }))
+      .mockResolvedValueOnce(mockToolCallStream('music_lookup', {}))
+      .mockResolvedValueOnce(mockStopStream('Found Fixture song.'));
+    const res = await app.invoke('POST', '/api/chat', { body: {
+      isolatedContext: true, messages: [{ role: 'user', content: 'Find my music.' }],
+      toolPolicy: { source: 'user', tools: ['music_lookup'] },
+    } });
+    expect(customMcp.getTools).toHaveBeenCalledTimes(2);
+    expect(customMcp.getTools.mock.calls[1][0]).toMatchObject({
+      serverIds: ['music'], autoStartEnabled: true, throwOnError: true, signal: expect.any(AbortSignal),
+    });
+    expect(llm.create.mock.calls[0][0].tools.map(t => t.function.name)).toEqual(['fauna_connect_mcp']);
+    expect(llm.create.mock.calls[1][0].tools.map(t => t.function.name)).toEqual(['fauna_connect_mcp', 'music_lookup']);
+    expect(customMcp.callTool).toHaveBeenCalledExactlyOnceWith('music_lookup', {}, { serverId: 'music' });
+    expect(parseSse(res.chunks)).toContainEqual(expect.objectContaining({
+      type: 'tool_activity_result', callId: 'mcp-discovery-music', status: 'completed',
+    }));
+  });
+
+  it.each(['missing', 'disabled', 'stdio'])('rejects connecting to an unavailable MCP: %s', async serverId => {
+    llm.supportsTools = true;
+    const customMcp = {
+      getTools: vi.fn(async () => []),
+      getStatus: vi.fn(async () => ({ servers: [
+        { id: 'music', name: 'Music', enabled: true, transport: 'http' },
+        { id: 'disabled', name: 'Disabled', enabled: false, transport: 'http' },
+        { id: 'stdio', name: 'Stdio', enabled: true, transport: 'stdio' },
+      ] })),
+    };
+    registerChatRoute(app, { ...makeDeps(workspaceRoot), customMcp });
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_connect_mcp', { serverId, reason: 'Read required data' }))
+      .mockResolvedValueOnce(mockStopStream('This MCP is unavailable.'));
+    await app.invoke('POST', '/api/chat', { body: { isolatedContext: true, messages: [{ role: 'user', content: 'Read music.' }] } });
+    expect(customMcp.getTools).toHaveBeenCalledExactlyOnceWith({ cachedOnly: true, signal: expect.any(AbortSignal) });
+    const results = llm.create.mock.calls[1][0].messages.filter(message => message.role === 'tool');
+    expect(JSON.stringify(results)).toContain('enabled HTTP MCP server was not found');
+  });
+
+  it.each([[], ['read']])('does not expose or execute lazy MCP discovery when the policy permits no external tools: %j', async tools => {
+    llm.supportsTools = true;
+    const customMcp = {
+      getTools: vi.fn(async () => []),
+      getStatus: vi.fn(async () => ({ servers: [{ id: 'music', name: 'Music', enabled: true, transport: 'http' }] })),
+    };
+    registerChatRoute(app, { ...makeDeps(workspaceRoot), customMcp });
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_connect_mcp', { serverId: 'music', reason: 'Read required music' }))
+      .mockResolvedValueOnce(mockStopStream('External tools are not permitted.'));
+    await app.invoke('POST', '/api/chat', { body: {
+      isolatedContext: true, toolPolicy: { source: 'user', tools }, messages: [{ role: 'user', content: 'Explain the music.' }],
+    } });
+    expect(llm.create.mock.calls[0][0].tools?.some(t => t.function?.name === 'fauna_connect_mcp')).toBeFalsy();
+    expect(customMcp.getTools).toHaveBeenCalledExactlyOnceWith({ cachedOnly: true, signal: expect.any(AbortSignal) });
+  });
+
+  it('refuses to execute cached MCP tools excluded by the current policy', async () => {
+    llm.supportsTools = true;
+    const customMcp = {
+      getTools: vi.fn(async () => ['music_lookup', 'music_delete'].map(name => ({
+        type: 'function', function: { name, parameters: { type: 'object', properties: {} } },
+      }))),
+      getStatus: vi.fn(async () => ({ servers: [
+        { id: 'music', name: 'Music', enabled: true, transport: 'http', tools: ['music_lookup', 'music_delete'] },
+      ] })),
+      callTool: vi.fn(),
+    };
+    registerChatRoute(app, { ...makeDeps(workspaceRoot), customMcp });
+    llm.create.mockResolvedValueOnce(mockToolCallStream('music_delete', {}))
+      .mockResolvedValueOnce(mockStopStream('Deletion is not permitted.'));
+    await app.invoke('POST', '/api/chat', { body: {
+      isolatedContext: true, toolPolicy: { source: 'user', tools: ['music_lookup'] },
+      messages: [{ role: 'user', content: 'Find my music.' }],
+    } });
+    expect(customMcp.callTool).not.toHaveBeenCalled();
+    expect(JSON.stringify(llm.create.mock.calls[1][0].messages)).toContain('MCP tool is not allowed');
+  });
+
+  it.each(['connect', 'call'])('pauses with a runtime sign-in action when required MCP authentication fails during %s', async phase => {
+    llm.supportsTools = true;
+    const authError = Object.assign(new Error('401 Unauthorized'), { authRequired: true, serverId: 'music', serverName: 'Music' });
+    const tool = { type: 'function', function: { name: 'music_lookup', parameters: { type: 'object', properties: {} } } };
+    const customMcp = {
+      getTools: vi.fn(async opts => {
+        if (opts.cachedOnly) return phase === 'call' ? [tool] : [];
+        opts.onProgress({ serverId: 'music', serverName: 'Music', state: 'connecting' });
+        opts.onProgress({ serverId: 'music', serverName: 'Music', state: 'error', error: authError.message, authRequired: true });
+        throw authError;
+      }),
+      getStatus: vi.fn(async () => ({ servers: [
+        { id: 'music', name: 'Music', enabled: true, transport: 'http', tools: phase === 'call' ? ['music_lookup'] : [] },
+      ] })),
+      callTool: vi.fn(async () => { throw authError; }),
+    };
+    const runStore = createRunStore({ configDir: workspaceRoot });
+    registerChatRoute(app, { ...makeDeps(workspaceRoot), customMcp, runStore });
+    llm.create.mockResolvedValueOnce(mockToolCallStream(phase === 'call' ? 'music_lookup' : 'fauna_connect_mcp',
+      phase === 'call' ? {} : { serverId: 'music', reason: 'Find requested music' }))
+      .mockResolvedValueOnce(mockStopStream('Sign in to Music to continue.'));
+    const res = await app.invoke('POST', '/api/chat', { body: {
+      isolatedContext: true, messages: [{ role: 'user', content: 'Find my music.' }],
+    } });
+    const events = parseSse(res.chunks);
+    expect(events).toContainEqual(expect.objectContaining({ type: 'notice', action: { kind: 'mcp-sign-in', serverId: 'music' } }));
+    const action = events.find(event => event.type === 'requires_user_action')?.action;
+    expect(action).toMatchObject({ kind: 'mcp-auth', serverId: 'music', options: expect.any(Array) });
+    expect(action.options.map(option => option.id)).toEqual(['retry', 'skip']);
+    expect(runStore.get(events.find(event => event.type === 'run_started').runId).status).toBe('paused');
+    expect(events).toContainEqual(expect.objectContaining({ type: 'done', finish_reason: 'awaiting_user_action' }));
+  });
+
+  it('captures user-excluded files before tools can edit and then register them as deferred', async () => {
+    llm.supportsTools = true;
+    write(path.join(workspaceRoot, 'feature.mjs'), 'export const value = 1;\n');
+    const items = [{ id: 1, title: 'Review feedback', status: 'completed' }];
+    const requirement = { id: 'value', title: 'Future feature fix', files: ['feature.mjs'], status: 'pending' };
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_write_file', {
+      path: path.join(workspaceRoot, 'feature.mjs'), content: 'export const value = 2;\n',
+    }, 'excluded-edit'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_shell_exec', { command: 'node --check feature.mjs' }, 'check'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_plan', { items, workItems: [requirement] }, 'register'))
+      .mockImplementation(() => mockStopStream('DONE: Current stage is complete.'));
+    const res = await app.invoke('POST', '/api/chat', { body: { isolatedContext: true, autonomousMode: true,
+      taskCwd: workspaceRoot,
+      messages: [{ role: 'user', content: 'Implement review fixes. Leave feature.mjs unchanged for now.' }] } });
+    expect(fs.readFileSync(path.join(workspaceRoot, 'feature.mjs'), 'utf8')).toContain('value = 2');
+    const events = parseSse(res.chunks);
+    expect(events).toContainEqual(expect.objectContaining({ type: 'error', code: 'task_coverage_incomplete' }));
+    expect(events).not.toContainEqual(expect.objectContaining({ type: 'task_result', status: 'DONE' }));
+    expect(events).toContainEqual(expect.objectContaining({ type: 'task_coverage',
+      coverage: expect.objectContaining({ complete: false, constraintViolations: [
+        expect.objectContaining({ id: 'value' }),
+      ] }) }));
+  });
+
+  it('blocks completion when a green syntax smoke check is used as behavioral requirement proof', async () => {
+    llm.supportsTools = true;
+    write(path.join(workspaceRoot, 'feature.mjs'), 'export const value = 0;\n');
+    write(path.join(workspaceRoot, 'package.json'), JSON.stringify({ scripts: { test: 'node --check feature.mjs' } }));
+    const items = [{ id: 1, title: 'Verify behavior', status: 'completed' }];
+    const requirement = { id: 'value', title: 'Feature returns two', files: ['feature.mjs'], status: 'pending' };
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_plan', { items, workItems: [requirement] }, 'register'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_shell_exec', { command: 'npm test' }, 'smoke-test'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_plan', { items, workItems: [
+        { ...requirement, status: 'verified', evidenceIds: ['smoke-test'] },
+      ] }, 'false-proof'))
+      .mockImplementation(() => mockStopStream('DONE: Everything is verified because npm test passed.'));
+    const res = await app.invoke('POST', '/api/chat', { body: { isolatedContext: true, autonomousMode: true,
+      taskCwd: workspaceRoot, messages: [{ role: 'user', content: 'Check the review requirements.' }] } });
+    const events = parseSse(res.chunks);
+    expect(events).toContainEqual(expect.objectContaining({ type: 'error', code: 'task_coverage_incomplete' }));
+    expect(events).not.toContainEqual(expect.objectContaining({ type: 'task_result', status: 'DONE' }));
+    expect(JSON.stringify(llm.create.mock.calls)).toContain('Syntax smoke checks cannot prove behavior');
+  });
+
   it('does not accept an autonomous completion while requested checklist work remains', async () => {
     llm.supportsTools = true;
     const items = [{ id: 1, title: 'Address feedback', status: 'in-progress' },
@@ -327,7 +654,9 @@ describe('POST /api/chat lifecycle hooks', () => {
     } });
     const call = llm.create.mock.calls.find(([params]) => params.stream)[0];
     expect(call.tools.some(tool => tool.function?.name === 'fixture_lookup')).toBe(true);
-    expect(customMcp.getTools).toHaveBeenCalledWith({ autoStartEnabled: true });
+    expect(customMcp.getTools).toHaveBeenCalledWith(expect.objectContaining({
+      cachedOnly: true, signal: expect.any(AbortSignal),
+    }));
     expect(call.messages[0].content).toContain(FAUNA_CORE_GUIDELINES);
     expect(call.messages[0].content).toContain(FAUNA_FRONTEND_QUALITY);
     const serialized = JSON.stringify(call.messages);

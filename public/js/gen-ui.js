@@ -2107,6 +2107,10 @@ var _guiChartTooltipId = 0;
 var _guiChartActiveTooltip = null;
 var _guiChartEscapeBound = false;
 
+function releaseGenUIResources(root) {
+  if (_guiChartActiveTooltip && root.contains(_guiChartActiveTooltip.element)) _guiChartActiveTooltip.clear();
+}
+
 function _guiChartRenderer(render, variant) {
   return function(el, props, children, store) {
     return _guiChartInteractions(render(props, variant), props, store, el.props && el.props.actionParams);
@@ -2130,7 +2134,7 @@ function _guiChartInteractions(wrap, props, store, rawActionParams) {
   if (!marks.length) return wrap;
   var points = wrap._guiChartPoints;
   var selected = null;
-  var controller = { hide: hideTooltip, clear: clearSelection };
+  var controller = { hide: hideTooltip, clear: clearSelection, element: wrap };
   if (!_guiChartEscapeBound) {
     document.addEventListener('keydown', function(event) {
       if (event.key === 'Escape' && _guiChartActiveTooltip) {
@@ -2913,8 +2917,9 @@ function _genUiHasDynamic(obj) {
 // ── Public API ────────────────────────────────────────────────────────────
 
 // Renders a gen-ui spec into a container element
-function renderGenUI(spec, container) {
-  var store = _genUiCreateState(spec.state || {});
+function renderGenUI(spec, container, restoredState) {
+  var store = _genUiCreateState(restoredState || spec.state || {});
+  container._genUiState = store;
   // Per-spec theme override: spec.theme = { accent?, font?, surface? }
   // Maps to CSS custom props on the container so child .gui-* classes can
   // pick them up via var(--gui-accent, fallback). Only safe values reach
@@ -2992,7 +2997,7 @@ function extractAndRenderGenUI(buffer, msgEl, isHistoryLoad) {
     });
     return;
   }
-  blocks.forEach(function(pre) {
+  blocks.forEach(function(pre, blockIndex) {
     var code = pre.querySelector('code');
     var raw = code ? code.textContent : pre.textContent;
     var parsed = _parseGenUiSpecLoose(raw);
@@ -3021,7 +3026,8 @@ function extractAndRenderGenUI(buffer, msgEl, isHistoryLoad) {
 
     var wrapper = document.createElement('div');
     wrapper.className = 'gui-root';
-    renderGenUI(spec, wrapper);
+    var restored = msgEl._conversationViewState && msgEl._conversationViewState.genUI;
+    renderGenUI(spec, wrapper, restored && restored[blockIndex]);
 
     // ── "Add to Project" footer ──────────────────────────────────────────
     var footer = document.createElement('div');

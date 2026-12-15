@@ -4981,6 +4981,7 @@ var _ghBusy = {};
 var _ghVersions = {};
 var _ghHistoryOpen = {};
 var _ghSelectedRemotes = {};
+var _ghActiveTargets = {};
 var _ghOperationMonitors = {};
 var _ghStreams = {};
 var _ghAutoFetchAt = {};
@@ -4988,14 +4989,14 @@ var _ghAutoFetchAt = {};
 function _gitJsArg(value) { return _projEsc(JSON.stringify(String(value))); }
 
 function _renderGitHubSection(proj, sourceControl) {
-  var host = '<div class="gh-section" id="gh-section-' + _projEsc(proj.id) + '" data-source-control="' + (sourceControl ? 'true' : 'false') + '">' +
+  var host = '<div class="gh-section' + (sourceControl ? ' gh-source-control' : '') + '" id="gh-section-' + _projEsc(proj.id) + '" data-source-control="' + (sourceControl ? 'true' : 'false') + '">' +
     '<div class="gh-section-header">' +
       '<span class="gh-section-title"><i class="ti ' + (sourceControl ? 'ti-git-branch' : 'ti-brand-github') + '"></i> ' + (sourceControl ? 'Source Control' : 'GitHub') + '</span>' +
       '<button class="proj-icon-btn" onclick="_refreshGitHubSection(' + _gitJsArg(proj.id) + ')" title="Refresh local Git status" aria-label="Refresh local Git status"><i class="ti ti-refresh"></i></button>' +
-      '<button class="proj-icon-btn" onclick="window.ghAccounts && window.ghAccounts.open()" title="Manage accounts"><i class="ti ti-users"></i> Manage accounts</button>' +
+      (!sourceControl ? '<button class="proj-icon-btn" onclick="window.ghAccounts && window.ghAccounts.open()" title="Manage accounts"><i class="ti ti-users"></i> Manage accounts</button>' : '') +
     '</div>' +
     '<div class="gh-refresh-error" data-git-error role="alert" hidden></div>' +
-    (sourceControl ? '<p class="gh-source-hint">GitHub, Azure DevOps and other Git hosts use your Git credential helper or SSH agent. Sign in when prompted. Incoming commits reflect the last fetch.</p><p class="gh-source-hint" data-git-live role="status"></p>' : '') +
+    (sourceControl ? '<p class="gh-source-hint" data-git-live role="status"></p>' : '') +
     '<div data-git-targets>' + _renderGitTargetsBody(proj.id, sourceControl) + '</div>' +
   '</div>';
   // Kick off the async fetch after this HTML is inserted.
@@ -5013,13 +5014,57 @@ function _renderGitTargetsBody(projId, sourceControl) {
       '<i class="ti ti-info-circle"></i> Set a project folder or add a local Git checkout in Contexts to manage source control. Azure DevOps repositories work through their configured Git remote too.' +
     '</div>';
   }
-  var rows = targets.map(function(target) { return _renderGitTargetRow(target, sourceControl); }).join('');
+  var rows;
+  if (sourceControl) {
+    var selected = targets.find(function(target) { return target.sourceId === _ghActiveTargets[projId]; }) || targets[0];
+    _ghActiveTargets[projId] = selected.sourceId;
+    var picker = targets.length > 1
+      ? '<label class="gh-repository-switcher"><span>Repository</span><select class="proj-input" data-git-repository aria-label="Repository" onchange="_selectGitRepository(' +
+        _gitJsArg(projId) + ',this.value)">' + targets.map(function(target) {
+          var name = _gitRepositoryName(target);
+          if (targets.some(function(other) { return other !== target && _gitRepositoryName(other) === name; })) name = _collapseHome(target.cwd);
+          return '<option value="' + _projEsc(target.sourceId) + '"' + (target.sourceId === selected.sourceId ? ' selected' : '') + '>' +
+            _projEsc(name) + '</option>';
+        }).join('') + '</select></label>'
+      : '<div class="gh-repository-name">' + _projEsc(_gitRepositoryName(selected)) + '</div>';
+    rows = picker + '<div class="gh-workspace-path" title="' + _projEsc(selected.cwd || '') + '">' +
+      _projEsc(_collapseHome(selected.cwd || '')) + '</div>' + _renderGitTargetRow(selected, true);
+  } else {
+    rows = targets.map(function(target) { return _renderGitTargetRow(target, false); }).join('');
+  }
   var orphanCount = (cached.orphans || []).length;
   var orphanNote = orphanCount
     ? '<div class="gh-orphan-note"><i class="ti ti-alert-triangle"></i> ' + orphanCount +
       ' link' + (orphanCount === 1 ? '' : 's') + ' point to sources that no longer exist.</div>'
     : '';
   return rows + orphanNote;
+}
+
+function _gitRepositoryName(target) {
+  return String(target.cwd || target.label || 'Repository').replace(/[\\/]+$/, '').split(/[\\/]/).pop();
+}
+
+function _rememberGitSections(host) {
+  host.querySelectorAll('[data-git-history]').forEach(function(details) {
+    _ghHistoryOpen[details.getAttribute('data-git-history')] = details.open;
+  });
+}
+
+function _selectGitRepository(projId, sourceId) {
+  var cached = _ghTargetsCache[projId];
+  if (!cached || !(cached.targets || []).some(function(target) { return target.sourceId === sourceId; })) {
+    _showToast('This repository is no longer available. Refresh source control.', true);
+    return;
+  }
+  var host = document.getElementById('gh-section-' + projId);
+  var body = host && host.querySelector('[data-git-targets]');
+  if (!body) return;
+  closeBranchPicker();
+  _rememberGitSections(host);
+  _ghActiveTargets[projId] = sourceId;
+  body.innerHTML = _renderGitTargetsBody(projId, true);
+  var picker = host.querySelector('[data-git-repository]');
+  if (picker) picker.focus();
 }
 
 function _renderGitTargetRow(t, sourceControl) {
@@ -5078,33 +5123,54 @@ function _renderGitTargetRow(t, sourceControl) {
       ' <i class="ti ti-chevron-down"></i>' +
     '</button>' +
   '</div>';
-  var fileList = _renderGitFileList(t, pid, sid);
-  return '<div class="gh-target gh-target-linked" data-git-source="' + sid + '">' +
-    label +
-    '<div class="gh-target-meta">' + _renderGitRemoteSource(t) + account + repo + statusPill + '</div>' +
+  var statusKnown = !!(t.status && t.status.isRepo && !t.status.error);
+  var fileList = statusKnown || !sourceControl ? _renderGitFileList(t, pid, sid, sourceControl)
+    : '<p class="gh-refresh-error" role="alert">' + _projEsc(t.status && t.status.error || 'Git status unavailable. Refresh to try again.') + '</p>';
+  var menuKey = _ghSelKey(t._projId, t.sourceId) + '|actions';
+  var settingsKey = _ghSelKey(t._projId, t.sourceId) + '|settings';
+  var historyKey = _ghSelKey(t._projId, t.sourceId) + '|history';
+  var closeMenu = sourceControl ? 'this.closest(\'details\').open=false;' : '';
+  var operations = '<div class="gh-ops-row">' +
+      (!sourceControl ? '<button class="gh-op-btn gh-op-btn-primary" onclick="openCommitDialog(\'' + pid + '\', \'' + sid + '\')"><i class="ti ti-git-commit"></i> Commit</button>' : '') +
+      '<button class="gh-op-btn" onclick="' + closeMenu + 'gitOp(\'' + pid + '\', \'' + sid + '\', \'fetch\')"><i class="ti ti-cloud-download"></i> Fetch</button>' +
+      '<button class="gh-op-btn" onclick="' + closeMenu + 'gitOp(\'' + pid + '\', \'' + sid + '\', \'pull\')"><i class="ti ti-arrow-down"></i> Pull</button>' +
+      '<button class="gh-op-btn" onclick="' + closeMenu + 'gitOp(\'' + pid + '\', \'' + sid + '\', \'push\')"><i class="ti ti-arrow-up"></i> Push</button>' +
+      (!sourceControl ? '<button class="gh-op-btn" onclick="gitOp(\'' + pid + '\', \'' + sid + '\', \'sync\')"><i class="ti ti-refresh"></i> Sync</button>' : '') +
+      '<button class="gh-op-btn gh-op-btn-ghost" onclick="' + closeMenu + 'openRebaseDialog(\'' + pid + '\', \'' + sid + '\')"><i class="ti ti-git-merge"></i> Rebase</button>' +
+      '<button class="gh-op-btn gh-op-btn-ghost" onclick="' + closeMenu + 'openStashMenu(\'' + pid + '\', \'' + sid + '\')"><i class="ti ti-archive"></i> Stash</button>' +
+    '</div>';
+  var configuration = '<div class="gh-target-meta">' + _renderGitRemoteSource(t) + account + repo + '</div>' +
+    _renderGitRemoteControls(t) +
+    '<div class="gh-ops-row"><button class="gh-op-btn gh-op-btn-ghost" onclick="linkGitHubAccountFlow(\'' + sid + '\')">Change account or repository</button>' +
+    (linked ? '<button class="gh-op-btn gh-op-btn-ghost" onclick="unlinkGitHubAccount(\'' + pid + '\', \'' + sid + '\')">Unlink account</button>' : '') +
+    '<button class="gh-op-btn gh-op-btn-ghost" onclick="window.ghAccounts && window.ghAccounts.open()">Manage accounts</button></div>' +
+    '<p class="gh-source-hint">Git uses your credential helper or SSH agent. Sign in when prompted.</p>';
+  var hasChanges = t.status && (t.status.dirty || (t.status.files || []).length);
+  return '<div class="gh-target gh-target-linked' + (sourceControl ? ' gh-workspace' : '') + '" data-git-source="' + sid + '">' +
+    (sourceControl ? '' : label + '<div class="gh-target-meta">' + _renderGitRemoteSource(t) + account + repo + statusPill + '</div>') +
     '<div data-git-progress role="status">' + _renderGitOperation(t._projId, t.sourceId, t.operation) + '</div>' +
-    '<fieldset class="gh-repository-controls"' + (t.operation ? ' disabled' : '') + '>' +
+    '<fieldset class="gh-repository-controls"' + (t.operation || (sourceControl && !statusKnown) ? ' disabled' : '') + '>' +
     rebaseBanner +
     '<div class="gh-target-toolbar">' +
       branchPicker +
       '<span class="gh-ops-spacer"></span>' +
-      '<button class="gh-op-btn gh-op-btn-ghost" onclick="linkGitHubAccountFlow(\'' + sid + '\')" title="Change account or repo"><i class="ti ti-switch"></i></button>' +
-      (linked ? '<button class="gh-op-btn gh-op-btn-ghost" onclick="unlinkGitHubAccount(\'' + pid + '\', \'' + sid + '\')" title="Unlink"><i class="ti ti-unlink"></i></button>' : '') +
+      (sourceControl
+        ? '<button class="gh-op-btn" onclick="gitOp(' + _gitJsArg(t._projId) + ',' + _gitJsArg(t.sourceId) + ',\'sync\')"><i class="ti ti-refresh"></i> Sync' +
+          (t.status && t.status.behind ? ' <span class="gh-sync-count" title="Incoming commits">&darr; ' + Number(t.status.behind) + '</span>' : '') +
+          (t.status && t.status.ahead ? ' <span class="gh-sync-count" title="Outgoing commits">&uarr; ' + Number(t.status.ahead) + '</span>' : '') + '</button>' +
+          '<details class="gh-actions-menu" data-git-history="' + _projEsc(menuKey) + '"' + (_ghHistoryOpen[menuKey] ? ' open' : '') +
+          ' onkeydown="if(event.key===\'Escape\'){this.open=false;this.querySelector(\'summary\').focus();event.stopPropagation()}"><summary class="gh-op-btn">More actions</summary><div class="gh-menu-content">' + operations + '</div></details>'
+        : '<button class="gh-op-btn gh-op-btn-ghost" onclick="linkGitHubAccountFlow(\'' + sid + '\')" title="Change account or repo"><i class="ti ti-switch"></i></button>' +
+          (linked ? '<button class="gh-op-btn gh-op-btn-ghost" onclick="unlinkGitHubAccount(\'' + pid + '\', \'' + sid + '\')" title="Unlink"><i class="ti ti-unlink"></i></button>' : '')) +
     '</div>' +
-    _renderGitRemoteControls(t) +
+    (sourceControl ? '' : _renderGitRemoteControls(t)) +
     fileList +
-    (sourceControl ? _renderGitCommitForm(t) : '') +
-    '<div class="gh-ops-row">' +
-      (!sourceControl ? '<button class="gh-op-btn gh-op-btn-primary" onclick="openCommitDialog(\'' + pid + '\', \'' + sid + '\')"><i class="ti ti-git-commit"></i> Commit</button>' : '') +
-      '<button class="gh-op-btn" onclick="gitOp(\'' + pid + '\', \'' + sid + '\', \'fetch\')"><i class="ti ti-cloud-download"></i> Fetch</button>' +
-      '<button class="gh-op-btn" onclick="gitOp(\'' + pid + '\', \'' + sid + '\', \'pull\')"><i class="ti ti-arrow-down"></i> Pull</button>' +
-      '<button class="gh-op-btn" onclick="gitOp(\'' + pid + '\', \'' + sid + '\', \'push\')"><i class="ti ti-arrow-up"></i> Push</button>' +
-      '<button class="gh-op-btn" onclick="gitOp(\'' + pid + '\', \'' + sid + '\', \'sync\')"><i class="ti ti-refresh"></i> Sync</button>' +
-      '<button class="gh-op-btn gh-op-btn-ghost" onclick="openRebaseDialog(\'' + pid + '\', \'' + sid + '\')" title="Rebase onto a ref"><i class="ti ti-git-merge"></i> Rebase</button>' +
-      '<button class="gh-op-btn gh-op-btn-ghost" onclick="openStashMenu(\'' + pid + '\', \'' + sid + '\')" title="Stash"><i class="ti ti-archive"></i></button>' +
-    '</div>' +
+    (sourceControl && statusKnown && (hasChanges || _ghCommitDrafts[_ghSelKey(t._projId, t.sourceId)]) ? _renderGitCommitForm(t, true) : '') +
+    (sourceControl ? (t.historyError ? _renderGitHistory(t, true) : '<details class="gh-history-disclosure" data-git-history="' + _projEsc(historyKey) + '"' +
+      (_ghHistoryOpen[historyKey] ? ' open' : '') + '><summary>History</summary>' + _renderGitHistory(t, true) + '</details>') : '') +
+    (sourceControl ? '<details class="gh-repository-settings" data-git-history="' + _projEsc(settingsKey) + '"' +
+      (_ghHistoryOpen[settingsKey] ? ' open' : '') + '><summary>Repository settings</summary><div class="gh-settings-content">' + configuration + '</div></details>' : operations) +
     '</fieldset>' +
-    (sourceControl ? _renderGitHistory(t) : '') +
   '</div>';
 }
 
@@ -5183,18 +5249,22 @@ async function configureGitUpstream(pid, sid) {
   if (branch !== null) await gitOp(pid, sid, 'tracking', { body: { remote: remote.trim(), branch: branch.trim() } });
 }
 
-function _renderGitCommitForm(t) {
+function _renderGitCommitForm(t, compact) {
   var pid = t._projId, sid = t.sourceId, key = _ghSelKey(pid, sid);
   var staged = ((t.status && t.status.files) || []).filter(function(file) { return file.staged; }).length;
   var draft = _ghCommitDrafts[key] || '';
+  var optionsKey = key + '|commit-options';
   return '<div class="gh-commit-form" id="gh-commit-' + _projEsc(key) + '">' +
     '<label class="gh-commit-label">Commit message<textarea class="proj-input gh-commit-message" rows="2" placeholder="Describe your changes" aria-label="Commit message for ' + _projEsc(t.label) + '"' +
       ' oninput="_updateGitCommitDraft(' + _gitJsArg(pid) + ',' + _gitJsArg(sid) + ',this)">' + _projEsc(draft) + '</textarea></label>' +
     '<div class="gh-ops-row"><button class="gh-op-btn gh-op-btn-primary" data-commit-ready data-staged="' + staged + '"' +
       (!draft.trim() || !staged ? ' disabled' : '') + ' onclick="commitProjectChanges(' + _gitJsArg(pid) + ',' + _gitJsArg(sid) + ',false)">Commit staged (' + staged + ')</button>' +
+    (compact ? '<details class="gh-commit-options" data-git-history="' + _projEsc(optionsKey) + '"' +
+      (_ghHistoryOpen[optionsKey] ? ' open' : '') + '><summary>Commit options</summary>' : '') +
     '<button class="gh-op-btn" data-commit-ready data-staged="' + (t.status && t.status.dirty || 0) + '"' +
-      (!draft.trim() || !t.status || !t.status.dirty ? ' disabled' : '') + ' onclick="commitProjectChanges(' + _gitJsArg(pid) + ',' + _gitJsArg(sid) + ',true)">Commit all changes</button></div>' +
-    '<span class="gh-source-hint">Stage files with +, then commit. Commit all changes includes nonignored untracked files.</span>' +
+      (!draft.trim() || !t.status || !t.status.dirty ? ' disabled' : '') + ' onclick="commitProjectChanges(' + _gitJsArg(pid) + ',' + _gitJsArg(sid) + ',true)">Commit all changes</button>' +
+    (compact ? '<p class="gh-source-hint">Includes unstaged changes and nonignored untracked files.</p></details>' : '') + '</div>' +
+    (!compact ? '<span class="gh-source-hint">Stage files with +, then commit. Commit all changes includes nonignored untracked files.</span>' : '') +
   '</div>';
 }
 
@@ -5211,13 +5281,15 @@ async function commitProjectChanges(pid, sid, stageAll) {
   return gitOp(pid, sid, 'commit', { body: { message: message, stageAll: stageAll === true } });
 }
 
-function _renderGitHistory(t) {
+function _renderGitHistory(t, compact) {
   if (t.historyError) return '<div class="gh-refresh-error" role="alert">' + _projEsc(t.historyError) + '</div>';
   if (!t.history) return '<div class="gh-source-hint">Loading commit history...</div>';
   var history = t.history;
   function group(title, commits, empty) {
+    if (compact && !commits.length && title !== 'Recent commits') return '';
     var key = _ghSelKey(t._projId, t.sourceId) + '|' + title;
-    var open = Object.prototype.hasOwnProperty.call(_ghHistoryOpen, key) ? _ghHistoryOpen[key] : title === 'Incoming commits';
+    var open = Object.prototype.hasOwnProperty.call(_ghHistoryOpen, key) ? _ghHistoryOpen[key]
+      : compact ? title === 'Recent commits' : title === 'Incoming commits';
     return '<details class="gh-history-group" data-git-history="' + _projEsc(key) + '"' + (open ? ' open' : '') + '><summary>' + title + ' (' + commits.length +
       (commits.length === history.limit ? '+' : '') + ')</summary><ol class="gh-history-list">' +
       commits.map(function(commit) {
@@ -5246,10 +5318,13 @@ function _getGhSel(projId, sid) {
   return _ghFileSelections[k];
 }
 
-function _renderGitFileList(t, pid, sid) {
+function _renderGitFileList(t, pid, sid, compact) {
   var files = (t.status && t.status.files) || [];
   if (!files.length) {
-    return '<div class="gh-files gh-files-empty"><i class="ti ti-check"></i> Working tree clean</div>';
+    if (compact && t.status && t.status.dirty) return '<p class="gh-refresh-error" role="alert">Changes detected, but file details are unavailable. Refresh to try again.</p>';
+    return compact
+      ? '<div class="gh-clean-state"><i class="ti ti-check" aria-hidden="true"></i><strong>No uncommitted changes</strong><p>Your next changes will appear here.</p></div>'
+      : '<div class="gh-files gh-files-empty"><i class="ti ti-check"></i> Working tree clean</div>';
   }
   var sel = _getGhSel(pid, sid);
   // Drop selections for files that no longer exist (handled the commit etc.).
@@ -5287,12 +5362,25 @@ function _renderGitFileList(t, pid, sid) {
   var hdr = '<div class="gh-files-header">' +
     '<span class="gh-files-count">' + files.length + ' changed</span>' +
     '<span class="gh-ops-spacer"></span>' +
+    (compact ? (files.some(function(file) { return !file.conflicted && (file.unstaged || file.untracked); })
+      ? '<button class="gh-mini-btn" onclick="stageGitChanges(' + _gitJsArg(t._projId) + ',' + _gitJsArg(t.sourceId) + ')">Stage all</button>' : '') +
+      '<details class="gh-actions-menu gh-selection-actions" id="gh-selection-' + _projEsc(_ghSelKey(t._projId, t.sourceId)) + '"' +
+      (sel.size ? '' : ' hidden') + '><summary class="gh-mini-btn" aria-label="Actions for selected files">' + sel.size + ' selected</summary><div class="gh-menu-content">' : '') +
     '<button class="gh-mini-btn" onclick="_ghSelectAll(\'' + pid + '\', \'' + sid + '\', true)">All</button>' +
     '<button class="gh-mini-btn" onclick="_ghSelectAll(\'' + pid + '\', \'' + sid + '\', false)">None</button>' +
     '<button class="gh-mini-btn" onclick="gitBulkOp(\'' + pid + '\', \'' + sid + '\', \'stage\')"><i class="ti ti-plus"></i> Stage selected</button>' +
     '<button class="gh-mini-btn gh-mini-btn-danger" onclick="gitBulkOp(\'' + pid + '\', \'' + sid + '\', \'discard\')"><i class="ti ti-trash"></i> Discard selected</button>' +
-  '</div>';
+    (compact ? '</div></details>' : '') + '</div>';
   return '<div class="gh-files">' + hdr + '<div class="gh-files-list">' + rows + '</div></div>';
+}
+
+function stageGitChanges(pid, sid) {
+  var target = ((_ghTargetsCache[pid] || {}).targets || []).find(function(item) { return item.sourceId === sid; });
+  if (!target || !target.status) return _showToast('Git status unavailable. Refresh before staging.', true);
+  var paths = (target.status.files || []).filter(function(file) { return !file.conflicted && (file.unstaged || file.untracked); })
+    .map(function(file) { return file.path; });
+  if (!paths.length) return _showToast('No unstaged changes to stage.', true);
+  return gitBulkOp(pid, sid, 'stage', paths);
 }
 
 function _gitFileStatusLabel(f) {
@@ -5311,6 +5399,22 @@ function _onGhFileToggle(projId, sid, el) {
   var sel = _getGhSel(projId, sid);
   var p = el.getAttribute('data-path');
   if (el.checked) sel.add(p); else sel.delete(p);
+  _syncGhSelectionActions(projId, sid);
+}
+
+function _syncGhSelectionActions(projId, sid) {
+  var actions = document.getElementById('gh-selection-' + _ghSelKey(projId, sid));
+  if (!actions) return;
+  var count = _getGhSel(projId, sid).size;
+  if (!count) {
+    if (actions.contains(document.activeElement)) {
+      var first = actions.closest('.gh-files').querySelector('.gh-file-check');
+      if (first) first.focus();
+    }
+    actions.open = false;
+  }
+  actions.hidden = !count;
+  actions.querySelector('summary').textContent = count + ' selected';
 }
 
 function _ghSelectAll(projId, sid, on) {
@@ -5323,6 +5427,7 @@ function _ghSelectAll(projId, sid, on) {
     var p = n.getAttribute('data-path');
     if (on) sel.add(p); else sel.delete(p);
   });
+  _syncGhSelectionActions(projId, sid);
 }
 
 /** Single-file op convenience wrapper. */
@@ -5712,17 +5817,16 @@ async function _refreshGitHubSection(projId) {
     // fall back to re-rendering the whole section so we never end up in a
     // state where the cache is fresh but the DOM still shows old data.
     var targetBody = host.querySelector('[data-git-targets]');
-    if (targetBody && !(host.contains(document.activeElement) && /^(INPUT|TEXTAREA)$/.test(document.activeElement.tagName))) {
-      host.querySelectorAll('[data-git-history]').forEach(function(details) {
-        _ghHistoryOpen[details.getAttribute('data-git-history')] = details.open;
-      });
+    if (targetBody && !host.querySelector('.gh-actions-menu[open]') &&
+      !(host.contains(document.activeElement) && /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName))) {
+      _rememberGitSections(host);
       targetBody.innerHTML = _renderGitTargetsBody(projId, sourceControl);
     }
     (data.targets || []).forEach(function(target) {
       if (target.operation) _monitorGitOperation(projId, target.sourceId, false);
       var row = Array.from(host.querySelectorAll('[data-git-source]')).find(function(item) { return item.getAttribute('data-git-source') === target.sourceId; });
       var controls = row && row.querySelector('fieldset');
-      if (controls) controls.disabled = !!target.operation;
+      if (controls) controls.disabled = !!target.operation || (sourceControl && !(target.status && target.status.isRepo && !target.status.error));
     });
     _ensureGitStream(projId, data.targets || []);
     var errorEl = host.querySelector('[data-git-error]');

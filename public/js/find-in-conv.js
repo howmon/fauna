@@ -6,9 +6,8 @@
 // Implementation notes:
 //   * We don't lean on the browser's native find (which Electron disables in
 //     packaged apps and also can't scope to the visible conv DOM).
-//   * Highlighting wraps text nodes in <mark class="find-hit">. We restore
-//     each modified element with a saved innerHTML snapshot when closing
-//     or re-searching — cheaper than walking the tree to unwrap.
+//   * Highlight only the current matching virtual row. Unwrap marks without
+//     replacing interactive DOM or retaining snapshots of recycled messages.
 //   * Search is plain-substring, case-insensitive. No regex (too easy to
 //     foot-gun for a chat search) but we strip diacritics on both sides so
 //     "cafe" finds "café".
@@ -29,7 +28,8 @@
   // Highlight bookkeeping
   var hits          = [];                 // Array<HTMLElement> (mark.find-hit)
   var currentIdx    = -1;
-  var modified      = [];                 // Array<{el, html}> for unhighlight
+  var searchRows    = [];
+  var searchRowIdx  = -1;
   var searchDebounce = null;
 
   function _norm(s) {
@@ -94,13 +94,12 @@
   }
 
   function _clearHighlights() {
-    // Restore original HTML for every element we touched. Walking the live
-    // DOM to unwrap <mark> nodes is more code and slower than restoring a
-    // snapshot.
-    for (var i = 0; i < modified.length; i++) {
-      try { modified[i].el.innerHTML = modified[i].html; } catch (_) {}
-    }
-    modified = [];
+    hits.forEach(function(mark) {
+      var parent = mark.parentNode;
+      if (!parent) return;
+      mark.replaceWith(document.createTextNode(mark.textContent));
+      parent.normalize();
+    });
     hits     = [];
     currentIdx = -1;
   }
@@ -110,8 +109,7 @@
     var needleNorm = _norm(needle);
     if (!needleNorm) return;
 
-    // Collect candidate elements: any element holding text inside a message
-    // body. We snapshot innerHTML before mutating so we can restore on close.
+    // Collect text within message bodies without replacing interactive elements.
     var bodies = root.querySelectorAll('.msg-body, .reasoning-panel, .think-text');
     if (!bodies.length) {
       // Fall back to direct children in case the conv has custom markup.
@@ -135,18 +133,12 @@
       while (walker.nextNode()) nodes.push(walker.currentNode);
       if (!nodes.length) return;
 
-      var anyHit = false;
       for (var i = 0; i < nodes.length; i++) {
         var node = nodes[i];
         var text = node.nodeValue;
         var textNorm = _norm(text);
         if (textNorm.indexOf(needleNorm) < 0) continue;
-        if (!anyHit) {
-          modified.push({ el: body, html: body.innerHTML });
-          anyHit = true;
-        }
-        // Walk through this single text node and wrap matches. Because we
-        // just snapshotted the parent's innerHTML, mutating is safe.
+        // Replace text nodes only; controls and their listeners stay intact.
         var frag = document.createDocumentFragment();
         var rest = text;
         var restNorm = textNorm;
@@ -174,12 +166,22 @@
   function _runSearch() {
     if (!bar) return;
     _clearHighlights();
+    searchRows = [];
+    searchRowIdx = -1;
+    if (window.faunaConversationViewport) window.faunaConversationViewport.clearSearch();
     var needle = (input.value || '').trim();
     var root   = _activeConvInner();
     if (!needle || !root) {
       counter.textContent = needle ? '0/0' : '';
       counter.classList.toggle('find-no-hits', !!needle);
       return;
+    }
+    if (window.faunaConversationViewport) {
+      searchRows = window.faunaConversationViewport.search(state.currentId, needle);
+      if (searchRows.length) {
+        _showVirtualRow(0, 1);
+        return;
+      }
     }
     _highlight(root, needle);
     if (!hits.length) {
@@ -194,8 +196,38 @@
 
   function _step(dir) {
     if (!hits.length) return;
+    if (searchRows.length) {
+      var next = currentIdx + dir;
+      if (next < 0 || next >= hits.length) {
+        _showVirtualRow((searchRowIdx + dir + searchRows.length) % searchRows.length, dir);
+        return;
+      }
+      currentIdx = next;
+      _focusCurrent();
+      return;
+    }
     currentIdx = (currentIdx + dir + hits.length) % hits.length;
     _focusCurrent();
+  }
+
+  function _showVirtualRow(index, direction) {
+    for (var attempt = 0; attempt < searchRows.length; attempt++) {
+      _clearHighlights();
+      var result = searchRows[index];
+      var node = window.faunaConversationViewport.reveal(result);
+      _highlight(node, input.value.trim());
+      result.count = hits.length;
+      if (hits.length) {
+        searchRowIdx = index;
+        currentIdx = direction < 0 ? hits.length - 1 : 0;
+        counter.classList.remove('find-no-hits');
+        _focusCurrent();
+        return;
+      }
+      index = (index + direction + searchRows.length) % searchRows.length;
+    }
+    counter.textContent = '0/0';
+    counter.classList.add('find-no-hits');
   }
 
   function _focusCurrent() {
@@ -204,7 +236,9 @@
     var cur = hits[currentIdx];
     if (!cur) return;
     cur.classList.add('find-hit-active');
-    counter.textContent = (currentIdx + 1) + '/' + hits.length;
+    var before = searchRows.slice(0, searchRowIdx).reduce(function(sum, result) { return sum + result.count; }, 0);
+    var total = searchRows.reduce(function(sum, result) { return sum + result.count; }, 0);
+    counter.textContent = searchRows.length ? (before + currentIdx + 1) + '/' + total : (currentIdx + 1) + '/' + hits.length;
     _scrollHitIntoView(cur);
   }
 
@@ -246,14 +280,17 @@
     if (input.value) _runSearch();
   }
 
-  function close() {
+  function close(options) {
     if (!bar) return;
     bar.classList.add('hidden');
     _clearHighlights();
+    searchRows = [];
+    searchRowIdx = -1;
+    if (window.faunaConversationViewport) window.faunaConversationViewport.clearSearch();
     if (counter) { counter.textContent = ''; counter.classList.remove('find-no-hits'); }
     // Return focus to the composer if available so typing keeps working.
     var composer = document.getElementById('chat-input');
-    if (composer && typeof composer.focus === 'function') composer.focus();
+    if (composer && typeof composer.focus === 'function' && (!options || options.restoreFocus !== false)) composer.focus();
   }
 
   function toggle() {

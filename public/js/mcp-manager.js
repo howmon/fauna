@@ -160,6 +160,10 @@ var mcpMgr = (function () {
         var canDeviceSignIn = oauthSt && oauthSt.authDiscovery && oauthSt.authDiscovery.deviceAuthorizationEndpoint;
         var canBrowserSignIn = oauthSt && oauthSt.authDiscovery && oauthSt.authDiscovery.registrationEndpoint && oauthSt.authDiscovery.tokenEndpoint && discoveredAuthUrl;
         var signInUrl = s.oauthAuthUrl || discoveredAuthUrl || '';
+        if ((oauthSt && oauthSt.requiresAuth) || signInUrl || lifecycleState === 'needs_auth') {
+          startStop += '<button class="mcp-row-btn" title="Sign in again" aria-label="Sign in again" onclick="mcpMgr.signIn(this.closest(\'.mcp-server-row\').dataset.id)">' +
+            '<i class="ti ti-login-2"></i></button>';
+        }
         oauthBadge = oauthSt && oauthSt.authorized
           ? '<span class="mcp-oauth-badge authorized" title="Authorized">✓ Auth</span>'
           : (canDeviceSignIn || canBrowserSignIn
@@ -435,6 +439,20 @@ var mcpMgr = (function () {
   // Spawns the server with --login and streams the output so the user can
   // see the device code URL, open it in their browser, and complete auth.
 
+  async function signIn(id) {
+    try {
+      var servers = await _api('GET', '/api/custom-mcp-servers');
+      if (!Array.isArray(servers) || !servers.some(function (s) { return s.id === id && s.transport === 'http'; })) {
+        throw new Error('The requested HTTP MCP server was not found.');
+      }
+      _servers = servers;
+      openAuthModal(id);
+    } catch (e) {
+      if (typeof showToast === 'function') showToast('Could not open MCP sign-in: ' + e.message, 'error');
+      else alert('Could not open MCP sign-in: ' + e.message);
+    }
+  }
+
   function openAuthModal(id) {
     var server = _servers.find(function (s) { return s.id === id; });
     if (!server) return;
@@ -475,6 +493,7 @@ var mcpMgr = (function () {
   function _startAuthStream(id) {
     var logEl = document.getElementById('mcp-auth-log');
     var hintEl = document.querySelector('.mcp-auth-modal-hint');
+    var session = _authModal;
 
     var sse = new EventSource('/api/custom-mcp-servers/' + id + '/auth-stream');
     if (_authModal) _authModal.sse = sse;
@@ -529,6 +548,7 @@ var mcpMgr = (function () {
     }
 
     sse.onmessage = function (evt) {
+      if (_authModal !== session) return;
       var msg;
       try { msg = JSON.parse(evt.data); } catch (_) { return; }
 
@@ -557,16 +577,30 @@ var mcpMgr = (function () {
           // The process that was running before auth has a stale (empty) token
           // cache in memory — stopping and starting gives it a clean read from
           // the keychain/file where the --login process just saved the token.
-          var authId = id;
-          _api('POST', '/api/custom-mcp-servers/' + authId + '/stop')
-            .catch(function () {})
+          _api('POST', '/api/custom-mcp-servers/' + id + '/stop')
             .then(function () {
-              return _api('POST', '/api/custom-mcp-servers/' + authId + '/start');
+              return _api('POST', '/api/custom-mcp-servers/' + id + '/start');
             })
-            .catch(function () {})
-            .then(function () { loadServers(); })
-            .catch(function () {});
-          setTimeout(function () { closeAuthModal(); }, 1800);
+            .then(function () {
+              return Promise.all([
+                _api('GET', '/api/custom-mcp-servers'),
+                _api('GET', '/api/custom-mcp-servers/' + id + '/oauth/status'),
+              ]);
+            })
+            .then(function (updated) {
+              _servers = updated[0];
+              _oauthStatus[id] = updated[1];
+              renderList();
+              if (_authModal !== session) return;
+              appendLine('Connected. Return to the conversation and submit your choice to continue.', 'ok');
+              if (hintEl) hintEl.textContent = 'Sign-in and reconnection complete.';
+              setTimeout(function () { if (_authModal === session) closeAuthModal(); }, 1800);
+            })
+            .catch(function (e) {
+              if (_authModal !== session) return;
+              appendLine('Signed in, but reconnection failed: ' + e.message + '. Close this window and retry when ready.', 'err');
+              if (hintEl) hintEl.textContent = 'Reconnection failed. Your sign-in was saved.';
+            });
         } else {
           appendLine('Process exited with code ' + code + '.', 'err');
           sse.close();
@@ -737,6 +771,7 @@ var mcpMgr = (function () {
     oauthSignIn: oauthSignIn,
     refreshHttpTools: refreshHttpTools,
     openAuthModal: openAuthModal,
+    signIn: signIn,
     closeAuthModal: closeAuthModal,
   };
 })();

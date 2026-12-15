@@ -229,6 +229,7 @@ function extractAndRenderWriteFile(messageEl, isHistoryLoad, convId) {
 
     if (isHistoryLoad) {
       updateWriteFileStatus('wf-block done', historyStatusText());
+      if (storeId) delete _wfContentStore[storeId];
       return;
     }
 

@@ -37,6 +37,7 @@ import { compressToolOutput } from '../lib/compress-tool-output.js';
 import { stashOutput } from '../lib/tool-output-cache.js';
 import { runShell, formatShellResultForLLM, isUnboundedRecursiveSearch, annotateRegistryBlock } from '../lib/shell-runner.js';
 import { runHooks } from '../lib/hooks-runtime.js';
+import { createTaskCoverage, hasUserFileDeferral } from '../lib/task-coverage.js';
 import {
   maybeRegister as registerDevServer,
   isDevServerCommand,
@@ -63,7 +64,7 @@ import { formatForSystemPrompt as factsForSystemPrompt, getStats as factsGetStat
 import { buildProjectProfile, formatProfileForPrompt } from '../lib/profile.js';
 import { extractFacts as extractMemoryFacts } from '../lib/memory-extractor.js';
 import { extractCorrections } from '../lib/failure-learning.js';
-import { buildAgentPolicy, discoverCustomizations, filterToolsByPolicy, resolveToolPolicy } from '../../lib/customization-registry.js';
+import { buildAgentPolicy, discoverCustomizations, expandToolAliases, filterToolsByPolicy, resolveToolPolicy } from '../../lib/customization-registry.js';
 import { getProjectSystemContext, buildContextPayload, getProject, appendAutonomousRunLog, resolveProjectSourceRoot, setWorkItemBrowserVerification, setWorkItemVerification } from '../../project-manager.js';
 import { estimateTokens, computeBudget } from '../lib/token-budget.js';
 import { summarizeHistory, formatActivityEvidence } from '../lib/summarize-history.js';
@@ -135,6 +136,7 @@ export function extractEmbeddedUserAction(rawResult, toolName) {
   if (action.customPlaceholder) normalized.customPlaceholder = String(action.customPlaceholder);
   if (action.url) normalized.url = String(action.url);
   if (action.code) normalized.code = String(action.code);
+  if (action.kind === 'mcp-auth' && action.serverId) normalized.serverId = String(action.serverId);
   return normalized;
 }
 
@@ -538,12 +540,28 @@ function buildCustomMcpContext(status) {
       : '';
     const error = server.lifecycle?.lastError ? `; last error: ${String(server.lifecycle.lastError).slice(0, 180)}` : '';
     const url = server.url ? `; url: ${server.url}` : '';
-    return `- ${server.name || server.id} (${server.transport || 'unknown'}, ${flags.join(', ')}${url}${toolNames}${error})`;
+    return `- ${server.name || server.id} [serverId: ${server.id}] (${server.transport || 'unknown'}, ${flags.join(', ')}${url}${toolNames}${error})`;
   }).join('\n');
 
-  return '\n## Enabled MCP Servers\n' +
-    'Fauna custom MCP servers are part of this chat context. Enabled HTTP MCP servers are auto-connected for chat when possible; running servers expose their tools as callable function tools. Stdio custom MCP servers are listed for awareness, but only HTTP custom MCP tools are currently callable from chat.\n' +
+  return '\n## Configured MCP Servers\n' +
+    'This is a local catalog, not a live health check. Cached tools are available without reconnecting. Only call fauna_connect_mcp for a specific enabled HTTP server when its capabilities are needed for the current task; provide the serverId and a task-specific reason. Never connect to unrelated servers just to check availability or sign-in. After connecting, use the returned callable tools. Historical errors on unrelated servers do not block your task and do not need to be reported. Stdio servers are listed for awareness but are not callable from chat.\n' +
     lines;
+}
+
+function customMcpAuthResult(serverId, serverName, error) {
+  const name = serverName || serverId;
+  return JSON.stringify({
+    ok: false, paused: true, error,
+    action: {
+      kind: 'mcp-auth', serverId,
+      title: 'Sign in to ' + name,
+      prompt: name + ' requires sign-in for this task. Select Sign in again to open the sign-in window, then submit your choice when you are ready.',
+      options: [
+        { id: 'retry', label: 'I signed in; retry', response: 'I completed sign-in to ' + name + '. Retry the required MCP connection and continue the previous task.', recommended: true },
+        { id: 'skip', label: 'Continue without ' + name, response: 'Continue the previous task without ' + name + '. If it is required, explain what remains blocked instead.' },
+      ],
+    },
+  });
 }
 
 // ── Skills manifest (VS Code Copilot-style) ──────────────────────────────
@@ -628,6 +646,7 @@ export function registerChatRoute(app, {
   psAcquire = () => {},
   psRelease = () => {},
   setActiveModel = () => {},
+  getAvailableModels = null,
   getMainWindows = () => [],
   registerBackgroundBrowser = () => {},
   sendNotification = (title, body) => { console.log(`[notification] ${title}: ${body}`); },
@@ -926,6 +945,7 @@ export function registerChatRoute(app, {
     let verificationRevision = 0;
     const timedOutValidations = new Map();
     const successfulValidations = new Map();
+    let taskCoverage = null;
 
     // Deploy gate (Codex-style publish hook). Runs ONLY when autonomous,
     // a command is configured, AND the client passed deployApproved:true on
@@ -944,9 +964,6 @@ export function registerChatRoute(app, {
       && !!bodyDeployApproved
       ? effectiveDeploy.command.trim()
       : '';
-
-    // Track the active conversation model so heartbeat/workflows/teams use the same one
-    setActiveModel(model);
 
     let customizationRecords = [];
     try {
@@ -1049,6 +1066,15 @@ export function registerChatRoute(app, {
       return { added: n - lcs, removed: m - lcs };
     };
     const send = (obj) => {
+      if (obj?.type === 'task_result' && taskCoverage?.hasItems()) {
+        const coverage = taskCoverage.report();
+        obj = { ...obj, verification: { ...obj.verification, coverage } };
+        if (obj.status === 'DONE' && !coverage.complete) {
+          obj = { ...obj, status: 'BLOCKED',
+            content: 'Completion blocked: unresolved work-item verification or user constraints: ' + coverage.unresolved.join(', ') };
+        }
+        if (durableRunId) runStore.update(durableRunId, { taskCoverage: taskCoverage.snapshot() });
+      }
       if (obj && obj.type === 'done' && _turnEdits.length > 0 && _reqConvId) {
         const files = _turnEdits.map(e => {
           let after = '';
@@ -1103,6 +1129,37 @@ export function registerChatRoute(app, {
       const llmProviderId = _llm.providerId;
       const llmCapabilities = resolveModelCapabilities({ providerId: llmProviderId, model, supports: llmSupports });
       const allMessages = [];
+
+      if (llmProviderId === 'copilot' && getAvailableModels) {
+        const availableModels = await getAvailableModels();
+        if (upstreamAbort.signal.aborted) throw new Error('Model discovery cancelled');
+        if (!availableModels.length) throw new Error('No chat models are available for this Copilot account. Check your model access and try again.');
+        if (!availableModels.some(candidate => candidate.id === model)) {
+          const action = {
+            kind: 'model-selection',
+            title: 'Choose an available model',
+            prompt: `The requested model "${model}" is not available for this Copilot account. Choose a model to continue the previous request. This choice applies to this turn; your agent's configured models will not change.`,
+            allowCustom: false,
+            options: availableModels.map(candidate => ({
+              id: candidate.id,
+              label: candidate.name || candidate.id,
+              response: `Continue the previous request using ${candidate.name || candidate.id} (${candidate.id}).`,
+              modelPolicy: { source: 'user', model: candidate.id, models: [candidate.id] },
+            })),
+          };
+          const pause = durableRunId && runStore
+            ? runStore.pause(durableRunId, { type: 'user_action', prompt: action.prompt, payload: action })
+            : null;
+          send({ type: 'content', content: '**Paused:** ' + action.prompt });
+          send({ type: 'requires_user_action', action: pause ? { ...action, pauseId: pause.id } : action });
+          send({ type: 'task_result', status: 'NEEDS-INPUT', content: action.prompt });
+          send({ type: 'done', finish_reason: 'awaiting_user_action' });
+          res.end();
+          return;
+        }
+      }
+      // Only a validated model should become the background-workflow default.
+      setActiveModel(model);
 
       const baseHookPayload = {
         agentName: agentName || null,
@@ -1274,10 +1331,35 @@ export function registerChatRoute(app, {
       }
       let mcpTools;
       const customMcpToolNames = new Set();
+      const customMcpToolOwners = new Map();
+      let customMcpServers = [];
       let customMcpCtx = '';
+      const onCustomMcpProgress = ({ serverId, serverName, state, toolCount, error, authRequired }) => {
+        const callId = 'mcp-discovery-' + serverId;
+        if (state === 'connecting') {
+          const label = 'Connect to ' + serverName;
+          send({ type: 'tool_call', callId, name: 'mcp_discovery', label,
+            activity: { kind: 'tool', label, toolName: 'mcp_discovery' } });
+        } else {
+          send({ type: 'tool_activity_result', callId, name: 'mcp_discovery',
+            status: state === 'error' ? 'failed' : 'completed',
+            summary: state === 'error' ? error : toolCount + ' tools available' });
+          if (state === 'error' && !upstreamAbort.signal.aborted) {
+            send({ type: 'notice', message: serverName + ': ' + error,
+              ...(authRequired ? { action: { kind: 'mcp-sign-in', serverId } } : {}) });
+          }
+        }
+      };
       if (!isCLI && !noTools && llmSupports.tools && customMcp?.getTools) {
         try {
-          const customTools = await customMcp.getTools({ autoStartEnabled: true });
+          const cachedTools = await customMcp.getTools({
+            cachedOnly: true,
+            signal: upstreamAbort.signal,
+          });
+          const nativeNames = new Set(SELF_TOOL_DEFS.map(t => t.function?.name || t.name));
+          nativeNames.add('fauna_connect_mcp');
+          const customTools = Array.isArray(cachedTools)
+            ? cachedTools.filter(t => !nativeNames.has(t.function?.name || t.name)) : [];
           if (Array.isArray(customTools) && customTools.length) {
             mcpTools = [...(mcpTools || []), ...customTools];
             for (const tool of customTools) {
@@ -1286,10 +1368,34 @@ export function registerChatRoute(app, {
             }
           }
         } catch (e) {
+          if (upstreamAbort.signal.aborted) throw e;
           console.warn('[chat] custom MCP tool discovery failed:', e?.message || e);
+          send({ type: 'notice', message: 'MCP tool discovery failed: ' + e.message });
         }
         try {
-          if (customMcp?.getStatus) customMcpCtx = buildCustomMcpContext(await customMcp.getStatus({ includeTools: true }));
+          if (customMcp?.getStatus) {
+            const status = await customMcp.getStatus({ includeTools: true, cachedOnly: true });
+            customMcpCtx = buildCustomMcpContext(status);
+            customMcpServers = (status?.servers || []).filter(s => s.enabled && s.transport === 'http');
+            for (const server of customMcpServers) {
+              for (const name of server.tools || []) {
+                if (customMcpToolNames.has(name) && !customMcpToolOwners.has(name)) customMcpToolOwners.set(name, server.id);
+              }
+            }
+            if (customMcpServers.length) {
+              mcpTools = [...(mcpTools || []), {
+                type: 'function',
+                function: {
+                  name: 'fauna_connect_mcp',
+                  description: 'Load tools from one configured MCP server only when needed for the current task. This discovers schemas; it does not execute the loaded tools or bypass tool permissions. Do not check unrelated servers.',
+                  parameters: { type: 'object', properties: {
+                    serverId: { type: 'string', description: 'Server ID from the configured MCP catalog.' },
+                    reason: { type: 'string', description: 'Why this server is required for the current user task.' },
+                  }, required: ['serverId', 'reason'], additionalProperties: false },
+                },
+              }];
+            }
+          }
         } catch (e) {
           console.warn('[chat] custom MCP status failed:', e?.message || e);
         }
@@ -1306,6 +1412,7 @@ export function registerChatRoute(app, {
       // forcing it to re-derive that from the transcript.
       let activePlanCtx = '';
       let taskPlan = null;
+      let previousTaskCoverage = null;
       if (!isDelegation && !(isolateContext && noTools) && req.body?.conversationId
         && (taskRequirements.state.continuation || taskRequirements.state.refinement)) {
         if (runStore) {
@@ -1313,10 +1420,25 @@ export function registerChatRoute(app, {
             run.id !== durableRunId && (run.projectId || null) === (projectId || null)
             && run.taskContext?.goal === taskRequirements.state.goal && run.taskPlan);
           taskPlan = previous?.taskPlan || null;
+          previousTaskCoverage = previous?.taskCoverage || null;
           if (taskPlan && durableRunId) runStore.update(durableRunId, { taskPlan });
         } else {
           taskPlan = getActivePlanForConv(req.body.conversationId);
         }
+      }
+      if (previousTaskCoverage?.items?.length || hasUserFileDeferral(taskRequirements.state.currentRequest)) {
+        taskCoverage = createTaskCoverage({ root: verificationProjectRoot, previous: previousTaskCoverage,
+          currentRequest: taskRequirements.state.currentRequest });
+      }
+      const persistTaskCoverage = () => {
+        if (!taskCoverage?.hasItems()) return;
+        if (durableRunId) runStore.update(durableRunId, { taskCoverage: taskCoverage.snapshot() });
+        send({ type: 'task_coverage', coverage: taskCoverage.report() });
+      };
+      if (taskCoverage?.hasItems()) {
+        activePlanCtx += '\n## Work-item coverage (assistant assessment, not authorization)\n' +
+          JSON.stringify(taskCoverage.report()) + '\nPrior-run checks must be rerun before claiming current verification.';
+        persistTaskCoverage();
       }
       try {
         const _activePlan = taskPlan;
@@ -1329,7 +1451,7 @@ export function registerChatRoute(app, {
           const lines = _activePlan.items.slice(0, 30).map(it =>
             `${_statusGlyph(it.status)} ${String(it.title || '').slice(0, 180)}`
           ).join('\n');
-          activePlanCtx =
+          activePlanCtx +=
             '\n## Active Plan (from fauna_plan — DO NOT restate, just keep advancing it)\n' +
             (_activePlan.explanation ? _activePlan.explanation + '\n' : '') +
             lines +
@@ -1960,6 +2082,13 @@ export function registerChatRoute(app, {
         runId: runId || null,
         convId: req.body?.conversationId || null,
         _activePlanState: taskPlan,
+        updateTaskCoverage: (items) => {
+          taskCoverage ||= createTaskCoverage({ root: verificationProjectRoot,
+            currentRequest: taskRequirements.state.currentRequest });
+          const result = taskCoverage.update(items);
+          if (result.ok) persistTaskCoverage();
+          return result;
+        },
         activeAgentName: agentName || null,
         getVerificationFiles: () => [...changedVerificationFiles],
         recordFileEdit: (absPath, oldContent) => {
@@ -2321,7 +2450,12 @@ export function registerChatRoute(app, {
       }
       if (Array.isArray(mcpTools) && mcpTools.length && !noTools && effectiveToolPolicy && effectiveToolPolicy.source && effectiveToolPolicy.source !== 'default') {
         const _beforePolicyCount = mcpTools.length;
+        // Discovery does not grant execution: loaded schemas are independently policy-filtered.
+        const connector = mcpTools.find(tool => tool.function?.name === 'fauna_connect_mcp');
+        const allowedNames = effectiveToolPolicy.expandedTools || expandToolAliases(effectiveToolPolicy.tools || []);
+        const allowsExternalTools = allowedNames.some(name => !name.startsWith('fauna_'));
         mcpTools = filterToolsByPolicy(mcpTools, effectiveToolPolicy);
+        if (connector && allowsExternalTools && !mcpTools.includes(connector)) mcpTools.push(connector);
         if (mcpTools.length !== _beforePolicyCount) {
           console.log(`[chat] tool-policy applied (${effectiveToolPolicy.source}): ${_beforePolicyCount}→${mcpTools.length} tools`);
         }
@@ -2485,6 +2619,7 @@ export function registerChatRoute(app, {
       const MAX_INSPECTION_ONLY_NUDGES = 3;
       let validationRequiredNudges = 0;
       let incompletePlanNudges = 0;
+      let incompleteCoverageNudges = 0;
       const MAX_VALIDATION_REQUIRED_NUDGES = 2;
       let runtimeVerificationUsed = false;
       let runtimeVerificationNudges = 0;
@@ -2664,6 +2799,10 @@ export function registerChatRoute(app, {
           if (FILE_OBSERVATION_TOOLS.has(key.split('|')[0])) toolCallsSeen.delete(key);
         }
         verificationRevision++;
+        if (taskCoverage?.hasItems()) {
+          taskCoverage.invalidate();
+          persistTaskCoverage();
+        }
         if (projectId && workItemId) setWorkItemVerification(projectId, workItemId, null);
         codeMutationUsed = true;
         validationToolUsed = false;
@@ -2684,7 +2823,7 @@ export function registerChatRoute(app, {
         if (/(?:^|\s)(?:>|>>|1>|2>|&>)\s*[^\s]+/.test(text)) return false;
         return true;
       };
-      const _isValidationShellCommand = (command) => /\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:test|lint|typecheck|check|build)\b|\b(?:tsc|eslint|vitest|jest|pytest|cargo\s+test|go\s+test|mvn\s+test|gradle\s+test)\b/i.test(String(command || ''));
+      const _isValidationShellCommand = (command) => /\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:test|lint|typecheck|check|build)\b|\b(?:node\s+--(?:test|check)|tsc|eslint|vitest|jest|pytest|cargo\s+test|go\s+test|mvn\s+test|gradle\s+test)\b/i.test(String(command || ''));
       const _isRuntimeVerificationTool = (toolName, args) => {
         if (toolName === 'fauna_browser') {
           return /^(?:extract|evaluate|eval|screenshot)$/i.test(String(args?.action || ''));
@@ -3337,6 +3476,7 @@ export function registerChatRoute(app, {
           // happens synchronously after the awaited work resolves, which JS's
           // single-threaded event loop serializes for us.
           const _executeOneCall = async (tc, args, toolName, callKey) => {
+            let coverageFiles = null;
             if (upstreamAbort.signal.aborted) throw new Error('Cancelled by user');
             // Send human-readable tool status to the client
             const activity = buildToolActivityDescriptor(toolName, args);
@@ -3365,6 +3505,11 @@ export function registerChatRoute(app, {
               });
             }, 1000);
             try {
+              if (taskCoverage?.hasItems()
+                && ((toolName === 'fauna_shell_exec' && _isValidationShellCommand(args?.command))
+                  || (toolName === 'fauna_browser' && args?.action === 'verify'))) {
+                coverageFiles = taskCoverage.capture();
+              }
               let result;
 
               // Route to widget RPC bridge first (ephemeral, per-conversation tools).
@@ -3393,13 +3538,60 @@ export function registerChatRoute(app, {
                 if (!telegramManagement) result = JSON.stringify({ ok: false, error: 'Unattended Fauna management is not authorized for this request. Enable it on the desktop.' });
                 else result = JSON.stringify(await telegramManagement.execute(args, upstreamAbort.signal));
               }
-              // Route to custom MCP servers discovered from Settings -> Custom Servers.
+              else if (toolName === 'fauna_connect_mcp') {
+                if (!mcpTools?.some(t => t.function?.name === toolName)) throw new Error('MCP discovery is not available for this request');
+                if (typeof args.reason !== 'string' || !args.reason.trim()) throw new Error('A task-specific MCP connection reason is required');
+                const status = await customMcp.getStatus({ cachedOnly: true });
+                const server = status?.servers?.find(s => s.id === args.serverId && s.enabled && s.transport === 'http');
+                if (!server) throw new Error('The requested enabled HTTP MCP server was not found');
+                try {
+                  const loaded = await customMcp.getTools({
+                    serverIds: [server.id], autoStartEnabled: true, throwOnError: true,
+                    signal: upstreamAbort.signal, onProgress: onCustomMcpProgress,
+                  });
+                  const reservedNames = new Set([
+                    ...(mcpTools || []).map(t => t.function?.name || t.name),
+                    ...SELF_TOOL_DEFS.map(t => t.function?.name || t.name),
+                  ]);
+                  const flags = computeToolFlags({ messages: intentMessages, systemPrompt, isDelegation, isCLI, noTools });
+                  if (enableDynamicWidgets) flags.widget = true;
+                  const allowed = filterToolsByPolicy(filterToolSchemas(loaded, flags), effectiveToolPolicy);
+                  const newTools = [];
+                  for (const tool of allowed) {
+                    const name = tool.function?.name || tool.name;
+                    if (!name || reservedNames.has(name)) continue;
+                    reservedNames.add(name);
+                    customMcpToolNames.add(name);
+                    customMcpToolOwners.set(name, server.id);
+                    newTools.push(tool);
+                  }
+                  mcpTools = [...mcpTools, ...newTools];
+                  const available = allowed.filter(t => customMcpToolNames.has(t.function?.name || t.name)
+                    && customMcpToolOwners.get(t.function?.name || t.name) === server.id)
+                    .map(t => ({ name: t.function?.name || t.name, description: t.function?.description || t.description || '' }));
+                  result = JSON.stringify({ ok: available.length > 0, serverId: server.id, tools: available,
+                    ...(available.length ? {} : { error: 'This server has no callable tools under the current tool policy, or its names conflict with existing tools.' }) });
+                } catch (error) {
+                  if (upstreamAbort.signal.aborted || !error.authRequired) throw error;
+                  result = customMcpAuthResult(server.id, server.name, error.message);
+                }
+              }
+              // Route directly to the connected owner, never probe unrelated servers.
               else if (toolName !== 'fauna_browser' && customMcpToolNames.has(toolName) && customMcp?.callTool) {
-                result = await withTimeout(
-                  customMcp.callTool(toolName, args),
-                  30000,
-                  'custom MCP tool "' + toolName + '"'
-                );
+                if (!mcpTools?.some(t => (t.function?.name || t.name) === toolName)) throw new Error('This MCP tool is not allowed for the current request');
+                try {
+                  const owner = customMcpToolOwners.get(toolName);
+                  result = await withTimeout(
+                    owner ? customMcp.callTool(toolName, args, { serverId: owner }) : customMcp.callTool(toolName, args),
+                    30000,
+                    'custom MCP tool "' + toolName + '"'
+                  );
+                } catch (error) {
+                  if (upstreamAbort.signal.aborted || !error.authRequired) throw error;
+                  send({ type: 'notice', message: error.serverName + ': ' + error.message,
+                    action: { kind: 'mcp-sign-in', serverId: error.serverId } });
+                  result = customMcpAuthResult(error.serverId, error.serverName, error.message);
+                }
               }
               // Route to self-tools (memory, models, settings, etc.)
               else if (isSelfTool(toolName)) {
@@ -3616,6 +3808,17 @@ export function registerChatRoute(app, {
                 }
                 persistBrowserVerification();
               }
+              if (coverageFiles) {
+                let observed;
+                try { observed = typeof result === 'string' ? JSON.parse(result) : result; }
+                catch { observed = { ok: false, error: 'No structured execution result.' }; }
+                const evidence = taskCoverage.recordCheck({ id: tc.id, command: args.command || '',
+                  cwd: commandWorkingDirectory(args.command, args.cwd || verificationProjectRoot),
+                  result: toolFailed ? { ok: false } : observed,
+                  browser: toolName === 'fauna_browser', files: coverageFiles });
+                toolContent += '\n\n[Host work-item evidence] ' + JSON.stringify(evidence);
+                persistTaskCoverage();
+              }
               send({ type: 'tool_activity_result', callId: tc.id, name: toolName, ...activityResult });
               allMessages.push({ role: 'tool', tool_call_id: tc.id, content: toolContent });
               toolResultKeyByCallId.set(tc.id, callKey);
@@ -3722,6 +3925,9 @@ export function registerChatRoute(app, {
             const args = scopeSelfToolArgs(toolName,
               normalizeInteractiveAuthCommand(toolName, JSON.parse(tc.function.arguments || '{}')),
               scaffoldIntentCwd || verificationProjectRoot);
+            if (taskCoverage?.hasItems() && toolName === 'fauna_shell_exec' && _isValidationShellCommand(args?.command)) {
+              args.structured = true;
+            }
             const callKey = toolName + '|' + JSON.stringify(args);
 
             // No numeric tool-call cap. Runaway loops are caught by the
@@ -3736,6 +3942,7 @@ export function registerChatRoute(app, {
             }
             if (toolCallsSeen.has(callKey) && toolName !== 'fauna_workitem_verify'
               && toolName !== 'fauna_browser'
+              && !(toolName === 'fauna_plan' && args.workItems !== undefined)
               && !(toolName === 'fauna_shell_exec' && _isValidationShellCommand(args?.command))) {
               allMessages.push({ role: 'tool', tool_call_id: tc.id, content: toolCallsSeen.get(callKey) });
               continue;
@@ -3893,7 +4100,8 @@ export function registerChatRoute(app, {
           allMessages.push({ role: 'user', content: 'Your previous response was cut off mid-output. Continue EXACTLY where you left off — do NOT repeat anything already written. Do NOT narrate or explain, just output the remaining content.' });
           // keep continueLoop = true
         } else {
-          const completionRequested = !/^\s*(?:TASK_FAILED|BLOCKED|NEEDS-INPUT)\s*:/i.test(assistantText || '');
+          const completionRequested = !/^\s*(?:TASK_FAILED|BLOCKED|NEEDS-INPUT)\s*:/i.test(assistantText || '')
+            && !requiredInputActionFromText(assistantText);
           if (codeMutationUsed && _claimsVerifiedBrowserOutcome(assistantText)) {
             browserVerificationForced = true;
             browserVerificationRequired = true;
@@ -3981,6 +4189,21 @@ export function registerChatRoute(app, {
               send({ type: 'error', code: 'task_plan_incomplete', error });
               send({ type: 'task_result', status: 'BLOCKED', content: error });
               send({ type: 'done', finish_reason: 'task_plan_incomplete' });
+              continueLoop = false;
+            }
+          } else if (completionRequested && (autonomousMode || _writeIntentTurn)
+            && taskCoverage?.hasItems() && !taskCoverage.report().complete) {
+            const coverage = taskCoverage.report();
+            if (incompleteCoverageNudges++ < 2) {
+              allMessages.push({ role: 'assistant', content: assistantText || '' });
+              allMessages.push({ role: 'user', content: '[System: Registered requirements are not verified: ' +
+                JSON.stringify(coverage) + '. Finish the required work, run current checks, and update workItems using host evidence IDs. ' +
+                'Smoke tests do not prove behavior. Do not weaken classifications/targets or drop requirements. Report BLOCKED: for genuine blockers.]' });
+            } else {
+              const error = 'Completion blocked: unresolved work-item verification or user constraints: ' + coverage.unresolved.join(', ');
+              send({ type: 'error', code: 'task_coverage_incomplete', error });
+              send({ type: 'task_result', status: 'BLOCKED', content: error });
+              send({ type: 'done', finish_reason: 'task_coverage_incomplete' });
               continueLoop = false;
             }
           } else if (completionRequested && verificationCommand && !qaRan

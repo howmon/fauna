@@ -214,7 +214,112 @@ describe('custom MCP bridge', () => {
     expect(JSON.stringify(diagnostics)).not.toContain('cred-secret');
   });
 
-  it('auto-connects enabled HTTP servers during chat tool discovery', async () => {
+  it('uses a network-free cache and contacts only the explicitly selected enabled MCP', async () => {
+    const configDir = '/tmp/fauna-test-lazy';
+    globalThis.__memFs.set(configDir + '/custom-mcp-servers.json', JSON.stringify([
+      { id: 'music', name: 'Music', transport: 'http', url: 'https://music.example.test/mcp', enabled: true, running: true },
+      { id: 'figma', name: 'Figma', transport: 'http', url: 'https://figma.example.test/mcp', enabled: true },
+      { id: 'disabled', name: 'Disabled', transport: 'http', url: 'https://disabled.example.test/mcp', enabled: false },
+    ]));
+    const actualFetch = globalThis.fetch;
+    const fetchMock = vi.fn(async (url, opts) => {
+      expect(url).toBe('https://figma.example.test/mcp');
+      const { id, method } = JSON.parse(opts.body);
+      if (method === 'initialize') return Response.json({ jsonrpc: '2.0', id, result: {} });
+      if (method === 'tools/list') return Response.json({ jsonrpc: '2.0', id, result: { tools: [{ name: 'design_lookup' }] } });
+      if (method === 'tools/call') return Response.json({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: 'design' }] } });
+      throw new Error('Unexpected request: ' + method);
+    });
+    globalThis.fetch = fetchMock;
+    const bridge = createCustomMcpBridge({ faunaConfigDir: configDir, extBridge: { broadcastStatus: vi.fn() } });
+    try {
+      const onProgress = vi.fn();
+      expect(await bridge.getTools({ cachedOnly: true, onProgress })).toEqual([]);
+      expect((await bridge.getStatus({ includeTools: true, cachedOnly: true })).toolCount).toBe(0);
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(onProgress).not.toHaveBeenCalled();
+      for (const id of ['missing', 'disabled']) {
+        await expect(bridge.getTools({ serverIds: [id], autoStartEnabled: true })).rejects.toThrow('not found');
+      }
+      expect(fetchMock).not.toHaveBeenCalled();
+      const tools = await bridge.getTools({ serverIds: ['figma'], autoStartEnabled: true, throwOnError: true });
+      expect(tools.map(t => t.function.name)).toEqual(['design_lookup']);
+      expect(await bridge.callTool('design_lookup', {}, { serverId: 'figma' })).toBe('design');
+      const calls = fetchMock.mock.calls.length;
+      expect(await bridge.getTools({ cachedOnly: true, onProgress })).toEqual(tools);
+      expect((await bridge.getStatus({ includeTools: true, cachedOnly: true })).servers.find(s => s.id === 'figma').tools).toEqual(['design_lookup']);
+      await expect(bridge.callTool('unknown', {})).rejects.toThrow('not found');
+      await expect(bridge.callTool('design_lookup', {}, { serverId: 'music' })).rejects.toThrow('not found');
+      expect(fetchMock).toHaveBeenCalledTimes(calls);
+      expect(onProgress).not.toHaveBeenCalled();
+    } finally {
+      bridge.cleanup();
+      globalThis.fetch = actualFetch;
+    }
+  });
+
+  it('preserves a rejected token, reports auth required, and reconnects only its owner after replacement', async () => {
+    const configDir = '/tmp/fauna-test-expired';
+    const configPath = configDir + '/custom-mcp-servers.json';
+    process.env.FAUNA_CREDENTIALS_FILE = configDir + '/credentials.json';
+    globalThis.__memFs.set(configPath, JSON.stringify(['music', 'healthy'].map(id => ({
+      id, name: id, transport: 'http', url: 'https://' + id + '.example.test/mcp', enabled: true,
+    }))));
+    const actualFetch = globalThis.fetch;
+    const fetchMock = vi.fn(async (url, opts) => {
+      const { id, method } = JSON.parse(opts.body);
+      const music = url.includes('music.');
+      if (method === 'initialize') return Response.json({ jsonrpc: '2.0', id, result: {} });
+      if (method === 'tools/list') return Response.json({ jsonrpc: '2.0', id, result: { tools: [{ name: music ? 'music_lookup' : 'healthy_lookup' }] } });
+      if (method === 'tools/call') {
+        if (music && opts.headers.Authorization === 'Bearer old-fixture-token') {
+          return new Response('Unauthorized', { status: 401 });
+        }
+        return Response.json({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: 'ok' }] } });
+      }
+      throw new Error('Unexpected method: ' + method);
+    });
+    globalThis.fetch = fetchMock;
+    const bridge = createCustomMcpBridge({ faunaConfigDir: configDir, extBridge: { broadcastStatus: vi.fn() } });
+    try {
+      const posts = new Map();
+      bridge.register({ get() {}, post: (path, fn) => posts.set(path, fn), put() {}, delete() {} });
+      const res = { json: vi.fn(), status() { return this; } };
+      const saveToken = token => {
+        posts.get('/api/custom-mcp-servers/:id/oauth/token')({ params: { id: 'music' }, body: { accessToken: token } }, res);
+        expect(res.json).toHaveBeenLastCalledWith({ ok: true, authorized: true });
+      };
+      saveToken('old-fixture-token');
+      await bridge.getTools({ serverIds: ['music', 'healthy'], autoStartEnabled: true, throwOnError: true });
+      const callsBefore = fetchMock.mock.calls.length;
+      await expect(bridge.callTool('music_lookup', {})).rejects.toMatchObject({
+        status: 401, authRequired: true, serverId: 'music', serverName: 'music',
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(callsBefore + 1);
+      const status = await bridge.getStatus({ includeTools: true, cachedOnly: true });
+      expect(status.servers.find(s => s.id === 'music')).toMatchObject({
+        running: false, auth: { authorized: false, hasCredential: true }, lifecycle: { state: 'needs_auth' }, tools: [],
+      });
+      expect((await bridge.getTools({ cachedOnly: true })).map(t => t.function.name)).toEqual(['healthy_lookup']);
+      const saved = JSON.parse(globalThis.__memFs.get(configPath));
+      expect(resolveCredential(saved.find(s => s.id === 'music').auth.credentialId).data.accessToken).toBe('old-fixture-token');
+      saveToken('new-fixture-token');
+      expect((await bridge.getTools({ serverIds: ['music'], autoStartEnabled: true, throwOnError: true })).map(t => t.function.name)).toEqual(['music_lookup']);
+      expect(await bridge.callTool('music_lookup', {})).toBe('ok');
+      const initCalls = fetchMock.mock.calls.filter(([, opts]) => JSON.parse(opts.body).method === 'initialize');
+      expect(initCalls.filter(([url]) => url.includes('healthy.'))).toHaveLength(1);
+      expect(initCalls.filter(([url]) => url.includes('music.')).map(([, opts]) => opts.headers.Authorization))
+        .toEqual(['Bearer old-fixture-token', 'Bearer new-fixture-token']);
+      expect((await bridge.getStatus()).servers.find(s => s.id === 'music').auth.authorized).toBe(true);
+    } finally {
+      bridge.cleanup();
+      globalThis.fetch = actualFetch;
+      delete process.env.FAUNA_CREDENTIALS_FILE;
+      resetCreds();
+    }
+  });
+
+  it('connects enabled HTTP servers during explicit tool discovery', async () => {
     const configDir = '/tmp/fauna-test';
     const configPath = configDir + '/custom-mcp-servers.json';
     globalThis.__memFs.set(configPath, JSON.stringify([{
@@ -321,6 +426,135 @@ describe('custom MCP bridge', () => {
 
       const status = await bridge.getStatus({ includeTools: true });
       expect(status.servers[0].lifecycle.state).toBe('needs_auth');
+    } finally {
+      globalThis.fetch = previousFetch;
+    }
+  });
+
+  it('uses the matching SSE reply without waiting for a persistent connection to close', async () => {
+    const configDir = '/tmp/fauna-test-streaming-mcp';
+    globalThis.__memFs.set(configDir + '/custom-mcp-servers.json', JSON.stringify([{
+      id: 'streaming', name: 'Streaming', transport: 'http',
+      url: 'https://streaming.example.test/mcp', enabled: true,
+    }]));
+    const cancel = vi.fn();
+    const previousFetch = globalThis.fetch;
+    globalThis.fetch = vi.fn(async (_url, options) => {
+      const request = JSON.parse(options.body);
+      if (request.method === 'initialize') return Response.json({ id: request.id, result: {} });
+      const text = ': keepalive\r\n\r\n' +
+        'data: {"jsonrpc":"2.0","method":"notifications/progress","params":{}}\r\n\r\n' +
+        'data: {"jsonrpc":"2.0","id":"other","result":{"tools":[]}}\r\n\r\n' +
+        `data: {"jsonrpc":"2.0","id":${request.id},\r\n` +
+        'data: "result":{"tools":[{"name":"lookup","description":"Caf\u00e9"}]}}\r\n\r\n';
+      const bytes = new TextEncoder().encode(text);
+      const cuts = [0, text.indexOf('\r') + 1, bytes.indexOf(0xc3) + 1, bytes.length];
+      return new Response(new ReadableStream({
+        start(controller) {
+          for (let i = 1; i < cuts.length; i++) controller.enqueue(bytes.slice(cuts[i - 1], cuts[i]));
+        },
+        cancel,
+      }), { headers: { 'content-type': 'text/event-stream' } });
+    });
+    try {
+      const bridge = createCustomMcpBridge({ faunaConfigDir: configDir, extBridge: {} });
+      const tools = await bridge.getTools({ autoStartEnabled: true });
+      expect(tools.map(tool => tool.function)).toEqual([
+        expect.objectContaining({ name: 'lookup', description: 'Caf\u00e9' }),
+      ]);
+      expect(cancel).toHaveBeenCalledOnce();
+    } finally {
+      globalThis.fetch = previousFetch;
+    }
+  });
+
+  it.each([
+    { method: 'initialize', phase: 'headers' },
+    { method: 'initialize', phase: 'json-body' },
+    { method: 'tools/list', phase: 'sse-body' },
+  ])('bounds stalled MCP $method $phase and retains healthy tools', async ({ method, phase }) => {
+    const configDir = '/tmp/fauna-test-stalled-mcp';
+    const configPath = configDir + '/custom-mcp-servers.json';
+    globalThis.__memFs.set(configPath, JSON.stringify(['stalled', 'healthy'].map(id => ({
+      id, name: id, transport: 'http', url: `https://${id}.example.test/mcp`, enabled: true, running: true,
+    }))));
+    const previousFetch = globalThis.fetch;
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const onProgress = vi.fn();
+    let stalledSignal;
+    vi.useFakeTimers();
+    globalThis.fetch = vi.fn(async (url, options) => {
+      const request = JSON.parse(options.body);
+      if (url.includes('stalled.') && request.method === method) {
+        stalledSignal = options.signal;
+        if (phase === 'headers') {
+          return new Promise((_resolve, reject) => {
+            options.signal.addEventListener('abort', () => reject(options.signal.reason), { once: true });
+          });
+        }
+        return new Response(new ReadableStream({
+          start(controller) {
+            options.signal.addEventListener('abort', () => controller.error(options.signal.reason), { once: true });
+          },
+        }), { headers: { 'content-type': phase === 'json-body' ? 'application/json' : 'text/event-stream' } });
+      }
+      return Response.json({
+        id: request.id, result: request.method === 'initialize' ? {} : { tools: [{ name: 'healthy_lookup' }] },
+      });
+    });
+    try {
+      const bridge = createCustomMcpBridge({ faunaConfigDir: configDir, extBridge: {} });
+      const pending = bridge.getTools({ autoStartEnabled: true, onProgress });
+      await vi.waitFor(() => expect(stalledSignal).toBeDefined());
+      await vi.advanceTimersByTimeAsync(15000);
+      expect((await pending).map(tool => tool.function.name)).toEqual(['healthy_lookup']);
+      expect(stalledSignal.aborted).toBe(true);
+      const saved = JSON.parse(globalThis.__memFs.get(configPath));
+      expect(saved[0]).toMatchObject({
+        running: false, lifecycle: { state: 'error', lastError: expect.stringContaining('timed out') },
+      });
+      expect(saved[1].running).toBe(true);
+      expect(onProgress).toHaveBeenCalledWith(expect.objectContaining({
+        serverId: 'stalled', state: 'error', error: expect.stringContaining('timed out'),
+      }));
+      expect(onProgress).toHaveBeenCalledWith(expect.objectContaining({
+        serverId: 'healthy', state: 'ready', toolCount: 1,
+      }));
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      globalThis.fetch = previousFetch;
+      vi.useRealTimers();
+      errors.mockRestore();
+    }
+  });
+
+  it('cancels MCP discovery with its chat request without marking the server broken', async () => {
+    const configDir = '/tmp/fauna-test-cancelled-mcp';
+    const configPath = configDir + '/custom-mcp-servers.json';
+    const original = JSON.stringify([{
+      id: 'cancelled', name: 'Cancelled', transport: 'http',
+      url: 'https://cancelled.example.test/mcp', enabled: true, running: true,
+      lifecycle: { state: 'running', configuredAt: '2026-12-01T00:00:00.000Z' },
+      auth: { authorized: true },
+    }], null, 2);
+    globalThis.__memFs.set(configPath, original);
+    const previousFetch = globalThis.fetch;
+    let requestSignal;
+    globalThis.fetch = vi.fn((_url, options) => {
+      requestSignal = options.signal;
+      return new Promise((_resolve, reject) => {
+        options.signal.addEventListener('abort', () => reject(options.signal.reason), { once: true });
+      });
+    });
+    try {
+      const bridge = createCustomMcpBridge({ faunaConfigDir: configDir, extBridge: {} });
+      const controller = new AbortController();
+      const pending = bridge.getTools({ autoStartEnabled: true, signal: controller.signal });
+      const rejected = expect(pending).rejects.toThrow('Stopped by user');
+      controller.abort(new Error('Stopped by user'));
+      await rejected;
+      expect(requestSignal.aborted).toBe(true);
+      expect(globalThis.__memFs.get(configPath)).toBe(original);
     } finally {
       globalThis.fetch = previousFetch;
     }

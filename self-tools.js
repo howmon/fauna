@@ -3104,6 +3104,25 @@ export const SELF_TOOL_DEFS = [
             },
           },
           explanation: { type: 'string', description: 'Optional rationale for plan changes (added items, reorders, status flips). Required when you cancel an item.' },
+          workItems: {
+            type: 'array',
+            description: 'Register/update concrete requirements separately from checklist steps. Register relevant source, test, provider and token files BEFORE running checks. IDs/titles/classification/verification targets cannot be replaced; omitted items remain tracked. Verified items require current host evidence IDs returned by checks, not model-authored proof. Coverage mapping remains an assistant assessment.',
+            items: {
+              type: 'object',
+              properties: {
+                id: { type: 'string' },
+                title: { type: 'string' },
+                status: { type: 'string', enum: ['pending', 'implemented', 'verified', 'deferred', 'blocked'] },
+                kind: { type: 'string', enum: ['required', 'duplicate', 'already-resolved', 'suggestion'] },
+                verification: { type: 'string', enum: ['behavior', 'static', 'browser'], description: 'Defaults to behavior: run a direct supported test runner (node --test file.test.mjs, vitest run, Jest, pytest, etc.). Inline node -e probes are not test-runner evidence; place assertions in a focused test file. Browser requires the native journey; static/syntax checks cannot prove behavior.' },
+                files: { type: 'array', items: { type: 'string' } },
+                evidenceIds: { type: 'array', items: { type: 'string' } },
+                reason: { type: 'string' },
+                relatedTo: { type: 'string', description: 'Required-item ID covered by a duplicate comment.' },
+              },
+              required: ['id', 'title', 'status', 'files'],
+            },
+          },
         },
         required: ['items'],
       },
@@ -5565,19 +5584,28 @@ ${cardsHtml}
             });
           }
         }
-        if (context) {
-          context._activePlanState = { items: norm, explanation: args.explanation || '' };
-          const convId2 = context.convId;
-          if (convId2) {
-            const allDone = norm.every(it => it.status === 'completed' || it.status === 'cancelled');
-            if (allDone) {
-              _activePlansByConv.delete(convId2);
-              _lastPlanEmitSigByConv.delete(convId2);
-            }
-            else _activePlansByConv.set(convId2, context._activePlanState);
-          }
-        }
       } catch (_) { /* non-fatal */ }
+      let coverage;
+      if (args.workItems !== undefined) {
+        if (typeof context.updateTaskCoverage !== 'function') {
+          return JSON.stringify({ ok: false, error: 'Host work-item evidence tracking is unavailable in this context.' });
+        }
+        const updated = context.updateTaskCoverage(args.workItems);
+        if (!updated.ok) return JSON.stringify(updated);
+        coverage = updated.coverage;
+      }
+      if (context) {
+        context._activePlanState = { items: norm, explanation: args.explanation || '' };
+        const convId2 = context.convId;
+        if (convId2) {
+          const allDone = norm.every(it => it.status === 'completed' || it.status === 'cancelled');
+          if (allDone) {
+            _activePlansByConv.delete(convId2);
+            _lastPlanEmitSigByConv.delete(convId2);
+          }
+          else _activePlansByConv.set(convId2, context._activePlanState);
+        }
+      }
 
       // Surface to renderer so the UI can render a checklist (best-effort).
       // Dedup: skip when the (items + explanation) signature matches the last
@@ -5611,6 +5639,7 @@ ${cardsHtml}
       return JSON.stringify({
         ok: true,
         items: norm,
+        ...(coverage ? { coverage } : {}),
         summary: `${done}/${total} complete${cur ? `; current: ${cur.title}` : ''}`,
         hint: verifyHint || undefined,
       });

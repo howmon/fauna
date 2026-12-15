@@ -621,9 +621,48 @@ async function forkConversation(convId, event) {
   }
 }
 
-// Map of convId → <div> holding that conversation's message elements (kept alive for background execution)
+// Running turns retain their own live DOM; idle conversations are reconstructed from saved messages.
 var _convDomCache = {};
-var MAX_CACHED_CONVERSATION_DOMS = 8;
+var _conversationArchiveDividers = new WeakMap();
+
+function syncConversationViewport(id) {
+  var viewport = window.faunaConversationViewport;
+  var conv = getConv(id), inner = _convDomCache[id];
+  if (!viewport || !conv || !inner) return;
+  var archived = Array.isArray(conv.archivedMessages) ? conv.archivedMessages : [];
+  var messages = Array.isArray(conv.messages) ? conv.messages : [];
+  var rows = archived.slice();
+  if (archived.length) {
+    if (!_conversationArchiveDividers.has(conv)) _conversationArchiveDividers.set(conv, { _contextArchiveDivider: true });
+    rows.push(_conversationArchiveDividers.get(conv));
+  }
+  rows = rows.concat(messages).filter(function(message) { return !message || !message._compositionHandoff; });
+  viewport.mount(id, inner, rows, function(message, before) {
+    return _appendConversationHistoryMessage(id, message, inner, before);
+  });
+  Array.from(inner.children).forEach(function(node) {
+    if (node._conversationMessage) viewport.track(id, node._conversationMessage, node);
+  });
+}
+
+function trackConversationMessageDOM(id, message, node) {
+  if (!message || !node || !window.faunaConversationViewport) return;
+  node._conversationMessage = message;
+  syncConversationViewport(id);
+  window.faunaConversationViewport.track(id, message, node);
+}
+
+function releaseInactiveConversationDoms() {
+  Object.keys(_convDomCache).forEach(function(id) {
+    if (id === state.currentId) return;
+    var conv = getConv(id);
+    if (conv && conv._streaming) return;
+    var inner = _convDomCache[id];
+    if (window.faunaConversationViewport && window.faunaConversationViewport.hasPinned(inner)) return;
+    if (inner.querySelector('.shell-exec-result.running, .wf-block.writing, .bot-block-options')) return;
+    purgeConvDom(id);
+  });
+}
 
 function getConvInner(id) {
   var inner = document.getElementById('messages-inner');
@@ -644,19 +683,8 @@ function showConvDom(id) {
   var target = getConvInner(id);
   target.style.display = 'contents';
   target.dataset.lastShownAt = String(Date.now());
-  var cachedIds = Object.keys(_convDomCache);
-  if (cachedIds.length > MAX_CACHED_CONVERSATION_DOMS) {
-    cachedIds
-      .filter(function(cachedId) {
-        var conv = getConv(cachedId);
-        return cachedId !== id && !(conv && conv._streaming);
-      })
-      .sort(function(a, b) {
-        return Number(_convDomCache[a]?.dataset.lastShownAt || 0) - Number(_convDomCache[b]?.dataset.lastShownAt || 0);
-      })
-      .slice(0, cachedIds.length - MAX_CACHED_CONVERSATION_DOMS)
-      .forEach(purgeConvDom);
-  }
+  releaseInactiveConversationDoms();
+  if (window.faunaConversationViewport) window.faunaConversationViewport.refresh();
   if (window.faunaDynamicWidgets && typeof window.faunaDynamicWidgets.syncVisibility === 'function') {
     window.faunaDynamicWidgets.syncVisibility();
   }
@@ -664,10 +692,12 @@ function showConvDom(id) {
 }
 
 function purgeConvDom(id) {
+  if (window.faunaConversationViewport) window.faunaConversationViewport.dispose(id);
   if (_convDomCache[id]) {
     _convDomCache[id].remove();
     delete _convDomCache[id];
   }
+  if (window.faunaDynamicWidgets) window.faunaDynamicWidgets.syncVisibility();
 }
 
 function ensureStreamingPlaceholder(conv) {
@@ -719,7 +749,12 @@ function _appendConversationHistoryMessage(id, message, container, before) {
   try {
     if (!message || typeof message !== 'object') throw new Error('Invalid saved message');
     if (message._compositionHandoff) return;
-    if (message._isKanbanFeedback) {
+    if (message._contextArchiveDivider) {
+      var divider = document.createElement('div');
+      divider.className = 'msg system-msg conv-archive-divider';
+      divider.innerHTML = renderContextArchiveDivider(getConv(id));
+      inner.appendChild(divider);
+    } else if (message._isKanbanFeedback) {
       _appendKanbanFeedbackDom(id, message);
     } else if (message._isBrowserFeed || message._isAutoFeed) {
       var note = document.createElement('div');
@@ -735,9 +770,13 @@ function _appendConversationHistoryMessage(id, message, container, before) {
       if (typeof content !== 'string') throw new Error('Invalid saved message content');
       appendMessageDOM(message.role, content, message.attachments, false, message.agentInfo || null,
         message._isHTML || false, message.reasoning || null, message.widgets || null,
-        message.plan || null, message.activity || null, message.processDurationSeconds);
+        message.plan || null, message.activity || null, message.processDurationSeconds, message);
     }
-    if (inner.lastChild !== previousLast) container.insertBefore(inner.lastChild, before || null);
+    if (inner.lastChild !== previousLast) {
+      var created = inner.lastChild;
+      container.insertBefore(created, before || null);
+      return created;
+    }
   } catch (error) {
     if (inner.lastChild !== previousLast) inner.lastChild.remove();
     dbg('History message could not be restored: ' + error.message, 'warn');
@@ -745,6 +784,7 @@ function _appendConversationHistoryMessage(id, message, container, before) {
     failure.className = 'msg system-msg';
     failure.textContent = 'This saved message could not be displayed. The stored conversation has not been changed.';
     container.insertBefore(failure, before || null);
+    return failure;
   }
 }
 
@@ -790,6 +830,10 @@ function _createConversationHistoryPager(id, messages, container, end, archived)
 
 function loadConversation(id, opts) {
   opts = opts || {};
+  if (state.currentId !== id) {
+    if (window.faunaConversationViewport) window.faunaConversationViewport.savePosition(state.currentId);
+    if (window.findInConversation) window.findInConversation.close({ restoreFocus: false });
+  }
   // Save outgoing conversation's agent state before switching
   if (state.currentId && state.currentId !== id) {
     var outgoing = getConv(state.currentId);
@@ -866,7 +910,7 @@ function loadConversation(id, opts) {
     }
   } catch (_) {}
 
-  // Show this conv's DOM (keeping all others alive in background)
+  // Only live work and stateful embedded frames retain inactive DOM.
   var convInner = showConvDom(id);
   if (typeof syncShellRunningPills === 'function') syncShellRunningPills();
 
@@ -880,7 +924,9 @@ function loadConversation(id, opts) {
   renderArtifactTabs();
 
   // Only populate DOM if it's empty (first load); don't re-render if already built
-  if (!convInner.hasChildNodes()) {
+  if (window.faunaConversationViewport) {
+    syncConversationViewport(id);
+  } else if (!convInner.hasChildNodes()) {
     // Render archived messages lazily behind a toggle so large histories don't
     // block the JS thread on load.  The container is inserted immediately;
     // messages are rendered only when the user clicks "Show history".
@@ -910,6 +956,10 @@ function loadConversation(id, opts) {
   }
 
   var hasVisibleMessages = !!(convInner && convInner.querySelector('.msg'));
+  if (window.faunaConversationViewport) {
+    hasVisibleMessages = hasVisibleMessages || (conv.messages || []).some(function(message) { return !message || !message._compositionHandoff; }) ||
+      !!(conv.archivedMessages && conv.archivedMessages.length);
+  }
   if (hasVisibleMessages) showMessages({ preserveAppPage: opts.preserveAppPage });
   else showEmpty({ preserveAppPage: opts.preserveAppPage });
 
@@ -943,9 +993,10 @@ function loadConversation(id, opts) {
   // #messages-inner can briefly leave #messages scrolled to the top of the
   // new conv. Defer one frame so the new conv's height has settled before
   // we set scrollTop = scrollHeight.
-  forceScrollBottom();
+  var restoredPosition = window.faunaConversationViewport && window.faunaConversationViewport.restorePosition(id);
+  if (!restoredPosition) forceScrollBottom();
   requestAnimationFrame(function() {
-    if (state.currentId === id) forceScrollBottom();
+    if (state.currentId === id && !restoredPosition) forceScrollBottom();
   });
   if (typeof _updateMoveToProjectBtn === 'function') _updateMoveToProjectBtn();
   if (typeof refreshConversationKanbanWidget === 'function') refreshConversationKanbanWidget(id);

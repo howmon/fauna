@@ -1348,8 +1348,9 @@ window.applyActivityStepLimit = applyActivityStepLimit;
 window.activityStepKind = _activityStepKind;
 window.formatActivityDescriptorDetail = formatActivityDescriptorDetail;
 
-function appendMessageDOM(role, content, attachments, animate, agentInfo, isHTML, reasoning, widgets, plan, activity, processDurationSeconds) {
+function appendMessageDOM(role, content, attachments, animate, agentInfo, isHTML, reasoning, widgets, plan, activity, processDurationSeconds, savedMessage) {
   var el     = createMessageEl(role, agentInfo);
+  if (savedMessage && window.faunaConversationViewport) el._conversationViewState = window.faunaConversationViewport.stateFor(savedMessage);
   var body   = el.querySelector('.msg-body');
   if (!animate) el.style.animation = 'none';
 
@@ -1459,6 +1460,12 @@ function appendMessageDOM(role, content, attachments, animate, agentInfo, isHTML
       catch (e) { try { dbg('widget remount failed: ' + (e && e.message), 'warn'); } catch (_) {} }
     });
   }
+  if (!savedMessage && typeof trackConversationMessageDOM === 'function') {
+    var conv = getConv(state.currentId);
+    var message = conv && conv.messages && conv.messages[conv.messages.length - 1];
+    if (message && message.role === role) trackConversationMessageDOM(state.currentId, message, el);
+  }
+  return el;
 }
 
 function sendButtonAction() {
@@ -1637,6 +1644,7 @@ function regenMsg(btn) {
     var allMsgEls = convInner.querySelectorAll('.msg.ai');
     var last = allMsgEls[allMsgEls.length - 1];
     if (last) last.remove();
+    if (typeof syncConversationViewport === 'function') syncConversationViewport(state.currentId);
     streamResponse(conv);
   }
 }

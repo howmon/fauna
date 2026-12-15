@@ -46,8 +46,8 @@ export async function startEvaluationRuntime(workspace, stateDirectory) {
     getMainWindows: () => [],
   });
   const sourceHashes = Object.fromEntries([
-    'server/routes/chat.js', 'server/lib/task-requirements.js', 'server/lib/execution-recovery.js',
-    'server/prompts/core-guidelines.js', 'lib/browser-verification.js', 'public/js/browser.js',
+    'server/routes/chat.js', 'server/lib/task-requirements.js', 'server/lib/task-coverage.js', 'server/lib/execution-recovery.js',
+    'server/prompts/core-guidelines.js', 'server/prompts/context-gating.js', 'lib/browser-verification.js', 'public/js/browser.js',
     'self-tools.js', 'scripts/agent-quality-runtime.mjs',
   ].map(file => [file, crypto.createHash('sha256')
     .update(fs.readFileSync(new URL('../' + file, import.meta.url))).digest('hex')]));
