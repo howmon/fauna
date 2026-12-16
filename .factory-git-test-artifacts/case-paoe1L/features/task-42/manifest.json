@@ -1,0 +1,12 @@
+{
+  "owner": "fauna-factory-git-v1",
+  "id": "Task/42",
+  "title": "Improve app",
+  "remote": "/Users/solomonabey/Documents/GIT/fauna/.factory-git-test-artifacts/case-paoe1L/approved.git",
+  "baseBranch": "main",
+  "branch": "factory/task-42-improve-app",
+  "baseSha": null,
+  "publishedSha": null,
+  "pendingSha": null,
+  "ready": false
+}

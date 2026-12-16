@@ -43,7 +43,13 @@ describe.runIf(process.platform === 'darwin')('macOS update orchestration', () =
     fs.rmSync(root, { recursive: true, force: true });
   });
 
-  function updater({ rejectSignature = false, stagedTeam = publisher, bundleId = 'com.fauna.app' } = {}) {
+  function updater({
+    rejectSignature = false,
+    stagedTeam = publisher,
+    bundleId = 'com.fauna.app',
+    designatedTeam = stagedTeam,
+    designatedBundleId = bundleId,
+  } = {}) {
     const app = {
       getPath: () => userData, getVersion: () => '2.2.5',
       getAppPath: () => path.join(installedApp, 'Contents', 'Resources', 'app.asar'),
@@ -77,6 +83,9 @@ describe.runIf(process.platform === 'darwin')('macOS update orchestration', () =
         if (command === '/usr/bin/codesign' && args[0] === '-dv') {
           child.stderr.emit('data', Buffer.from('TeamIdentifier=' + (args.at(-1) === installedApp ? 'not set' : stagedTeam) + '\n'));
         }
+        if (command === '/usr/bin/codesign' && args[0] === '-dr') {
+          child.stderr.emit('data', Buffer.from(`designated => identifier "${designatedBundleId}" and anchor apple generic and certificate leaf[subject.OU] = "${designatedTeam}"\n`));
+        }
         const failed = rejectSignature && command === '/usr/bin/codesign' && args[0] === '--verify';
         if (failed) child.stderr.emit('data', Buffer.from('signature rejected'));
         child.emit('close', failed ? 1 : 0);
@@ -92,26 +101,18 @@ describe.runIf(process.platform === 'darwin')('macOS update orchestration', () =
     });
   }
 
-  it('builds Beta for this architecture without publisher credentials and preserves replacement rollback', async () => {
+  it('refuses macOS Beta replacement rather than changing the TCC code identity', async () => {
     vi.stubEnv('CSC_LINK', 'synthetic certificate input that must not be forwarded');
     vi.stubEnv('CSC_KEY_PASSWORD', 'synthetic signing input');
     const update = updater();
     update.setChannel('beta');
     await update.checkForUpdates();
-    expect((await update.installUpdate()).phase).toBe('complete');
-    const build = vi.mocked(spawn).mock.calls.find(([, args]) => args.includes('electron-builder'));
-    expect(build[1]).toEqual(['exec', '--', 'electron-builder', '--mac', '--' + process.arch,
-      '--dir', '--publish', 'never', '-c.mac.identity=-']);
-    expect(build[2].env.SKIP_NOTARIZE).toBe('1');
-    expect(build[2].env.CSC_IDENTITY_AUTO_DISCOVERY).toBe('false');
-    expect(build[2].env.CSC_LINK).toBeUndefined();
-    expect(build[2].env.CSC_KEY_PASSWORD).toBeUndefined();
-    expect(vi.mocked(spawn).mock.calls.some(([, args]) => args.join(' ') === 'run prepare:relay')).toBe(true);
-    const script = fs.readFileSync(path.join(userData, 'self-update', 'install-mac.sh'), 'utf8');
-    expect(script).toContain('.update-backup');
-    expect(script).toContain('if /usr/bin/ditto');
-    expect(script).not.toContain('xattr');
-    expect(script).toContain("installed $ app'\\''s/Fauna.app");
+    const result = await update.installUpdate();
+    expect(result.phase).toBe('error');
+    expect(result.error).toContain('Beta auto-updates are disabled on macOS');
+    expect(result.error).toContain('code-signing identity');
+    expect(vi.mocked(spawn).mock.calls.some(([, args]) => args.includes('electron-builder'))).toBe(false);
+    expect(vi.mocked(spawn).mock.calls.some(([, , opts]) => opts?.detached)).toBe(false);
     expect(fs.existsSync(path.join(userData, 'self-update', 'installed.json'))).toBe(false);
     expect(fs.readFileSync(path.join(installedApp, 'original.txt'), 'utf8')).toBe('original installed app');
   });
@@ -121,7 +122,6 @@ describe.runIf(process.platform === 'darwin')('macOS update orchestration', () =
     { bundleId: 'com.wrong.app', error: 'bundle identifier' },
   ])('does not replace the app or record a commit when local bundle verification fails: $error', async ({ error, ...options }) => {
     const update = updater(options);
-    update.setChannel('beta');
     await update.checkForUpdates();
     const result = await update.installUpdate();
     expect(result.phase).toBe('error');
@@ -133,20 +133,20 @@ describe.runIf(process.platform === 'darwin')('macOS update orchestration', () =
 
   it.each([true, false])('runs the generated replacement transaction only against fixtures, successful copy: %s', async success => {
     const update = updater();
-    update.setChannel('beta');
     await update.checkForUpdates();
     await update.installUpdate();
-    const builtApp = path.join(userData, 'self-update', 'source', 'dist',
-      process.arch === 'arm64' ? 'mac-arm64' : 'mac', 'Fauna.app');
+    const builtApp = path.join(userData, 'self-update', 'Fauna.app');
     if (success) fs.writeFileSync(path.join(builtApp, 'new.txt'), 'updated app fixture');
     else fs.rmSync(builtApp, { recursive: true });
-    const scriptPath = path.join(userData, 'self-update', 'install-mac.sh');
+    const scriptPath = path.join(userData, 'self-update', 'install-stable-mac.sh');
     const { execFileSync } = await vi.importActual('child_process');
     execFileSync('/bin/zsh', ['-n', scriptPath], { stdio: 'pipe' });
     // Exercise the real copy/rollback transaction, never the app launcher.
-    const controlledScript = fs.readFileSync(scriptPath, 'utf8')
+    let controlledScript = fs.readFileSync(scriptPath, 'utf8')
       .replace(/^sleep 2$/m, ':')
+      .replace(/^\s*if open .*; then$/m, '  if true; then')
       .replace(/^\s*open .*$/gm, '  :');
+    if (!success) controlledScript = controlledScript.replace(/^if \/usr\/bin\/ditto .*; then$/m, 'if false; then');
     const controlledPath = scriptPath + '.fixture';
     fs.writeFileSync(controlledPath, controlledScript);
     const run = () => execFileSync('/bin/zsh', ['-f', controlledPath], { stdio: 'pipe' });
@@ -156,9 +156,18 @@ describe.runIf(process.platform === 'darwin')('macOS update orchestration', () =
     expect(fs.existsSync(path.join(installedApp, 'original.txt'))).toBe(!success);
     expect(fs.existsSync(path.join(installedApp, 'new.txt'))).toBe(success);
     expect(fs.existsSync(installedApp + '.update-backup')).toBe(false);
-    const marker = path.join(userData, 'self-update', 'installed.json');
-    expect(fs.existsSync(marker)).toBe(success);
-    if (success) expect(JSON.parse(fs.readFileSync(marker, 'utf8')).installedSha).toBe('b'.repeat(40));
+  });
+
+  it.each([
+    { designatedTeam: 'OTHERTEAM1' },
+    { designatedBundleId: 'com.wrong.app' },
+  ])('rejects a Stable app with a mismatched designated requirement: %j', async options => {
+    const update = updater(options);
+    await update.checkForUpdates();
+    const result = await update.installUpdate();
+    expect(result.phase).toBe('error');
+    expect(result.error).toContain('designated requirement');
+    expect(vi.mocked(spawn).mock.calls.some(([, , opts]) => opts?.detached)).toBe(false);
   });
 
   it.each([publisher, 'OTHERTEAM1'])('verifies the pinned Stable publisher when the installed Beta app is ad-hoc signed: %s', async stagedTeam => {

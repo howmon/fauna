@@ -25,7 +25,7 @@ function writePermissionState(state) {
   } catch (_) {}
 }
 
-function withLastKnownGrants(result) {
+function withPermissionHistory(result) {
   const state = readPermissionState();
   const lastGranted = state.lastGranted && typeof state.lastGranted === 'object'
     ? state.lastGranted
@@ -38,12 +38,14 @@ function withLastKnownGrants(result) {
         lastGranted[key] = new Date().toISOString();
         changed = true;
       }
-    } else if (lastGranted[key] && (result[key] === 'denied' || result[key] === 'not-determined' || result[key] === 'unknown')) {
-      result[key] = 'previously-granted';
     }
   }
 
   if (changed) writePermissionState({ ...state, lastGranted });
+  result.permissionHistory = { lastGranted };
+  result.permissionEvidence = {
+    fullDiskAccess: 'heuristic-file-probe',
+  };
   return result;
 }
 
@@ -83,7 +85,7 @@ export function computePermissions({ isWin, getGhToken, systemPreferences }) {
     result.fullDiskAccess = checkFullDiskAccess(isWin);
     result.automation = 'auto-prompted';
   }
-  return withLastKnownGrants(result);
+  return withPermissionHistory(result);
 }
 
 export function registerPermissionsRoutes(app, {

@@ -44,6 +44,12 @@ afterEach(async () => {
 });
 
 describe('Playwright MCP routes', () => {
+  it('prewarms the default scoped browser session for eager desktop startup', async () => {
+    const result = await handles.prewarm();
+    expect(result._fauna.sessionId).toBe('desktop-default');
+    expect(clients.get('desktop-default').callTool).toHaveBeenCalledWith('browser_snapshot', {});
+  });
+
   it('isolates calls and metadata by conversation session', async () => {
     const first = await post('/api/playwright-mcp/call', {
       sessionId: 'conversation-a', projectId: 'project-a', runId: 'run-a',

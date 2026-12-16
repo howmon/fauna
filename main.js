@@ -14,7 +14,7 @@ import { getSettings, onSettingsChange, DEFAULT_DICTATION_ACCEL_MAC, DEFAULT_DIC
 import { setDefaultScrubOpts } from './server/lib/redactor.js';
 import { buildShellEnv } from './server/lib/shell-env.js';
 import { createSelfUpdater } from './lib/self-updater.js';
-import { buildV8SafetyRelaunchArgs, V8_SAFETY_MARKER, V8_SAFETY_MODE } from './lib/v8-runtime-guard.js';
+import { installV8SafetyFlags, V8_SAFETY_MODE } from './lib/v8-runtime-guard.js';
 import { nativeHttpsFetch } from './server/copilot/native-https-fetch.js';
 import { classifyWindowNavigation, loadWindowWhenReady } from './lib/window-startup.js';
 
@@ -25,13 +25,9 @@ process.noDeprecation = true;
 // requests before the pool saturates and async FS grinds to a halt.
 if (!process.env.UV_THREADPOOL_SIZE) process.env.UV_THREADPOOL_SIZE = '32';
 
-const v8SafetyRelaunchArgs = app.isPackaged ? buildV8SafetyRelaunchArgs() : null;
-if (v8SafetyRelaunchArgs) {
-  app.relaunch({ args: v8SafetyRelaunchArgs });
-  app.exit(0);
-}
-if (process.argv.includes(V8_SAFETY_MARKER)) {
-  app.commandLine.removeSwitch('js-flags');
+const v8SafetyEnabled = app.isPackaged;
+if (v8SafetyEnabled) {
+  installV8SafetyFlags(app.commandLine);
   globalThis.fetch = nativeHttpsFetch;
 }
 
@@ -71,8 +67,8 @@ crashReporter.start({
 
 writeRuntimeDiagnostic('startup', {
   crashDumpsPath: app.getPath('crashDumps'),
-  v8SafetyMode: process.argv.includes(V8_SAFETY_MARKER),
-  v8SafetyStrategy: process.argv.includes(V8_SAFETY_MARKER) ? V8_SAFETY_MODE : null,
+  v8SafetyMode: v8SafetyEnabled,
+  v8SafetyStrategy: v8SafetyEnabled ? V8_SAFETY_MODE : null,
 });
 process.on('uncaughtExceptionMonitor', (error, origin) => {
   writeRuntimeDiagnostic('uncaught-exception', {

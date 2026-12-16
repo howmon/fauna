@@ -20,7 +20,7 @@ describe('permission state', () => {
     return import('../server/routes/permissions.js');
   }
 
-  it('reports previously granted macOS permissions separately after an update resets the live check', async () => {
+  it('keeps live macOS permission failures authoritative and reports grant history separately', async () => {
     const { computePermissions } = await loadWithTempState();
     const grantedPrefs = {
       getMediaAccessStatus: () => 'granted',
@@ -44,7 +44,10 @@ describe('permission state', () => {
       getGhToken: () => 'token',
       systemPreferences: deniedPrefs,
     });
-    expect(afterUpdate.screenRecording).toBe('previously-granted');
-    expect(afterUpdate.accessibility).toBe('previously-granted');
+    expect(afterUpdate.screenRecording).toBe('denied');
+    expect(afterUpdate.accessibility).toBe('denied');
+    expect(afterUpdate.permissionHistory.lastGranted.screenRecording).toBeTruthy();
+    expect(afterUpdate.permissionHistory.lastGranted.accessibility).toBeTruthy();
+    expect(afterUpdate.permissionEvidence.fullDiskAccess).toBe('heuristic-file-probe');
   });
 });

@@ -13,10 +13,26 @@ describe('packaged macOS runtime safety', () => {
     expect(packageJson.scripts.build).not.toContain('identity=null');
     expect(packageJson.scripts['build:unsigned']).toContain('identity=null');
     expect(packageJson.build.mac.extendInfo).toMatchObject({
+      NSMicrophoneUsageDescription: expect.any(String),
+      NSAudioCaptureUsageDescription: expect.any(String),
+      NSAppleEventsUsageDescription: expect.any(String),
       NSDownloadsFolderUsageDescription: expect.any(String),
       NSDocumentsFolderUsageDescription: expect.any(String),
       NSDesktopFolderUsageDescription: expect.any(String),
     });
+    expect(packageJson.build.appId).toBe(packageJson.updateBundleId);
+    expect(packageJson.updateSigningTeamId).toMatch(/^[A-Z0-9]{10}$/);
+  });
+
+  it('uses a stable pre-signed macOS automation helper in packaged builds', () => {
+    const afterPack = read('afterPack.cjs');
+    const selfTools = read('self-tools.js');
+
+    expect(afterPack).toContain("path.join(resDir, 'bin')");
+    expect(afterPack).toContain("'swiftc', '-O', '-target'");
+    expect(selfTools).toContain("path.join(process.resourcesPath || '', 'bin', 'fauna-helper')");
+    expect(selfTools).toContain("import.meta.url.includes('app.asar')");
+    expect(selfTools.indexOf("import.meta.url.includes('app.asar')")).toBeLessThan(selfTools.indexOf("await _runCmd('/usr/bin/swiftc'"));
   });
 
   it('keeps MCP runtime output outside the signed app bundle', () => {

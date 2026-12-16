@@ -522,6 +522,14 @@ let _faunaHelperPath = null;
 async function _getFaunaHelper() {
   if (process.platform !== 'darwin') throw new Error('fauna-helper is macOS-only');
   if (_faunaHelperPath && fs.existsSync(_faunaHelperPath)) return _faunaHelperPath;
+  const bundled = path.join(process.resourcesPath || '', 'bin', 'fauna-helper');
+  if (process.resourcesPath && fs.existsSync(bundled)) {
+    _faunaHelperPath = bundled;
+    return bundled;
+  }
+  if (import.meta.url.includes('app.asar')) {
+    throw new Error('The signed Fauna automation helper is missing from this installation. Reinstall Fauna.');
+  }
   const dir = path.join(HOME, 'Library', 'Application Support', '@eichho', 'fauna', 'bin');
   fs.mkdirSync(dir, { recursive: true });
   const sha = crypto.createHash('sha256').update(FAUNA_HELPER_SWIFT).update(FAUNA_HELPER_VERSION).digest('hex').slice(0, 12);

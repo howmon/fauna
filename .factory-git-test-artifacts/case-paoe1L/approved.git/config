@@ -1,0 +1,8 @@
+[core]
+	repositoryformatversion = 0
+	filemode = true
+	bare = true
+	ignorecase = true
+	precomposeunicode = true
+[remote "origin"]
+	url = /Users/solomonabey/Documents/GIT/fauna/.factory-git-test-artifacts/case-paoe1L/original

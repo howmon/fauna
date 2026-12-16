@@ -211,8 +211,18 @@ export function registerPlaywrightMcpRoutes(app, deps = {}) {
     return completed.result;
   }
 
+  async function prewarm() {
+    const identity = { sessionId: DEFAULT_SESSION_ID };
+    const result = await host.call(identity, 'browser_snapshot', {}, { deferMs: 30_000 });
+    if (!result.deferred) return result.result;
+    const completed = await host.wait(identity, result.resultId, { waitMs: 30_000 });
+    if (completed.deferred) throw new Error('Playwright MCP prewarm timed out');
+    return completed.result;
+  }
+
   return {
     callTool,
+    prewarm,
     reset: identity => host.dispose(requestIdentity(identity || {})),
     cleanup: () => host.disposeAll(),
     status: () => ({ ...availability(), ...host.status() }),

@@ -8,6 +8,7 @@
 exports.default = async function(context) {
   const fs   = require('fs');
   const path = require('path');
+  const childProcess = require('child_process');
 
   // 1. Spotlight guard
   const noIndex = path.join(context.appOutDir, '.metadata_never_index');
@@ -21,6 +22,26 @@ exports.default = async function(context) {
     resDir = path.join(context.appOutDir, appName, 'Contents', 'Resources');
   } catch (_) { return; }
 
+  // 2. Compile the desktop automation helper into the app before signing.
+  // A fixed Developer ID-signed executable keeps its TCC identity across updates.
+  if (context.electronPlatformName === 'darwin') {
+    const selfTools = fs.readFileSync(path.join(__dirname, 'self-tools.js'), 'utf8');
+    const sourceMatch = selfTools.match(/const FAUNA_HELPER_SWIFT = `([\s\S]*?)`;\n\nconst FAUNA_HELPER_VERSION/);
+    if (!sourceMatch) throw new Error('[afterPack] could not extract macOS helper source');
+    const swiftSource = Function('return `' + sourceMatch[1] + '`')();
+    const helperDir = path.join(resDir, 'bin');
+    const sourcePath = path.join(helperDir, 'fauna-helper.swift');
+    const helperPath = path.join(helperDir, 'fauna-helper');
+    const target = context.arch === 1 ? 'x86_64-apple-macos12.0' : 'arm64-apple-macos12.0';
+    fs.mkdirSync(helperDir, { recursive: true });
+    fs.writeFileSync(sourcePath, swiftSource, 'utf8');
+    childProcess.execFileSync('/usr/bin/xcrun', ['swiftc', '-O', '-target', target, '-o', helperPath, sourcePath], { stdio: 'inherit' });
+    fs.rmSync(sourcePath, { force: true });
+    fs.chmodSync(helperPath, 0o755);
+    console.log('[afterPack] compiled stable macOS automation helper for ' + target);
+  }
+
+  // 3. Copy ms-365-mcp-server deps into asar.unpacked.
   const unpackedMods = path.join(resDir, 'app.asar.unpacked', 'node_modules');
   const softeriaPkg  = path.join(unpackedMods, '@softeria', 'ms-365-mcp-server', 'package.json');
   if (!fs.existsSync(softeriaPkg)) {

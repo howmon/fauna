@@ -3083,6 +3083,16 @@ function renderPermissions(perms) {
   var list = document.getElementById('permission-list');
   list.innerHTML = PERMISSIONS_DEF.map(function(p) {
     var raw = perms[p.id];
+    var lastGranted = perms.permissionHistory && perms.permissionHistory.lastGranted
+      ? perms.permissionHistory.lastGranted[p.id]
+      : null;
+    var description = p.desc;
+    if (lastGranted && raw !== 'granted') {
+      description += ' Last detected as granted ' + new Date(lastGranted).toLocaleString() + '.';
+    }
+    if (p.id === 'fullDiskAccess' && perms.permissionEvidence?.fullDiskAccess === 'heuristic-file-probe') {
+      description += ' Status is inferred from access to protected files.';
+    }
 
     // Normalise status
     var statusKey, statusLabel;
@@ -3133,7 +3143,7 @@ function renderPermissions(perms) {
           '<div class="perm-name">' + escHtml(p.name) +
             '<span class="perm-req-badge ' + badgeClass + '">' + badgeLabel + '</span>' +
           '</div>' +
-          '<div class="perm-desc">' + escHtml(p.desc) + '</div>' +
+          '<div class="perm-desc">' + escHtml(description) + '</div>' +
         '</div>' +
         '<div class="perm-status ' + statusKey + '">' + statusLabel + '</div>' +
         (raw === 'granted'
@@ -3161,7 +3171,7 @@ function renderPermissions(perms) {
         '<div class="perm-name">' + escHtml(p.name) +
           '<span class="perm-req-badge ' + badgeClass + '">' + badgeLabel + '</span>' +
         '</div>' +
-        '<div class="perm-desc">' + escHtml(p.desc) + '</div>' +
+        '<div class="perm-desc">' + escHtml(description) + '</div>' +
       '</div>' +
       '<div class="perm-status ' + statusKey + '">' + statusLabel + '</div>' +
       btnHtml +
