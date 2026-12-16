@@ -52,6 +52,18 @@ afterAll(() => {
 });
 
 describe('fauna_write_offloaded', () => {
+  it('retains pinned evidence until the owning run releases it', async () => {
+    const scope = { projectId: 'project-a', conversationId: 'conversation-a', runId: 'run-a' };
+    const hash = await stashOutput('durable cited evidence', { scope, toolName: 'fauna_fetch_web', callId: 'call-a' });
+    await expect(cache.pinOutput(hash, { scope, owner: 'run-a' })).resolves.toBe(true);
+    await expect(cache.deleteOutputs({ scope, visibility: 'run' })).resolves.toBe(0);
+    await expect(cache.retrieveOutput(hash, { scope, visibility: 'run' })).resolves.toBe('durable cited evidence');
+
+    await expect(cache.releasePinnedOutputs('run-a')).resolves.toBe(1);
+    await expect(cache.deleteOutputs({ scope, visibility: 'run' })).resolves.toBe(1);
+    await expect(cache.retrieveOutput(hash, { scope, visibility: 'run' })).resolves.toBeNull();
+  });
+
   it('writes the FULL offloaded original to disk', async () => {
     const payload = 'row,value\n' + Array.from({ length: 15000 }, (_, i) => `r${i},${i}`).join('\n');
     const hash = await stashOutput(payload);

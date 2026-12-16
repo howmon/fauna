@@ -1520,8 +1520,9 @@ function _buildConversationExport(conv) {
   var messageTimestamps = exportedMessages.map(function(m) { return Number(m.timestamp) || 0; }).filter(Boolean);
   var lastActivityAt = messageTimestamps.length ? Math.max.apply(Math, messageTimestamps) : (conv.updatedAt || null);
   var exported = {
-    formatVersion: 1,
-    format: 'fauna.transcript.v1',
+    formatVersion: 2,
+    format: 'fauna.transcript.v2',
+    compatibleFormats: ['fauna.transcript.v1'],
     exportedAt: new Date().toISOString(),
     app: {
       name: 'Fauna',
@@ -1543,6 +1544,7 @@ function _buildConversationExport(conv) {
       contextSummary: conv.contextSummary || null,
       config: conv.config || null,
       messageCount: exportedMessages.length,
+      runId: conv.lastRunId || null,
     },
     settings: (typeof state !== 'undefined' && state) ? {
       model: state.model,
@@ -1554,6 +1556,15 @@ function _buildConversationExport(conv) {
       autoCompact: state.autoCompact !== false,
     } : null,
     messages: exportedMessages,
+    rounds: exportedMessages.filter(function(message) { return message.role === 'assistant'; }).map(function(message, roundIndex) {
+      return {
+        roundIndex: roundIndex,
+        messageIndex: message.index,
+        processDurationSeconds: message.processDurationSeconds || 0,
+        calls: message.activity || message.tools || [],
+      };
+    }),
+    usage: conv.tokenUsage || null,
     diagnostics: {
       clientDebugLogIncluded: false,
       reason: 'Client debug logs are process-global and may contain unrelated conversation data or sensitive tool output.',

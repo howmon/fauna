@@ -146,7 +146,11 @@ describe('self-tools', () => {
       // Bumped to 116 after adding feedback-loop diagnosis recording.
       // Bumped to 117 after adding repository engineering-contract setup.
       // Bumped to 118 after adding worktree-parallel evaluation.
-      expect(SELF_TOOL_DEFS).toHaveLength(120);
+      // Bumped to 124 for deferred tool discovery and native research.
+      expect(SELF_TOOL_DEFS).toHaveLength(124);
+      expect(SELF_TOOL_DEFS.map(def => def.function.name)).toEqual(expect.arrayContaining([
+        'fauna_tool_search', 'fauna_web_search', 'fauna_fetch_web', 'fauna_research_sources',
+      ]));
     });
 
     it('each tool has required OpenAI function format', () => {

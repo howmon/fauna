@@ -18,8 +18,8 @@
     "lib/customization-registry.js:discoverCustomizations",
     "skills/governance.json"
   ],
-  "count": 125,
-  "totalCount": 143,
+  "count": 129,
+  "totalCount": 147,
   "byCategory": {
     "file": 9,
     "desktop": 7,
@@ -29,11 +29,12 @@
     "assistant": 10,
     "memory": 7,
     "shell": 2,
+    "research": 4,
     "media": 16,
     "circuit": 7
   },
   "byKind": {
-    "tool": 125,
+    "tool": 129,
     "skill": 18
   },
   "tools": [
@@ -175,18 +176,26 @@
       "source": "self",
       "owner": "self-tools.js",
       "category": "browser",
-      "description": "Drive the in-app WEB browser webview (navigate to http(s):// or file:// URLs, click/type DOM selectors, extract HTML, evaluate JS, take page screenshot, etc.). ONLY use this for actual web pages or local HTML files. DO NOT use this for desktop apps (Figma desktop, Slack desktop, VS Code, Finder, native macOS/Windows UIs) — those require fauna_mouse / fauna_keyboard / fauna_ui_tree / fauna_arrange_windows instead. DO NOT call this just to \"take a screenshot\" of the user's screen — there is no screen capture here, only the current webview page. DO NOT open it speculatively at the start of a task; only call it once you have decided you need a web URL. PREFER this over markdown ```browser-action fenced blocks when web automation is genuinely needed.",
+      "description": "Drive one explicit web backend. Default target \"internal\" uses the visible in-app webview. Target \"isolated\" uses a conversation-scoped Playwright browser. Target \"extension\" uses a connected real-browser tab. State never silently crosses targets. verify is internal-only and is the authoritative Fauna UI completion check. ONLY use this for web pages or local HTML files, never native desktop apps or screen capture.",
       "required": [
         "action"
       ],
       "parameters": [
         "action",
+        "target",
         "url",
         "selector",
         "text",
         "js",
         "tabId",
         "waitMs",
+        "ref",
+        "key",
+        "value",
+        "path",
+        "paths",
+        "accept",
+        "promptText",
         "steps",
         "forceInternal"
       ],
@@ -756,6 +765,28 @@
       ],
       "permissions": [
         "mutates-state"
+      ]
+    },
+    {
+      "name": "fauna_fetch_web",
+      "source": "self",
+      "owner": "self-tools.js",
+      "category": "research",
+      "description": "Batch-fetch selected public URLs and return query-ranked bounded chunks with exact source provenance.",
+      "required": [
+        "urls"
+      ],
+      "parameters": [
+        "urls",
+        "query",
+        "maxChunksPerUrl",
+        "freshness"
+      ],
+      "sideEffects": [
+        "network-capable"
+      ],
+      "permissions": [
+        "network-capable"
       ]
     },
     {
@@ -1602,6 +1633,23 @@
       ]
     },
     {
+      "name": "fauna_research_sources",
+      "source": "self",
+      "owner": "self-tools.js",
+      "category": "research",
+      "description": "Retrieve exact metadata for source IDs already discovered in this conversation.",
+      "required": [
+        "sourceIds"
+      ],
+      "parameters": [
+        "sourceIds"
+      ],
+      "sideEffects": [
+        "read-only"
+      ],
+      "permissions": []
+    },
+    {
       "name": "fauna_retrieve_output",
       "source": "self",
       "owner": "self-tools.js",
@@ -1953,7 +2001,7 @@
       "source": "self",
       "owner": "self-tools.js",
       "category": "assistant",
-      "description": "Stream a tiny \"what I am doing right now\" line that appears NESTED under the current in-progress plan step. Use this INSTEAD of long narrative prose between actions. Each call replaces the previous live substep for that step (the user only sees the latest). When the parent plan item flips to completed, all its substeps collapse into a click-to-expand history. Keep messages SHORT (3-8 words, action verbs): \"Reading vite.config.ts\", \"Wiring API route\", \"Creating migration 0001_init\". Call this BEFORE each tool action or whenever you would otherwise write a status sentence.",
+      "description": "Stream a short milestone update nested under the current in-progress plan step. Use only when the milestone changes, after several substantive actions, or when work becomes blocked. Ordinary tool activity is already displayed automatically; do not call this before individual reads, searches, edits, or validations. Each call replaces the previous live milestone for that step. Keep messages short (3-8 words, action verbs).",
       "required": [
         "message"
       ],
@@ -2034,6 +2082,24 @@
         "command",
         "output",
         "timeoutMs"
+      ],
+      "sideEffects": [
+        "read-only"
+      ],
+      "permissions": []
+    },
+    {
+      "name": "fauna_tool_search",
+      "source": "self",
+      "owner": "self-tools.js",
+      "category": "research",
+      "description": "Find policy-allowed deferred tools for the current task. Returns concise tool references and activates their full schemas for the next model round.",
+      "required": [
+        "query"
+      ],
+      "parameters": [
+        "query",
+        "limit"
       ],
       "sideEffects": [
         "read-only"
@@ -2231,6 +2297,29 @@
       "parameters": [
         "jobId",
         "step"
+      ],
+      "sideEffects": [
+        "network-capable"
+      ],
+      "permissions": [
+        "network-capable"
+      ]
+    },
+    {
+      "name": "fauna_web_search",
+      "source": "self",
+      "owner": "self-tools.js",
+      "category": "research",
+      "description": "Discover current web/news sources using a configured provider. Returns bounded metadata only; fetch selected pages with fauna_fetch_web.",
+      "required": [
+        "query"
+      ],
+      "parameters": [
+        "query",
+        "freshness",
+        "limit",
+        "domains",
+        "kind"
       ],
       "sideEffects": [
         "network-capable"

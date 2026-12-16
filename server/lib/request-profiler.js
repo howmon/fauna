@@ -1,0 +1,81 @@
+const STATUS_RE = /^(?:status|progress|where (?:are we|did we get to)|what(?:'s| is) (?:running|left|the status))\??$/i;
+const CANCEL_RE = /^(?:cancel|stop|abort|never mind|nevermind)(?:\s+(?:it|that|the task))?[.!]?$/i;
+const CONTINUE_RE = /^(?:continue|resume|keep going|go on|proceed|finish it|do the rest)[.!]?$/i;
+const RESEARCH_RE = /\b(news|research|latest|today|current events?|sources?|citations?|look up|web search|find online|search the web)\b/i;
+const BROWSER_RE = /\b(browser|navigate|click|fill (?:in|out)|sign in|log in|web ?page|website|screenshot|playwright)\b|https?:\/\//i;
+const MANAGEMENT_RE = /\b(settings?|permissions?|models?|agents?|projects?|backlog|work ?items?|notifications?)\b/i;
+const ENGINEERING_RE = /\b(implement|fix|debug|refactor|code|test|build|edit|write|create|delete|rename|install|file|function|class|component|endpoint|repository|repo)\b|\.(?:[cm]?[jt]sx?|py|rb|go|rs|java|swift|css|html|json|ya?ml|toml|sql)\b/i;
+const MUTATION_RE = /\b(implement|fix|change|edit|write|create|delete|remove|rename|install|update|add|apply|submit|send|publish|deploy|click|fill|type)\b/i;
+const LIVE_RE = /\b(live|right now|real[- ]?time|currently)\b/i;
+const TODAY_RE = /\b(today|latest|current|news)\b/i;
+const RECENT_RE = /\b(recent|newest|this (?:week|month|year)|last \d+ (?:hours?|days?|weeks?))\b/i;
+const PRODUCT_UI_RE = /\b(ui|ux|frontend|web ?app|web ?page|website|react|vue|svelte|css|html|component|button|modal|dashboard)\b/i;
+const EXTERNAL_WRITE_RE = /\b(submit|send|publish|deploy|post|comment|email|message|purchase|book|register)\b/i;
+
+export function latestUserText(messages) {
+  if (!Array.isArray(messages)) return '';
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const message = messages[index];
+    if (message?.role !== 'user') continue;
+    if (typeof message.content === 'string') return message.content.trim();
+    if (Array.isArray(message.content)) {
+      return message.content
+        .map(part => typeof part?.text === 'string' ? part.text : '')
+        .join(' ')
+        .trim();
+    }
+  }
+  return '';
+}
+
+function classifyTurnIntent(text, previousTask) {
+  if (CANCEL_RE.test(text)) return 'cancel';
+  if (STATUS_RE.test(text)) return 'status';
+  if (CONTINUE_RE.test(text)) return previousTask ? 'continue' : 'answer';
+  return MUTATION_RE.test(text) ? 'execute' : 'answer';
+}
+
+function classifyTaskKind(text, previousTask, turnIntent) {
+  if (turnIntent === 'continue' && previousTask?.taskKind) return previousTask.taskKind;
+  if (RESEARCH_RE.test(text)) return 'research';
+  if (BROWSER_RE.test(text)) return 'browser';
+  if (ENGINEERING_RE.test(text)) return 'engineering';
+  if (MANAGEMENT_RE.test(text)) return 'management';
+  return 'conversation';
+}
+
+export function profileRequest({ messages, previousTask = null, noTools = false } = {}) {
+  const text = latestUserText(messages);
+  const turnIntent = classifyTurnIntent(text, previousTask);
+  const taskKind = classifyTaskKind(text, previousTask, turnIntent);
+  const mutating = turnIntent === 'execute' && MUTATION_RE.test(text);
+  const freshness = LIVE_RE.test(text) ? 'live'
+    : TODAY_RE.test(text) ? 'today'
+      : RECENT_RE.test(text) ? 'recent'
+        : 'static';
+  const surface = taskKind === 'research' ? 'web'
+    : taskKind === 'browser' ? 'browser_ui'
+      : taskKind === 'engineering' && PRODUCT_UI_RE.test(text) ? 'product_ui'
+        : EXTERNAL_WRITE_RE.test(text) ? 'external_system'
+          : taskKind === 'engineering' ? 'code'
+            : 'none';
+  const mode = mutating ? (taskKind === 'research' ? 'mixed' : 'mutating') : 'read_only';
+  const budgetProfile = taskKind === 'research' ? 'research'
+    : taskKind === 'engineering' ? 'engineering'
+      : turnIntent === 'continue' ? 'autonomous'
+        : 'conversational';
+  const confidence = text ? 1 : 0;
+
+  return Object.freeze({
+    turnIntent,
+    taskKind,
+    mode,
+    freshness,
+    surface,
+    budgetProfile,
+    toolsAllowed: !noTools && !['status', 'cancel'].includes(turnIntent),
+    reason: text ? `deterministic:${turnIntent}/${taskKind}` : 'deterministic:empty-request',
+    confidence,
+    text,
+  });
+}

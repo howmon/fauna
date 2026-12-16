@@ -25,15 +25,26 @@ export class ActionResultCache {
   }
 
   get(scope, toolName, args) {
+    const result = this.inspect(scope, toolName, args);
+    return result.hit ? result.value : null;
+  }
+
+  inspect(scope, toolName, args) {
     const normalizedScope = String(scope);
     const key = canonicalActionKey(toolName, args);
-    const entry = this.entries.get(`${normalizedScope}|${key}`);
-    if (!entry || entry.revision !== this.revision(normalizedScope) || Date.now() - entry.createdAt > this.ttlMs) {
-      if (entry) this.entries.delete(`${normalizedScope}|${key}`);
-      return null;
+    const storageKey = `${normalizedScope}|${key}`;
+    const entry = this.entries.get(storageKey);
+    const revision = this.revision(normalizedScope);
+    let reason = 'not_found';
+    if (entry && entry.revision !== revision) reason = 'workspace_revision';
+    else if (entry && Date.now() - entry.createdAt > this.ttlMs) reason = 'expired';
+    if (!entry || reason !== 'not_found') {
+      if (entry) this.entries.delete(storageKey);
+      this.record(normalizedScope, { toolName, key, status: 'miss', reason, revision });
+      return { hit: false, value: null, reason, revision };
     }
     this.record(normalizedScope, { toolName, key, status: 'reused', revision: entry.revision });
-    return entry.value;
+    return { hit: true, value: entry.value, reason: 'fresh', revision: entry.revision };
   }
 
   set(scope, toolName, args, value) {

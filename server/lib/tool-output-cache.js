@@ -26,6 +26,7 @@ export const OUTPUT_PAGE_MAX_BYTES = 4096;
 let cleanupPromise = null;
 let cleanupRunning = false;
 const protectedFiles = new Set();
+const pinnedFiles = new Map();
 
 async function prune() {
   const now = Date.now();
@@ -43,7 +44,7 @@ async function prune() {
   files.sort((a, b) => a.mtime - b.mtime);
   let retained = files.length;
   for (const file of files) {
-    if (protectedFiles.has(file.full)) continue;
+    if (protectedFiles.has(file.full) || pinnedFiles.has(file.full)) continue;
     if (now - file.mtime <= MAX_AGE_MS && retained <= MAX_ENTRIES) continue;
     try {
       await fs.unlink(file.full);
@@ -106,6 +107,58 @@ export async function stashOutput(text, { scope, toolName, callId } = {}) {
     });
     throw error;
   }
+}
+
+export async function pinOutput(hash, { scope, owner, ttlMs = 24 * 60 * 60 * 1000 } = {}) {
+  if (!owner) throw new TypeError('Evidence pin owner is required.');
+  const file = await resolveOutputPath(hash, { scope });
+  if (!file) return false;
+  const metadataFile = file + '.json';
+  let metadata;
+  try { metadata = JSON.parse(await fs.readFile(metadataFile, 'utf8')); }
+  catch (_) { return false; }
+  const pins = { ...(metadata.pins || {}), [String(owner)]: Date.now() + ttlMs };
+  metadata = { ...metadata, pins };
+  await fs.writeFile(metadataFile, JSON.stringify(metadata), { encoding: 'utf8', mode: 0o600 });
+  pinnedFiles.set(file, pins);
+  return true;
+}
+
+export async function releasePinnedOutputs(owner) {
+  const key = String(owner || '');
+  if (!key) return 0;
+  let names;
+  try { names = await fs.readdir(CACHE_DIR); } catch (error) { return error.code === 'ENOENT' ? 0 : Promise.reject(error); }
+  let released = 0;
+  for (const name of names.filter(value => value.endsWith('.txt.json'))) {
+    const metadataFile = path.join(CACHE_DIR, name);
+    let metadata;
+    try { metadata = JSON.parse(await fs.readFile(metadataFile, 'utf8')); } catch (_) { continue; }
+    if (!metadata.pins?.[key]) continue;
+    const pins = { ...metadata.pins };
+    delete pins[key];
+    await fs.writeFile(metadataFile, JSON.stringify({ ...metadata, pins }), { encoding: 'utf8', mode: 0o600 });
+    const file = metadataFile.slice(0, -5);
+    if (Object.keys(pins).length) pinnedFiles.set(file, pins);
+    else pinnedFiles.delete(file);
+    released++;
+  }
+  return released;
+}
+
+export async function deleteOutputs({ scope, visibility = 'conversation' } = {}) {
+  const normalized = normalizeOutputScope(scope);
+  let names;
+  try { names = await fs.readdir(CACHE_DIR); } catch (error) { return error.code === 'ENOENT' ? 0 : Promise.reject(error); }
+  let deleted = 0;
+  for (const name of names.filter(value => OUTPUT_FILE_RE.test(value) && matchesOutputScope(value, normalized, visibility))) {
+    const file = path.join(CACHE_DIR, name);
+    if (pinnedFiles.has(file)) continue;
+    await fs.rm(file, { force: true });
+    await fs.rm(file + '.json', { force: true });
+    deleted++;
+  }
+  return deleted;
 }
 
 /**

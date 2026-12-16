@@ -11,6 +11,35 @@ function _runDuration(run) {
   return seconds < 60 ? seconds + 's' : Math.floor(seconds / 60) + 'm ' + (seconds % 60) + 's';
 }
 
+function _runDiagnostics(summary, events) {
+  var run = summary.run || {};
+  var profile = run.requestProfile || {};
+  var budgetEvent = events.filter(function(event) { return event.type === 'prompt.budget'; }).slice(-1)[0];
+  var allocation = (budgetEvent && budgetEvent.data && budgetEvent.data.allocation) || {};
+  var cacheEvent = events.filter(function(event) { return event.type === 'cache.lookup'; }).slice(-1)[0];
+  var cache = (cacheEvent && cacheEvent.data) || {};
+  var evidenceCount = events.filter(function(event) { return event.type === 'evidence.stored'; }).length;
+  var degraded = events.filter(function(event) {
+    var data = event.data || {};
+    return data.status === 'partial' || data.status === 'unavailable' || data.reason === 'stale';
+  }).slice(-1)[0];
+  var validation = summary.validation || [];
+  var validationText = validation.length ? validation.map(function(item) { return item.status || item.kind || 'required'; }).join(', ') : 'not applicable';
+  var validationReason = validation.map(function(item) { return item.reason; }).filter(Boolean).join('; ');
+  var diagnostics = [
+    ['Profile', [profile.taskKind, profile.mode, profile.freshness].filter(Boolean).join(' · ') || 'legacy'],
+    ['Schema budget', allocation.categories ? (allocation.categories.schemas || 0) + ' tokens' : 'not recorded'],
+    ['Prompt budget', allocation.ceiling ? (allocation.estimatedTotal || 0) + ' / ' + allocation.ceiling + ' tokens' : 'not recorded'],
+    ['Cache', cache.outcome ? cache.outcome + ' · ' + (cache.reason || 'fresh') : 'not used'],
+    ['Evidence', evidenceCount + (evidenceCount === 1 ? ' source' : ' sources')],
+    ['Validation', validationText + (validationReason ? ' · ' + validationReason : '')],
+    ['Result quality', degraded ? ((degraded.data || {}).status || (degraded.data || {}).reason) : 'complete']
+  ];
+  return '<div class="run-diagnostics">' + diagnostics.map(function(item) {
+    return '<div><span>' + _runEsc(item[0]) + '</span><strong title="' + _runEsc(item[1]) + '">' + _runEsc(item[1]) + '</strong></div>';
+  }).join('') + '</div>';
+}
+
 function openRunsPage() {
   openDeveloperTools('runs');
 }
@@ -75,7 +104,9 @@ async function openRunTrace(runId, silent) {
     var run = summary.run;
     trace.innerHTML = '<div class="run-trace-header"><div><span class="run-kind">' + _runEsc(run.kind) + '</span><h2>' + _runEsc(run.agentName || run.id) + '</h2><p>' + _runEsc(run.status) + ' · ' + _runDuration(run) + ' · ' + events.length + ' events</p></div>' +
       '<div class="runs-actions"><a class="settings-row-btn" href="/api/agent-runs/' + encodeURIComponent(runId) + '/export?format=json" download><i class="ti ti-download"></i> JSON</a>' +
+      '<a class="settings-row-btn" href="/api/agent-runs/' + encodeURIComponent(runId) + '/export?format=transcript" download><i class="ti ti-file-description"></i> Transcript v2</a>' +
       '<a class="settings-row-btn" href="/api/agent-runs/' + encodeURIComponent(runId) + '/export?format=otlp" download><i class="ti ti-wave-sine"></i> OTLP</a></div></div>' +
+      _runDiagnostics(summary, events) +
       '<div class="trace-events">' + events.map(function(event) {
         return '<details class="trace-event"><summary><span>#' + event.id + '</span><strong>' + _runEsc(event.type) + '</strong><time>' + new Date(event.ts).toLocaleTimeString() + '</time></summary>' +
           '<pre>' + _runEsc(JSON.stringify(event.data || {}, null, 2)) + '</pre></details>';

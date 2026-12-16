@@ -990,6 +990,11 @@ body.is-resizing webview { pointer-events: none !important; }
 .run-trace { min-width: 0; padding: 20px; overflow: auto; }
 .run-kind { color: var(--accent); font-size: 11px; font-weight: 700; text-transform: uppercase; }
 .run-trace-header p { margin: 4px 0 0; }
+.run-diagnostics { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 1px; margin-top: 18px; border: 1px solid var(--fau-border); border-radius: 8px; overflow: hidden; background: var(--fau-border); }
+.run-diagnostics > div { min-width: 0; padding: 10px 12px; background: var(--fau-surface); }
+.run-diagnostics span, .run-diagnostics strong { display: block; }
+.run-diagnostics span { color: var(--fau-text-dim); font-size: 10px; text-transform: uppercase; }
+.run-diagnostics strong { margin-top: 4px; overflow: hidden; color: var(--fau-text); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
 .trace-events { margin-top: 18px; border-top: 1px solid var(--fau-border); }
 .trace-event { border-bottom: 1px solid var(--fau-border); }
 .trace-event summary { display: grid; grid-template-columns: 42px minmax(0, 1fr) auto; gap: 10px; padding: 11px 4px; cursor: pointer; }

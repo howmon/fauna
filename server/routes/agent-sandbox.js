@@ -12,7 +12,7 @@ import {
   getSandboxedEnv, getResourceLimits, audit, getAuditLog,
 } from '../../agent-sandbox.js';
 import { resolvePath, atomicWriteFile, checkpointFile } from '../lib/write-helpers.js';
-import { validateExternalUrl } from '../lib/url-validate.js';
+import { secureFetch } from '../lib/research/secure-fetcher.js';
 
 const IS_WIN = process.platform === 'win32';
 
@@ -134,19 +134,9 @@ export function registerAgentSandboxRoutes(app, { agentsDir }) {
       return res.status(403).json({ ok: false, error: netCheck.reason, blocked: true });
     }
 
-    // Also run the existing SSRF check
-    try { validateExternalUrl(url); } catch (e) {
-      return res.status(403).json({ ok: false, error: e.message, blocked: true });
-    }
-
     try {
-      const response = await fetch(url, {
-        headers: { 'User-Agent': 'Mozilla/5.0 (compatible; CopilotChat/1.0)' },
-        signal: AbortSignal.timeout(12000),
-        redirect: 'follow',
-      });
-      const text = await response.text();
-      res.json({ ok: true, content: text, status: response.status, sandboxed: true });
+      const response = await secureFetch(url, { timeoutMs: 12000, maxBytes: 1_000_000, allowedDomains: permissions.network });
+      res.json({ ok: true, content: response.body, status: response.status, sandboxed: true, finalUrl: response.finalUrl });
     } catch (e) {
       res.status(500).json({ ok: false, error: e.message });
     }

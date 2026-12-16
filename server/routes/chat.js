@@ -30,13 +30,14 @@ import { applyModelRequestCompatibility, resolveModelCapabilities } from '../llm
 import { FALLBACK_MODELS } from '../copilot/models.js';
 import { GEN_UI_CATALOG_PROMPT, GEN_UI_DYNAMIC_ENABLED_HINT, GEN_UI_SHORT_HINT } from '../prompts/gen-ui-catalog.js';
 import { FAUNA_CORE_GUIDELINES, FAUNA_FRONTEND_QUALITY } from '../prompts/core-guidelines.js';
+import { FAUNA_RESEARCH_GUIDELINES } from '../prompts/research-guidelines.js';
 import { computeContextFlags, computeToolFlags, filterToolSchemas } from '../prompts/context-gating.js';
 import { SELF_TOOL_DEFS, DYNAMIC_WIDGET_TOOL_DEFS, executeSelfTool, isSelfTool, getActivePlanForConv, listSkillsOnDisk, scopeSelfToolArgs } from '../../self-tools.js';
 import { TELEGRAM_MANAGEMENT_TOOL, isTelegramManagementMutation } from '../lib/telegram-management.js';
 import { compressToolOutput, toolOutputBudget } from '../lib/compress-tool-output.js';
 import { isUserRequest } from '../lib/message-provenance.js';
 import { buildRunCheckpoint, formatRunCheckpoint } from '../lib/run-checkpoint.js';
-import { stashOutput } from '../lib/tool-output-cache.js';
+import { pinOutput, releasePinnedOutputs, stashOutput } from '../lib/tool-output-cache.js';
 import { runShell, formatShellResultForLLM, isUnboundedRecursiveSearch, annotateRegistryBlock } from '../lib/shell-runner.js';
 import { createManagedShellProfile } from '../lib/managed-shell-profile.js';
 import { runHooks } from '../lib/hooks-runtime.js';
@@ -83,6 +84,16 @@ import { withTimeout } from '../lib/async-utils.js';
 import { loadAgentManifest } from '../lib/agent-manifest.js';
 import { buildCatalog, routeSkill } from '../../lib/skill-catalog.js';
 import { scrubSecrets } from '../lib/redactor.js';
+import { profileRequest } from '../lib/request-profiler.js';
+import { resolveTaskScope, TaskScopeError } from '../lib/task-scope.js';
+import { ToolCatalog } from '../lib/tool-catalog.js';
+import { searchToolCatalog } from '../lib/tool-search.js';
+import { PromptBudgetManager } from '../lib/prompt-budget-manager.js';
+import { deriveValidationRequirements, observeWorkspaceEffect, snapshotWorkspace } from '../lib/tool-effects.js';
+import { ValidationState } from '../lib/validation-state.js';
+import { createTurnLedger } from '../lib/turn-ledger.js';
+import { smartAgentArchitectureEnabled } from '../lib/smart-agent-config.js';
+import { createResearchService } from '../lib/research/research-service.js';
 import { normalizeInteractiveAuthCommand } from '../lib/interactive-auth.js';
 import { ChatTracer } from '../../lib/run-ledger.js';
 import { buildDesignTaskContext } from '../../design-prompts.js';
@@ -726,11 +737,19 @@ export function registerChatRoute(app, {
   resolveTelegramBrowser = () => false,
   resolveTelegramConversationPermissions = () => null,
   actionLimiter = null,
+  researchService = createResearchService(),
 }) {
   const sessionActionLimiter = actionLimiter || new SessionActionLimiter({
     maxActions: Math.max(10, Number(process.env.FAUNA_SESSION_ACTION_LIMIT) || 60),
   });
   const actionResultCache = new ActionResultCache();
+  const selfToolCatalog = new ToolCatalog(SELF_TOOL_DEFS, {
+    fauna_web_search: { cluster: 'research', effect: 'read', cachePolicy: 'fresh' },
+    fauna_fetch_web: { cluster: 'research', effect: 'read', cachePolicy: 'fresh' },
+    fauna_research_sources: { cluster: 'research', effect: 'read', deferred: false },
+    fauna_tool_search: { cluster: 'core', effect: 'read', deferred: false },
+  });
+  const promptBudgetManager = new PromptBudgetManager();
   const managedShellProfile = createManagedShellProfile({
     augmentedPath,
     extraEnv: npmEnv,
@@ -945,6 +964,8 @@ export function registerChatRoute(app, {
         toolPolicy: bodyToolPolicy = null,
         selectedFigmaFileKeys = [], runId: requestedRunId = null } = req.body;
     const actionSessionId = String(req.body?.conversationId || requestedRunId || crypto.randomUUID());
+    const smartAgentV2 = smartAgentArchitectureEnabled();
+    const requestProfile = profileRequest({ messages, noTools });
     const statusOnlyTurn = isStatusOnlyTurn(messages);
     const efficiencyStartedAt = Date.now();
     const efficiency = {
@@ -1038,8 +1059,25 @@ export function registerChatRoute(app, {
     const qaCommand = effectiveQa && typeof effectiveQa.command === 'string'
       ? effectiveQa.command.trim()
       : '';
-    const verificationProjectRoot = _projectRecord?.rootPath || taskCwd || workspaceRoot;
-    const actionCacheScope = projectId || `workspace:${path.resolve(verificationProjectRoot)}`;
+    let taskScope;
+    try {
+      taskScope = smartAgentV2
+        ? await resolveTaskScope({
+            explicitCwd: taskCwd,
+            projectRoot: _projectRecord?.rootPath || null,
+            conversationRoot: String(workspaceRoot).includes('.asar') ? null : workspaceRoot,
+            readOnly: requestProfile.mode === 'read_only' || requestProfile.taskKind !== 'engineering',
+            projectId,
+            conversationId: actionSessionId,
+          })
+        : { root: _projectRecord?.rootPath || taskCwd || workspaceRoot, roots: [_projectRecord?.rootPath || taskCwd || workspaceRoot], source: 'legacy', writable: true, revision: 0 };
+    } catch (error) {
+      const status = error instanceof TaskScopeError ? 400 : 500;
+      res.status(status).json({ ok: false, code: error.code || 'scope_error', error: error.message, recoverable: error.recoverable === true });
+      return;
+    }
+    const verificationProjectRoot = taskScope.root;
+    let actionCacheScope = null;
     let statusProcessContext = '';
     if (statusOnlyTurn) {
       try {
@@ -1095,6 +1133,13 @@ export function registerChatRoute(app, {
         activeCustomizationAgentPolicy = null;
       }
     }
+    actionCacheScope = JSON.stringify({
+      projectId: projectId || null,
+      root: taskScope.root,
+      conversationId: actionSessionId,
+      principal: req.body?.principalId || 'local-user',
+      policy: effectiveToolPolicy || null,
+    });
 
     res.writeHead(200, {
       'Content-Type':    'text/event-stream',
@@ -1126,8 +1171,12 @@ export function registerChatRoute(app, {
       }
     }
     const durableRunId = durableRun?.id || null;
+    if (durableRunId && smartAgentV2) {
+      runStore.update(durableRunId, { schemaVersion: 2, requestProfile, taskScope: { ...taskScope, roots: [...taskScope.roots] } });
+    }
+    const turnLedger = smartAgentV2 ? createTurnLedger({ runStore, runId: durableRunId }) : null;
     const outputScope = {
-      projectId: projectId || `workspace:${path.resolve(workspaceRoot)}`,
+      projectId: projectId || `workspace:${taskScope.root}`,
       conversationId: _reqConvId,
       runId: durableRunId || crypto.randomUUID(),
     };
@@ -1670,6 +1719,7 @@ export function registerChatRoute(app, {
         // Baked into every conversation (skipped for delegation sub-agents to save tokens —
         // the orchestrator already enforces these and re-stating them in delegates wastes context).
         (isDelegation || (isolateContext && noTools)) ? '' : FAUNA_CORE_GUIDELINES,
+        (!smartAgentV2 || noTools || requestProfile.taskKind !== 'research') ? '' : FAUNA_RESEARCH_GUIDELINES,
         // Route before the model call and expose only the strongest candidates.
         // Bodies remain progressively disclosed through fauna_get_skill.
         (isDelegation || noTools) ? '' : buildRoutedSkillsContext(
@@ -1733,7 +1783,7 @@ export function registerChatRoute(app, {
       // schemas − reservedOutput, then scaled by the model's compactAt
       // threshold. Body messages must fit inside `bodyTokenLimit`.
       const systemTokens   = estimateTokens(fullSystem) + (taskRequirementsMessage ? estimateTokens(taskRequirementsMessage) : 0);
-      const _budgetToolFlags = computeToolFlags({ messages: intentMessages, systemPrompt, isDelegation, isCLI, noTools });
+      const _budgetToolFlags = computeToolFlags({ messages: intentMessages, systemPrompt, isDelegation, isCLI, noTools, requestProfile: smartAgentV2 ? requestProfile : null });
       if (enableDynamicWidgets) _budgetToolFlags.widget = true;
       const _anticipatedSelfTools = (!isCLI && !noTools && !isProjectSearch)
         ? filterToolSchemas([
@@ -1746,6 +1796,16 @@ export function registerChatRoute(app, {
         ..._anticipatedSelfTools,
       ]));
       const budget         = computeBudget({ model, systemTokens, toolTokens });
+      const smartPromptBudget = smartAgentV2 ? promptBudgetManager.allocate({
+        profile: requestProfile.budgetProfile,
+        system: fullSystem,
+        schemas: _anticipatedSelfTools,
+        recent: messages.slice(-Math.min(messages.length, maxContextTurns)),
+        summary: effectiveContextSummary,
+      }) : null;
+      if (durableRunId && smartPromptBudget) {
+        runStore.append(durableRunId, 'prompt.budget', { requestProfile, allocation: smartPromptBudget });
+      }
       const MAX_MSG_TOKENS = 8_000; // cap any single message (~30KB of text)
       const TURN_LIMIT     = maxContextTurns >= 100 ? Infinity : maxContextTurns;
 
@@ -2236,6 +2296,10 @@ export function registerChatRoute(app, {
       const selfToolContext = {
         outputScope,
         signal: upstreamAbort.signal,
+        researchService,
+        principal: req.body?.principalId || 'local-user',
+        policyHash: crypto.createHash('sha256').update(JSON.stringify(effectiveToolPolicy || {})).digest('hex').slice(0, 16),
+        taskScope,
         getModels: () => FALLBACK_MODELS,
         supportsVision: !!llmSupports.vision,
         contextBudget: {
@@ -2558,6 +2622,19 @@ export function registerChatRoute(app, {
           }
         },
       };
+      const activatedDeferredTools = new Set();
+      selfToolContext.searchTools = (query, limit = 5) => {
+        const policyAllows = (name) => filterToolsByPolicy(
+          selfToolCatalog.definitions([name]),
+          effectiveToolPolicy,
+        ).length > 0;
+        const matches = searchToolCatalog(selfToolCatalog, query, { limit, policyAllows });
+        for (const match of matches) activatedDeferredTools.add(match.name);
+        const activeDefinitions = selfToolCatalog.definitions([...activatedDeferredTools], policyAllows);
+        const existing = new Set((mcpTools || []).map(tool => tool.function?.name || tool.name));
+        mcpTools = [...(mcpTools || []), ...activeDefinitions.filter(tool => !existing.has(tool.function?.name || tool.name))];
+        return { status: 'ok', catalogVersion: selfToolCatalog.version, tools: matches };
+      };
       if (!isCLI && !noTools && !isProjectSearch) {
         mcpTools = [...(mcpTools || []), ...SELF_TOOL_DEFS];
         if (enableDynamicWidgets) mcpTools = [...mcpTools, ...DYNAMIC_WIDGET_TOOL_DEFS];
@@ -2601,7 +2678,7 @@ export function registerChatRoute(app, {
         try {
           const _beforeCount = mcpTools.length;
           const _beforeBytes = JSON.stringify(mcpTools).length;
-          const _toolFlags = computeToolFlags({ messages: intentMessages, systemPrompt, isDelegation, isCLI, noTools });
+          const _toolFlags = computeToolFlags({ messages: intentMessages, systemPrompt, isDelegation, isCLI, noTools, requestProfile: smartAgentV2 ? requestProfile : null });
           // When the user explicitly enabled Dynamic Widgets in Settings,
           // keep the widget cluster (fauna_emit_widget + companions) live
           // for the whole conversation regardless of per-turn keyword
@@ -2688,6 +2765,16 @@ export function registerChatRoute(app, {
         tracer.modelSend({ turnIndex, messageCount: allMsgs.length, toolCount: (toolDefs || []).length });
       };
       const _traceModelResponse = (turnIndex, finishReason, usage) => {
+        if (durableRunId && runStore) {
+          runStore.append(durableRunId, 'model.response', {
+            turnIndex,
+            finishReason,
+            promptTokens: usage?.prompt_tokens || 0,
+            completionTokens: usage?.completion_tokens || 0,
+            reasoningTokens: usage?.completion_tokens_details?.reasoning_tokens || 0,
+            promptCacheReadTokens: usage?.prompt_tokens_details?.cached_tokens || 0,
+          });
+        }
         if (!_traceLedgerFile) return;
         tracer.modelResponse({
           turnIndex, finishReason,
@@ -2838,6 +2925,7 @@ export function registerChatRoute(app, {
       let qaRan = false;
       let qaResultSummary = null;
       let codeMutationUsed = false;
+      const validationState = new ValidationState();
       let managementToolUsed = false;
       let managementMutationUsed = false;
       let managementFailed = false;
@@ -2893,9 +2981,9 @@ export function registerChatRoute(app, {
       const _writeIntentTurn = !(isolateContext && noTools) && !taskRequirements.readOnly && !_inlineMediaTurn && /\b(?:fix|fixes|fixed|implement|(?:finish|complete)\s+(?:[\w-]+\s+){0,8}implementation|resolve|repair|patch|update|change|modify|edit|write|create|add|remove|delete|hide|replace|refactor|migrate|install|extract|port|integrate|copy|move|bring|build\s+out|make\s+(?:all|the|this)|proceed|rewrite|rebuild|regenerate|generate|scaffold|produce|draft|assemble|compose|render(?:\s+out)?)\b/i.test(
         (!isDelegation ? taskRequirements.intent : _lastUserQuery) || '',
       );
-      let uiChangeDetected = (_writeIntentTurn || autonomousMode) && isUiChange(_lastUserQuery);
+      let uiChangeDetected = !smartAgentV2 && (_writeIntentTurn || autonomousMode) && isUiChange(_lastUserQuery);
       let browserVerificationForced = req.body?.requireBrowserVerification === true
-        || (uiChangeDetected && /\b(?:e2e|end.to.end|live (?:browser|extension|ui)|in.app browser)\b/i.test(_lastUserQuery));
+        || /\b(?:e2e|end.to.end|live (?:browser|extension|ui)|in.app browser)\b/i.test(_lastUserQuery);
       let extensionRoot = null;
       let browserVerificationRequired = false;
       let browserVerification = null;
@@ -3690,6 +3778,22 @@ export function registerChatRoute(app, {
             _traceToolStarted(toolName, args);
             const toolStartedAt = Date.now();
             let toolFailed = false;
+            const descriptor = selfToolCatalog.byName.get(toolName);
+            const intendedEffect = descriptor?.effect
+              || (FILE_MUTATION_TOOLS.has(toolName) ? 'workspace_write' : MUTATING_TOOLS.has(toolName) ? 'external_write' : 'none');
+            let actionRecord = turnLedger?.reserve({ toolName, args, intendedEffect });
+            if (actionRecord) actionRecord = turnLedger.start(actionRecord);
+            const shouldObserveWorkspace = smartAgentV2
+              && (toolName === 'fauna_shell_exec' || intendedEffect === 'workspace_write')
+              && !(toolName === 'fauna_shell_exec' && _isValidationShellCommand(args?.command))
+              && taskScope?.root;
+            const workspaceBefore = shouldObserveWorkspace
+              ? await snapshotWorkspace(taskScope.root).catch(() => null)
+              : null;
+            let observedEffect = {
+              effect: intendedEffect === 'external_write' || intendedEffect === 'ui_interaction' ? intendedEffect : 'none',
+              changedFiles: [],
+            };
             const toolProgressTimer = setInterval(() => {
               if (res.writableEnded || upstreamAbort.signal.aborted) return;
               const elapsedSeconds = Math.max(1, Math.floor((Date.now() - toolStartedAt) / 1000));
@@ -3750,7 +3854,7 @@ export function registerChatRoute(app, {
                     ...(mcpTools || []).map(t => t.function?.name || t.name),
                     ...SELF_TOOL_DEFS.map(t => t.function?.name || t.name),
                   ]);
-                  const flags = computeToolFlags({ messages: intentMessages, systemPrompt, isDelegation, isCLI, noTools });
+                  const flags = computeToolFlags({ messages: intentMessages, systemPrompt, isDelegation, isCLI, noTools, requestProfile: smartAgentV2 ? requestProfile : null });
                   if (enableDynamicWidgets) flags.widget = true;
                   const allowed = filterToolsByPolicy(filterToolSchemas(loaded, flags), effectiveToolPolicy);
                   const newTools = [];
@@ -3896,6 +4000,10 @@ export function registerChatRoute(app, {
                   let hash;
                   try {
                     hash = await stashOutput(compressed.original, { scope: outputScope, toolName, callId: tc.id });
+                    if (durableRunId) {
+                      await pinOutput(hash, { scope: outputScope, owner: durableRunId });
+                      runStore.append(durableRunId, 'evidence.stored', { hash, toolName, callId: tc.id, chars: compressed.original.length });
+                    }
                     checkpointOutputs.push({ hash, runId: outputScope.runId });
                     if (checkpointOutputs.length > 6) checkpointOutputs.shift();
                   } catch (error) {
@@ -3984,7 +4092,7 @@ export function registerChatRoute(app, {
                   mutatingToolUsed = true;
                   runtimeVerificationUsed = false;
                 }
-                if (FILE_MUTATION_TOOLS.has(toolName)) {
+                if (!smartAgentV2 && FILE_MUTATION_TOOLS.has(toolName)) {
                   const files = buildToolActivityDescriptor(toolName, args).files
                     || _patchActivityFiles(args?.patch)
                       .concat(args?.path || args?.filePath || args?.file_path || [])
@@ -4009,7 +4117,7 @@ export function registerChatRoute(app, {
                   validationToolUsed = activityResult.artifacts?.some(artifact => artifact.durationSec > 0) === true;
                 }
                 if (toolName === 'fauna_shell_exec') {
-                  if (!_isReadOnlyShellCommand(args?.command)) {
+                  if (!smartAgentV2 && !_isReadOnlyShellCommand(args?.command)) {
                     uiChangeDetected ||= isUiChange(args?.command, [args?.command || '']);
                     browserVerification = null;
                     persistBrowserVerification();
@@ -4122,6 +4230,39 @@ export function registerChatRoute(app, {
               figma.log('✗ ' + toolName + ': ' + e.message, 'err');
             } finally {
               if (toolName === 'fauna_manage' && toolFailed) managementFailed = true;
+              if (smartAgentV2 && shouldObserveWorkspace) {
+                const workspaceAfter = await snapshotWorkspace(taskScope.root).catch(() => null);
+                observedEffect = observeWorkspaceEffect(workspaceBefore, workspaceAfter);
+                if (observedEffect.effect === 'workspace_write') {
+                  for (const file of observedEffect.changedFiles) changedVerificationFiles.add(path.resolve(taskScope.root, file));
+                  mutatingToolUsed = true;
+                  runtimeVerificationUsed = false;
+                  verificationCwd = resolveVerificationRoot(verificationProjectRoot, [...changedVerificationFiles]);
+                  invalidateVerification();
+                  const requirements = deriveValidationRequirements({ observedEffect, explicitBrowser: browserVerificationForced });
+                  validationState.require(requirements.qa);
+                  validationState.require(requirements.browser);
+                  uiChangeDetected = requirements.browser.status === 'required';
+                  browserVerification = null;
+                  updateBrowserRequirement();
+                  persistBrowserVerification();
+                } else if (observedEffect.effect === 'unknown') {
+                  validationState.require({ kind: 'qa', status: 'required', reason: observedEffect.reason || 'unknown_effect', affectedFiles: [] });
+                  codeMutationUsed = true;
+                }
+              } else if (smartAgentV2 && !toolFailed && ['external_write', 'ui_interaction'].includes(observedEffect.effect)) {
+                mutatingToolUsed = true;
+              }
+              if (durableRunId && smartAgentV2) {
+                runStore.append(durableRunId, 'tool.effect', {
+                  callId: tc.id,
+                  toolName,
+                  intendedEffect,
+                  observedEffect,
+                  validation: validationState.snapshot(),
+                });
+              }
+              if (actionRecord) turnLedger.settle(actionRecord, toolFailed ? 'failed' : 'completed', { observedEffect });
               clearInterval(toolProgressTimer);
               const elapsedMs = Math.max(0, Date.now() - toolStartedAt);
               const elapsedSeconds = Math.round(elapsedMs / 1000);
@@ -4186,11 +4327,19 @@ export function registerChatRoute(app, {
               continue;
             }
             if (CROSS_TURN_CACHEABLE_TOOLS.has(toolName)) {
-              const cachedResult = actionResultCache.get(actionCacheScope, toolName, args);
-              if (cachedResult !== null) {
+              const cacheResult = actionResultCache.inspect(actionCacheScope, toolName, args);
+              if (smartAgentV2 && durableRunId && runStore) {
+                runStore.append(durableRunId, 'cache.lookup', {
+                  toolName,
+                  outcome: cacheResult.hit ? 'hit' : 'miss',
+                  reason: cacheResult.reason,
+                  workspaceRevision: cacheResult.revision,
+                });
+              }
+              if (cacheResult.hit) {
                 efficiency.crossTurnCacheHits++;
-                toolCallsSeen.set(callKey, cachedResult);
-                allMessages.push({ role: 'tool', tool_call_id: tc.id, content: cachedResult });
+                toolCallsSeen.set(callKey, cacheResult.value);
+                allMessages.push({ role: 'tool', tool_call_id: tc.id, content: cacheResult.value });
                 continue;
               }
             }
@@ -5222,6 +5371,10 @@ export function registerChatRoute(app, {
             observations: checkpointObservations, outputs: checkpointOutputs,
           });
           if (checkpoint) runStore.update(durableRunId, { checkpoint });
+          const finalRun = runStore.get(durableRunId);
+          if (['completed', 'failed', 'cancelled'].includes(finalRun?.status)) {
+            await releasePinnedOutputs(durableRunId);
+          }
         } catch (error) {
           console.warn('[chat] Unable to persist run checkpoint:', error.message);
         }

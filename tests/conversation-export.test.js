@@ -49,6 +49,9 @@ describe('conversation transcript export', () => {
     expect(bundle.messages.map(message => message.sourceIndex)).toEqual([0, 2]);
     expect(bundle.conversation.updatedAt).toBe(300);
     expect(bundle.conversation.effectiveRequest).toMatchObject({ model: 'gpt-test', systemPromptChars: 1200 });
+    expect(bundle).toMatchObject({ formatVersion: 2, format: 'fauna.transcript.v2' });
+    expect(bundle.compatibleFormats).toContain('fauna.transcript.v1');
+    expect(bundle.rounds).toHaveLength(1);
     expect(bundle).not.toHaveProperty('clientDebugLog');
     expect(JSON.stringify(bundle)).not.toContain('mailbox secret');
     expect(bundle.diagnostics.clientDebugLogIncluded).toBe(false);

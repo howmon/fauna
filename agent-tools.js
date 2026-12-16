@@ -13,6 +13,7 @@ import fs from 'fs';
 import crypto from 'crypto';
 import { checkFilePath, checkNetworkAccess, checkShellCommand, getSandboxedEnv, getResourceLimits, audit } from './agent-sandbox.js';
 import { applyPatchText } from './server/routes/agent-sandbox-files.js';
+import { secureFetch } from './server/lib/research/secure-fetcher.js';
 
 const _require = createRequire(import.meta.url);
 const { exec: _exec, spawn: _spawn } = _require('child_process');
@@ -145,13 +146,14 @@ function createToolContext(manifest, agentName) {
       const check = checkNetworkAccess(url, permissions, agentName);
       if (!check.allowed) throw new Error('Network blocked: ' + check.reason);
 
-      const response = await fetch(url, {
-        ...opts,
-        headers: { ...opts.headers, 'User-Agent': 'Fauna-Agent/1.0' },
-        signal: AbortSignal.timeout(15000),
+      const response = await secureFetch(url, {
+        headers: opts.headers,
+        signal: opts.signal,
+        timeoutMs: 15000,
+        maxBytes: 1_000_000,
+        allowedDomains: permissions.network,
       });
-      const text = await response.text();
-      return { ok: response.ok, status: response.status, content: text, headers: Object.fromEntries(response.headers) };
+      return { ok: response.status >= 200 && response.status < 300, status: response.status, content: response.body, headers: response.headers };
     },
 
     // Scoped file read
@@ -698,12 +700,8 @@ async function executeBuiltInTool(toolName, args, permissions, agentName, onOutp
       const check = checkNetworkAccess(args.url, permissions, agentName);
       if (!check.allowed) return 'BLOCKED: ' + check.reason;
       try {
-        const response = await globalThis.fetch(args.url, {
-          headers: { 'User-Agent': 'Mozilla/5.0 (compatible; Fauna-Agent/1.0)' },
-          signal: AbortSignal.timeout(15000),
-          redirect: 'follow',
-        });
-        const text = await response.text();
+        const response = await secureFetch(args.url, { timeoutMs: 15000, maxBytes: 1_000_000, allowedDomains: permissions.network });
+        const text = response.body;
         // Truncate large responses
         const maxLen = 50000;
         const content = text.length > maxLen ? text.slice(0, maxLen) + '\n\n[Truncated — ' + text.length + ' chars total]' : text;

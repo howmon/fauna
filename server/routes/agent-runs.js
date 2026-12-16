@@ -50,6 +50,32 @@ export function runToOtlp(summary, events) {
   };
 }
 
+export function runToTranscriptV2(summary, events) {
+  return {
+    formatVersion: 2,
+    format: 'fauna.transcript.v2',
+    exportedAt: new Date().toISOString(),
+    run: summary.run,
+    summary: {
+      eventCount: summary.eventCount,
+      modelRounds: summary.modelRounds,
+      toolCalls: summary.toolCalls,
+      toolFailures: summary.toolFailures,
+      usage: { promptTokens: summary.promptTokens, completionTokens: summary.completionTokens },
+      cacheEvents: summary.cacheEvents,
+      effectEvents: summary.effectEvents,
+      actionEvents: summary.actionEvents,
+      durationMs: summary.durationMs,
+      validation: summary.validation,
+    },
+    rounds: events.filter(event => ['model.request', 'model.response', 'token_usage'].includes(event.type)),
+    calls: events.filter(event => event.type.startsWith('action.') || event.type === 'tool.effect'),
+    cache: events.filter(event => /cache/i.test(event.type)),
+    evidence: events.filter(event => event.type === 'evidence.stored').map(event => event.data),
+    terminal: events.findLast(event => /^run\.(?:completed|failed|cancelled)$/.test(event.type)) || null,
+  };
+}
+
 export function registerAgentRunRoutes(app, { runStore }) {
   app.get('/api/agent-runs', (req, res) => {
     const runs = runStore.list({
@@ -92,9 +118,9 @@ export function registerAgentRunRoutes(app, { runStore }) {
     if (!summary) return res.status(404).json({ error: 'Run not found' });
     const events = runStore.events(req.params.id, { limit: 50000 });
     const format = String(req.query?.format || 'json').toLowerCase();
-    if (!['json', 'otlp'].includes(format)) return res.status(400).json({ error: 'Unsupported export format' });
+    if (!['json', 'otlp', 'transcript'].includes(format)) return res.status(400).json({ error: 'Unsupported export format' });
     res.setHeader('Content-Disposition', `attachment; filename="${req.params.id}.${format}.json"`);
-    res.json(format === 'otlp' ? runToOtlp(summary, events) : { ...summary, events });
+    res.json(format === 'otlp' ? runToOtlp(summary, events) : format === 'transcript' ? runToTranscriptV2(summary, events) : { ...summary, events });
   });
 
   app.get('/api/agent-runs/:id/stream', (req, res) => {

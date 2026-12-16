@@ -184,6 +184,59 @@ describe('POST /api/chat lifecycle hooks', () => {
     expect(JSON.stringify(request.messages)).toContain('pending, incomplete, or unverified work is NOT in progress');
   });
 
+  it('completes news research through native tools in three rounds without shell or browser verification', async () => {
+    const previousFlag = process.env.FAUNA_SMART_AGENT_V2;
+    process.env.FAUNA_SMART_AGENT_V2 = '1';
+    try {
+      const configDir = path.join(workspaceRoot, 'smart-run-state');
+      const runStore = createRunStore({ configDir });
+      const researchService = {
+        search: vi.fn(async () => ({ status: 'ok', sources: [
+          { sourceId: 'source-1', title: 'Alpha', url: 'https://example.com/a', publisher: 'Example', publishedAt: '2026-12-16' },
+          { sourceId: 'source-2', title: 'Beta', url: 'https://example.org/b', publisher: 'Example Org', publishedAt: '2026-12-16' },
+        ] })),
+        fetchWeb: vi.fn(async () => ({ status: 'ok', results: [
+          { sourceId: 'source-1', url: 'https://example.com/a', title: 'Alpha', chunks: [{ index: 0, score: 2, text: 'Alpha happened today.' }] },
+          { sourceId: 'source-2', url: 'https://example.org/b', title: 'Beta', chunks: [{ index: 0, score: 2, text: 'Beta happened today.' }] },
+        ] })),
+        getSources: vi.fn(() => []),
+      };
+      registerChatRoute(app, { ...makeDeps(workspaceRoot), runStore, researchService });
+      llm.supportsTools = true;
+      llm.create
+        .mockResolvedValueOnce(mockToolCallStream('fauna_web_search', { query: 'global news', freshness: 'today', limit: 8 }, 'call-search'))
+        .mockResolvedValueOnce(mockToolCallStream('fauna_fetch_web', { urls: ['https://example.com/a', 'https://example.org/b'], query: 'global news' }, 'call-fetch'))
+        .mockResolvedValueOnce(mockStopStream('Alpha happened [source-1]. Beta happened [source-2].'));
+
+      const res = await app.invoke('POST', '/api/chat', { body: {
+        conversationId: 'smart-news-conversation',
+        runId: 'smart-news-run',
+        messages: [{ role: 'user', content: 'Check the latest global news for me and cite sources.' }],
+      } });
+
+      expect(llm.create).toHaveBeenCalledTimes(3);
+      expect(researchService.search).toHaveBeenCalledTimes(1);
+      expect(researchService.fetchWeb).toHaveBeenCalledTimes(1);
+      for (const call of llm.create.mock.calls) {
+        const names = (call[0].tools || []).map(tool => tool.function?.name || tool.name);
+        expect(names).toContain('fauna_web_search');
+        expect(names).toContain('fauna_fetch_web');
+        expect(names).not.toContain('fauna_shell_exec');
+        expect(names).not.toContain('fauna_browser');
+      }
+      const events = parseSse(res.chunks);
+      expect(events.some(event => event.finish_reason === 'browser_verification_failed')).toBe(false);
+      expect(events.filter(event => event.type === 'tool_call')).toHaveLength(2);
+      expect(events.filter(event => event.type === 'content').map(event => event.content).join('')).toContain('[source-1]');
+      const summary = runStore.summary('smart-news-run');
+      expect(summary).toMatchObject({ modelRounds: 3, actionEvents: 6, effectEvents: 2 });
+      expect(summary.run.requestProfile).toMatchObject({ taskKind: 'research', freshness: 'today', mode: 'read_only' });
+    } finally {
+      if (previousFlag == null) delete process.env.FAUNA_SMART_AGENT_V2;
+      else process.env.FAUNA_SMART_AGENT_V2 = previousFlag;
+    }
+  });
+
   it('persists tool observations without a plan and restores the checkpoint only for the matching task after restart', async () => {
     const configDir = path.join(workspaceRoot, 'state');
     const runStore = createRunStore({ configDir });

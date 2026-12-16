@@ -181,14 +181,24 @@ export function createRunStore({ configDir }) {
     const allEvents = events(runId, { limit: 5000 });
     const tools = allEvents.filter(event => event.type === 'tool.completed');
     const models = allEvents.filter(event => event.type === 'model.response');
+    const usageEvents = allEvents.filter(event => event.type === 'token_usage');
+    const cacheEvents = allEvents.filter(event => /cache/i.test(event.type));
+    const effectEvents = allEvents.filter(event => event.type === 'tool.effect');
+    const actionEvents = allEvents.filter(event => event.type.startsWith('action.'));
+    const latestUsage = usageEvents.at(-1)?.data || {};
     return {
       run,
       eventCount: allEvents.length,
       lastEventId: allEvents.at(-1)?.id || 0,
       toolCalls: tools.length,
       toolFailures: tools.filter(event => event.data?.ok === false).length,
-      promptTokens: models.reduce((sum, event) => sum + (Number(event.data?.promptTokens) || 0), 0),
-      completionTokens: models.reduce((sum, event) => sum + (Number(event.data?.completionTokens) || 0), 0),
+      modelRounds: models.length || Number(latestUsage.iterations) || 0,
+      promptTokens: models.reduce((sum, event) => sum + (Number(event.data?.promptTokens) || 0), 0) || Number(latestUsage.prompt) || 0,
+      completionTokens: models.reduce((sum, event) => sum + (Number(event.data?.completionTokens) || 0), 0) || Number(latestUsage.completion) || 0,
+      cacheEvents: cacheEvents.length,
+      effectEvents: effectEvents.length,
+      actionEvents: actionEvents.length,
+      validation: effectEvents.at(-1)?.data?.validation || [],
       durationMs: (run.completedAt || Date.now()) - run.createdAt,
     };
   }

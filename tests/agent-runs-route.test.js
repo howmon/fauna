@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createRunStore } from '../server/lib/run-store.js';
-import { registerAgentRunRoutes } from '../server/routes/agent-runs.js';
+import { registerAgentRunRoutes, runToTranscriptV2 } from '../server/routes/agent-runs.js';
 
 const dirs = [];
 
@@ -87,5 +87,18 @@ describe('agent run routes', () => {
     expect(span.name).toBe('chat run');
     expect(span.events.map(event => event.name)).toContain('content');
     expect(res.headers['Content-Disposition']).toContain('run-export.otlp.json');
+  });
+
+  it('exports structured transcript v2 without embedding raw evidence', () => {
+    const { runStore } = setup();
+    runStore.create({ id: 'run-transcript', kind: 'chat' });
+    runStore.append('run-transcript', 'model.response', { promptTokens: 10, completionTokens: 5 });
+    runStore.append('run-transcript', 'evidence.stored', { hash: 'abc123', chars: 10000 });
+    runStore.setStatus('run-transcript', 'completed');
+    const transcript = runToTranscriptV2(runStore.summary('run-transcript'), runStore.events('run-transcript'));
+    expect(transcript).toMatchObject({ formatVersion: 2, format: 'fauna.transcript.v2' });
+    expect(transcript.summary).toMatchObject({ modelRounds: 1, usage: { promptTokens: 10, completionTokens: 5 } });
+    expect(transcript.evidence).toEqual([{ hash: 'abc123', chars: 10000 }]);
+    expect(JSON.stringify(transcript)).not.toContain('raw article body');
   });
 });

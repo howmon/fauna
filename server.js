@@ -40,6 +40,7 @@ import {
 } from './server/copilot/auth.js';
 import { BROWSER_BUILD_CONTEXT, buildBrowserExtContext } from './server/prompts/browser-context.js';
 import { registerFetchUrlRoutes } from './server/routes/fetch-url.js';
+import { createResearchService } from './server/lib/research/research-service.js';
 import { registerSummarizeRoutes } from './server/routes/summarize.js';
 import { registerComposeSuggestRoutes } from './server/routes/compose-suggest.js';
 import { registerModelsRoutes } from './server/routes/models.js';
@@ -534,7 +535,8 @@ registerComposeSuggestRoutes(app, { getCopilotClient });
 registerFileFilterRoutes(app);
 
 // ── /api/fetch-url moved → server/routes/fetch-url.js ──
-registerFetchUrlRoutes(app);
+const researchService = createResearchService();
+registerFetchUrlRoutes(app, { researchService });
 registerVoiceSettingsRoutes(app);
 registerRecordingsRoutes(app, { getSystemPreferences: () => systemPreferences });
 registerKokoroTtsRoutes(app);
@@ -694,6 +696,7 @@ registerChatRoute(app, {
   npmEnv: NPM_ENV,
   shellProcs: _shellProcs,
   runStore: _sharedRunStore,
+  researchService,
 });
 // Legacy agents dir: ~/.config/copilot-chat/agents (kept for backward compatibility)
 const LEGACY_AGENTS_DIR = path.join(CONFIG_DIR, 'agents');

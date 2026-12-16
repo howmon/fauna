@@ -12,6 +12,7 @@ function relative(file) {
 }
 
 function categoryFor(name) {
+  if (/web_search|fetch_web|research_sources|tool_search/.test(name)) return 'research';
   if (/browser/.test(name)) return 'browser';
   if (/shell|dev_server/.test(name)) return 'shell';
   if (/read_file|write_file|write_files|replace|patch|offloaded|file_search|grep/.test(name)) return 'file';
@@ -28,7 +29,7 @@ function sideEffectsFor(name) {
   const effects = [];
   if (/write|replace|patch|delete|forget|move|claim|comment|update|create|run|shell|browser|mouse|keyboard|arrange|notification|speak|podcast|image_generate|image_edit/.test(name)) effects.push('mutates-state');
   if (/shell|dev_server/.test(name)) effects.push('executes-process');
-  if (/browser|stock|github|http|image|video/.test(name)) effects.push('network-capable');
+  if (/browser|stock|github|http|image|video|web_search|fetch_web/.test(name)) effects.push('network-capable');
   if (/read_file|write_file|grep|file_search|context_ingest/.test(name)) effects.push('file-access');
   return effects.length ? effects : ['read-only'];
 }

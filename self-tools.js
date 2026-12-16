@@ -1396,6 +1396,68 @@ const REVIEW_AXIS_SCHEMA = {
 };
 
 export const SELF_TOOL_DEFS = [
+  {
+    type: 'function',
+    function: {
+      name: 'fauna_tool_search',
+      description: 'Find policy-allowed deferred tools for the current task. Returns concise tool references and activates their full schemas for the next model round.',
+      parameters: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: 'Capability needed.' },
+          limit: { type: 'number', description: 'Maximum matches, default 5.' },
+        },
+        required: ['query'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'fauna_web_search',
+      description: 'Discover current web/news sources using a configured provider. Returns bounded metadata only; fetch selected pages with fauna_fetch_web.',
+      parameters: {
+        type: 'object',
+        properties: {
+          query: { type: 'string' },
+          freshness: { type: 'string', enum: ['static', 'recent', 'today', 'live'] },
+          limit: { type: 'number', description: 'Maximum sources, default 10.' },
+          domains: { type: 'array', items: { type: 'string' } },
+          kind: { type: 'string', enum: ['news', 'web'] },
+        },
+        required: ['query'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'fauna_fetch_web',
+      description: 'Batch-fetch selected public URLs and return query-ranked bounded chunks with exact source provenance.',
+      parameters: {
+        type: 'object',
+        properties: {
+          urls: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 12 },
+          query: { type: 'string' },
+          maxChunksPerUrl: { type: 'number' },
+          freshness: { type: 'string', enum: ['static', 'recent', 'today', 'live'] },
+        },
+        required: ['urls'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'fauna_research_sources',
+      description: 'Retrieve exact metadata for source IDs already discovered in this conversation.',
+      parameters: {
+        type: 'object',
+        properties: { sourceIds: { type: 'array', items: { type: 'string' } } },
+        required: ['sourceIds'],
+      },
+    },
+  },
   // ── Memory tools ──
   {
     type: 'function',
@@ -3906,6 +3968,17 @@ async function _emitBoardEventSafe(evt) {
 export async function executeSelfTool(toolName, args, context = {}) {
   args = scopeSelfToolArgs(toolName, args, context.cwd);
   switch (toolName) {
+    case 'fauna_tool_search':
+      if (!context.searchTools) return { status: 'unavailable', reason: 'Tool discovery is unavailable' };
+      return context.searchTools(args.query, args.limit);
+    case 'fauna_web_search':
+      if (!context.researchService) return { status: 'unavailable', reason: 'Research service is unavailable', sources: [] };
+      return context.researchService.search({ ...args, signal: context.signal, principal: context.principal, policyHash: context.policyHash, scope: context.outputScope?.conversationId || 'global' });
+    case 'fauna_fetch_web':
+      if (!context.researchService) return { status: 'unavailable', reason: 'Research service is unavailable', results: [] };
+      return context.researchService.fetchWeb({ ...args, signal: context.signal, principal: context.principal, policyHash: context.policyHash, scope: context.outputScope?.conversationId || 'global' });
+    case 'fauna_research_sources':
+      return { status: 'ok', sources: context.researchService?.getSources(args.sourceIds) || [] };
     // ── Memory ──
     case 'fauna_remember': {
       const scope = args.scope === 'global' ? 'global' : 'project';

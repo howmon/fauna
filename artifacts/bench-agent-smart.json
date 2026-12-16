@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "fixture": "smart-news-route-replay",
+  "runs": 20,
+  "hardware": {
+    "platform": "darwin",
+    "arch": "arm64",
+    "node": "v24.15.0"
+  },
+  "medianMs": 1160.1650840000002,
+  "p95Ms": 1255.817708999999,
+  "minMs": 1130.4967499999984,
+  "maxMs": 1319.134667,
+  "recordedAt": "2026-12-16T22:57:52.275Z"
+}

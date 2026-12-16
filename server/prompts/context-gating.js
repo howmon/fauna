@@ -94,7 +94,9 @@ const TOOL_CLUSTERS = {
     'fauna_list_projects', 'fauna_retrieve_output', 'fauna_write_offloaded', 'fauna_search_outputs',
     'fauna_doctor', 'fauna_list_skills', 'fauna_get_skill', 'fauna_route_skill',
     'fauna_ask_user_decision', 'fauna_connect_mcp',
+    'fauna_tool_search', 'fauna_research_sources',
   ]),
+  research: new Set(['fauna_web_search', 'fauna_fetch_web']),
   // Code editing + shell. The most-used cluster. Triggered by almost any
   // engineering request.
   code: new Set([
@@ -164,6 +166,7 @@ const TOOL_CLUSTERS = {
 };
 
 const TOOL_KW = {
+  research:   /\b(news|research|latest|today|current events?|sources?|citations?|look up|web search|find online|search the web|summari[sz]e .*url)\b/i,
   code:       /\b(code|file|read|write|edit|patch|fix|bug|refactor|implement(?:ation)?|function|class|test|lint|build|server|shell|exec|run|script|commit|repo|module|import|export|update|change|modify|add|remove|delete|rename|move|save|replace|insert|append|revert|format|snippet|variable|component|config|endpoint|handler|middleware|deploy|install)\b|\.(js|ts|tsx|jsx|py|rb|go|rs|java|kt|swift|c|cc|cpp|h|hpp|cs|php|sh|zsh|bash|css|scss|html|md|json|yaml|yml|toml|sql|env)\b/i,
   planning:   /\b(plan|scaffold|create.{0,15}(app|site|project|saas|tool|prototype|mvp)|build.{0,15}(app|site|project|saas|tool|prototype|mvp)|new project|migration|database|schema|sqlite|postgres|mysql)\b/i,
   browser:    /\b(browse|browser|tab|navigate|website|web ?page|web ?site|url|http|https|click|form|login|sign[- ]?up|register|extract|screenshot|playwright|scrape|fetch ?url|crawl|google|youtube|reddit|github\.com|gmail)\b/i,
@@ -223,11 +226,14 @@ function stickyToolFlags(messages) {
  * Decide which tool clusters to keep this turn.
  * @returns {{[cluster:string]: boolean}}
  */
-export function computeToolFlags({ messages, systemPrompt, isDelegation, isCLI, noTools }) {
+export function computeToolFlags({ messages, systemPrompt, isDelegation, isCLI, noTools, requestProfile = null }) {
   const flags = { core: true }; // always on
   if (noTools) return {}; // no tools at all → caller should pass undefined
   const sticky = stickyToolFlags(messages);
-  const probe = (lastUserText(messages) + ' ' + (systemPrompt || '')).slice(0, 4000);
+  const probe = requestProfile ? lastUserText(messages).slice(0, 4000) : (lastUserText(messages) + ' ' + (systemPrompt || '')).slice(0, 4000);
+  if (requestProfile?.taskKind === 'research') flags.research = true;
+  if (requestProfile?.taskKind === 'engineering') flags.code = true;
+  if (requestProfile?.taskKind === 'browser') flags.browser = true;
   for (const cluster of Object.keys(TOOL_CLUSTERS)) {
     if (cluster === 'core') continue;
     if (sticky[cluster]) { flags[cluster] = true; continue; }
