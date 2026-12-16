@@ -1,191 +1,220 @@
-// Playwright MCP client routes (status, start, call) plus internal client
-// management. Extracted from server.js. The factory returns `callTool`,
-// `reset`, and `prewarm` so other parts of the server (chat handler,
-// startup pre-warm IIFE) can drive the same client.
+// Conversation-scoped Playwright MCP bridge. MCP is an implementation detail:
+// callers interact with the bounded session host and never forward arbitrary
+// tool names directly to a shared subprocess.
 
-import path from 'path';
-import fs from 'fs';
-import { findNodeBinary } from '../lib/find-node-binary.js';
+import fs from 'node:fs';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { createPlaywrightSessionHost } from '../lib/playwright-session-host.js';
 
-export function registerPlaywrightMcpRoutes(app, {
-  express,
-  require: _require,
-  isWin,
-  runtimeDir,
-}) {
-  let _playwrightMcpClient = null;
-  let _playwrightMcpClientPromise = null;
-  let _playwrightMcpInstalled = null;
-  let _playwrightMcpCallQueue = Promise.resolve();
-  let _playwrightMcpLastLaunch = null;
-  let _playwrightMcpLastStderr = '';
+const DEFAULT_SESSION_ID = 'desktop-default';
 
-  async function _getPlaywrightMcpClient() {
-    if (_playwrightMcpClient) return _playwrightMcpClient;
-    if (_playwrightMcpClientPromise) return _playwrightMcpClientPromise;
+function parseList(value) {
+  return String(value || '').split(',').map(item => item.trim().toLowerCase()).filter(Boolean);
+}
 
-    _playwrightMcpClientPromise = (async () => {
-    // Spawn @playwright/mcp as a subprocess and connect via MCP SDK stdio transport
-    const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
-    const { StdioClientTransport } = await import('@modelcontextprotocol/sdk/client/stdio.js');
-    let cliPath = path.join(path.dirname(_require.resolve('@playwright/mcp')), 'cli.js');
-    if (cliPath.includes('app.asar')) {
-      const unpackedCliPath = cliPath.replace('app.asar', 'app.asar.unpacked');
-      if (fs.existsSync(unpackedCliPath)) cliPath = unpackedCliPath;
+function parseOriginList(value) {
+  return String(value || '').split(',').map(item => item.trim()).filter(Boolean);
+}
+
+function requestIdentity(body = {}) {
+  return {
+    sessionId: body.sessionId || body.conversationId || DEFAULT_SESSION_ID,
+    projectId: body.projectId || null,
+    runId: body.runId || null,
+  };
+}
+
+function safeDirectoryName(value) {
+  return Buffer.from(String(value)).toString('base64url').slice(0, 80) || DEFAULT_SESSION_ID;
+}
+
+export function registerPlaywrightMcpRoutes(app, deps = {}) {
+  const {
+    express,
+    require,
+    isWin = process.platform === 'win32',
+    runtimeDir = process.cwd(),
+    createClient: injectedCreateClient = null,
+  } = deps;
+
+  let installInProgress = false;
+  let installError = null;
+
+  function resolveRuntime() {
+    const packagePath = require.resolve('@playwright/mcp/package.json');
+    const cliPath = path.join(path.dirname(packagePath), 'cli.js');
+    const stdioPath = require.resolve('@modelcontextprotocol/sdk/client/stdio.js');
+    const clientPath = require.resolve('@modelcontextprotocol/sdk/client/index.js');
+    return { cliPath, stdioPath, clientPath };
+  }
+
+  function availability() {
+    try {
+      const { cliPath } = resolveRuntime();
+      return { available: true, cliPath };
+    } catch (error) {
+      return { available: false, error: error.message };
     }
-    const nodeBin = findNodeBinary() || process.execPath;
-    const spawnEnv = { ...process.env };
-    spawnEnv.PATH = isWin
-      ? (spawnEnv.PATH || '')
-      : `/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:${spawnEnv.PATH || ''}`;
-    if (process.versions?.electron && nodeBin === process.execPath) {
-      spawnEnv.ELECTRON_RUN_AS_NODE = '1';
-    }
-    const playwrightMcpCwd = path.join(runtimeDir, 'playwright-mcp');
-    fs.mkdirSync(playwrightMcpCwd, { recursive: true });
-    _playwrightMcpLastStderr = '';
-    _playwrightMcpLastLaunch = { nodeBin, cliPath, cwd: playwrightMcpCwd };
+  }
+
+  async function createClient(identity) {
+    const { cliPath, stdioPath, clientPath } = resolveRuntime();
+    const [{ Client }, { StdioClientTransport }] = await Promise.all([
+      import(clientPath),
+      import(stdioPath),
+    ]);
+    const sessionDir = path.join(runtimeDir, 'browser-sessions', safeDirectoryName(identity.sessionId));
+    fs.mkdirSync(sessionDir, { recursive: true });
+    const allowedOrigins = parseOriginList(process.env.FAUNA_BROWSER_ALLOWED_ORIGINS);
+    const blockedOrigins = parseOriginList(process.env.FAUNA_BROWSER_BLOCKED_ORIGINS);
+    const configPath = path.join(sessionDir, 'playwright-mcp.json');
+    const config = {
+      browser: { isolated: true, launchOptions: { headless: true } },
+      capabilities: ['core', 'network'],
+      outputDir: sessionDir,
+    };
+    if (allowedOrigins.length || blockedOrigins.length) config.network = { allowedOrigins, blockedOrigins };
+    fs.writeFileSync(configPath, JSON.stringify(config), { mode: 0o600 });
     const transport = new StdioClientTransport({
-      command: nodeBin,
-      args: [cliPath, '--headless'],
-      env: spawnEnv,
-      cwd: playwrightMcpCwd,
+      command: process.execPath,
+      args: [cliPath, '--config', configPath],
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
       stderr: 'pipe',
     });
-    transport.stderr?.on('data', chunk => {
-      _playwrightMcpLastStderr = (_playwrightMcpLastStderr + chunk.toString()).slice(-4000);
-    });
-    const client = new Client({ name: 'fauna-playwright', version: '1.0.0' });
+    const client = new Client(
+      { name: 'fauna-browser-host', version: '2.2.5' },
+      { capabilities: {} },
+    );
     await client.connect(transport);
-    _playwrightMcpClient = client;
-    // Clean up on close
-    client.onclose = () => { _playwrightMcpClient = null; _playwrightMcpClientPromise = null; };
-    return client;
-    })();
-
-    try {
-      return await _playwrightMcpClientPromise;
-    } catch (e) {
-      _playwrightMcpClient = null;
-      _playwrightMcpClientPromise = null;
-      throw e;
-    }
-  }
-
-  function _formatPlaywrightMcpError(e) {
-    const parts = [e.message || String(e)];
-    if (_playwrightMcpLastStderr) parts.push('stderr: ' + _playwrightMcpLastStderr.trim());
-    if (_playwrightMcpLastLaunch) parts.push('launch: ' + JSON.stringify(_playwrightMcpLastLaunch));
-    return parts.join('\n');
-  }
-
-  async function _callPlaywrightMcpTool(tool, args = {}) {
-    const run = async () => {
-      const client = await _getPlaywrightMcpClient();
-      const controller = new AbortController();
-      // Fail fast (45s) rather than hanging on the MCP SDK's silent 60s default
-      // request timeout. A stuck Playwright navigate (locked profile, headless
-      // launch wedged, machine slept) should surface quickly so callers fall
-      // back to the browser extension / internal webview instead of blocking
-      // the whole agent turn for a minute-plus. Pass the same value as the SDK
-      // `timeout` so both fire together and the error is deterministic.
-      const CALL_TIMEOUT_MS = 45000;
-      const timeout = setTimeout(() => controller.abort(), CALL_TIMEOUT_MS);
-      try {
-        return await client.callTool(
-          { name: tool, arguments: args },
-          undefined,
-          { signal: controller.signal, timeout: CALL_TIMEOUT_MS },
-        );
-      } finally {
-        clearTimeout(timeout);
-      }
-    };
-
-    const queued = _playwrightMcpCallQueue.catch(() => {}).then(run);
-    _playwrightMcpCallQueue = queued.then(() => {}, () => {});
-    return queued;
-  }
-
-  app.get('/api/playwright-mcp/status', async (req, res) => {
-    if (_playwrightMcpInstalled === null) {
-      try { await import('@playwright/mcp'); _playwrightMcpInstalled = true; } catch (_) { _playwrightMcpInstalled = false; }
-    }
-    res.json({
-      installed: _playwrightMcpInstalled,
-      running:   !!_playwrightMcpClient,
-      // Browser MCP card endpoints — mirror what faunaMCP-main exposes
-      // (the bundled browser-server, auto-spawned by custom-mcp bridge,
-      // listens on WS 3340 for the Chrome/Edge extension and on HTTP 3341
-      // as a Streamable HTTP MCP endpoint at /mcp).
-      endpoint: {
-        wsUrl:    'ws://localhost:3340',
-        wsPort:   3340,
-        httpUrl:  'http://localhost:3341/mcp',
-        httpPort: 3341,
+    return {
+      callTool: (tool, args) => client.callTool({ name: tool, arguments: args || {} }),
+      close: async () => {
+        try { await client.close(); } catch (_) {
+          try { await transport.close(); } catch (_) {}
+        }
+        fs.rmSync(sessionDir, { recursive: true, force: true });
       },
+    };
+  }
+
+  const host = createPlaywrightSessionHost({
+    createClient: injectedCreateClient || createClient,
+    policy: {
+      allowedHosts: parseList(process.env.FAUNA_BROWSER_ALLOWED_HOSTS),
+      deniedHosts: parseList(process.env.FAUNA_BROWSER_DENIED_HOSTS),
+    },
+  });
+
+  function sendError(res, error) {
+    const status = /not found/i.test(error.message) ? 404
+      : /approval|not approved/i.test(error.message) ? 403
+        : /unsupported|must|required|not allowed|denied|too large|absolute|credentials/i.test(error.message) ? 400
+          : 500;
+    res.status(status).json({ ok: false, error: error.message });
+  }
+
+  app.get('/api/playwright-mcp/status', (_req, res) => {
+    res.json({
+      ...availability(),
+      installInProgress,
+      installError,
+      architecture: 'conversation-scoped',
+      ...host.status(),
     });
   });
 
-  // Pre-warm the Playwright MCP client (no-op if already running)
-  app.post('/api/playwright-mcp/start', async (req, res) => {
-    if (_playwrightMcpInstalled === null) {
-      try { await import('@playwright/mcp'); _playwrightMcpInstalled = true; } catch (_) { _playwrightMcpInstalled = false; }
-    }
-    if (!_playwrightMcpInstalled) return res.json({ ok: false, error: 'not-installed' });
+  app.post('/api/playwright-mcp/start', express.json(), async (req, res) => {
     try {
-      await _getPlaywrightMcpClient();
-      res.json({ ok: true, running: true });
-    } catch (e) {
-      res.json({ ok: false, error: e.message });
+      const result = await host.call(requestIdentity(req.body), 'browser_snapshot', {}, { deferMs: 30_000 });
+      if (result.deferred) return res.status(202).json({ ok: true, ...result });
+      res.json({ ok: true, sessionId: result.sessionId, result: result.result });
+    } catch (error) { sendError(res, error); }
+  });
+
+  app.post('/api/playwright-mcp/call', express.json({ limit: '300kb' }), async (req, res) => {
+    const abortController = new AbortController();
+    const abort = () => abortController.abort();
+    req.on('aborted', abort);
+    res.on('close', abort);
+    try {
+      const { tool, args = {}, deferMs } = req.body || {};
+      const result = await host.call(requestIdentity(req.body), tool, args, { deferMs, signal: abortController.signal });
+      if (result.deferred) return res.status(202).json({ ok: true, ...result });
+      res.json(result.result);
+    } catch (error) {
+      if (!abortController.signal.aborted && !res.headersSent) sendError(res, error);
+    } finally {
+      req.off?.('aborted', abort);
+      res.off?.('close', abort);
     }
   });
 
-  app.post('/api/playwright-mcp/call', express.json({ limit: '4mb' }), async (req, res) => {
-    const { tool, args = {} } = req.body || {};
-    if (!tool) return res.status(400).json({ error: 'tool required' });
+  app.post('/api/playwright-mcp/wait', express.json(), async (req, res) => {
+    try {
+      const result = await host.wait(requestIdentity(req.body), req.body?.resultId, { waitMs: req.body?.waitMs });
+      if (result.deferred) return res.status(202).json({ ok: true, ...result });
+      res.json(result.result);
+    } catch (error) { sendError(res, error); }
+  });
 
-    // Try up to 2 attempts — auto-reconnect if first attempt fails with connection error
-    for (let attempt = 0; attempt < 2; attempt++) {
+  app.post('/api/playwright-mcp/cancel', express.json(), async (req, res) => {
+    try {
+      const cancelled = await host.cancel(requestIdentity(req.body), req.body?.resultId);
+      res.json({ ok: true, cancelled });
+    } catch (error) { sendError(res, error); }
+  });
+
+  app.post('/api/playwright-mcp/uploads/approve', express.json({ limit: '100kb' }), async (req, res) => {
+    try {
+      const paths = await host.approveUploads(requestIdentity(req.body), req.body?.paths);
+      res.json({ ok: true, paths });
+    } catch (error) { sendError(res, error); }
+  });
+
+  app.post('/api/playwright-mcp/dispose', express.json(), async (req, res) => {
+    try {
+      await host.dispose(requestIdentity(req.body));
+      res.json({ ok: true });
+    } catch (error) { sendError(res, error); }
+  });
+
+  app.post('/api/playwright-mcp/install', express.json(), (_req, res) => {
+    if (installInProgress) return res.status(409).json({ ok: false, error: 'Browser installation already in progress' });
+    installInProgress = true;
+    installError = null;
+    setImmediate(() => {
       try {
-        const result = await _callPlaywrightMcpTool(tool, args);
-        const content = Array.isArray(result?.content) ? result.content : [{ type: 'text', text: JSON.stringify(result) }];
-        return res.json({ ok: true, content });
-      } catch (e) {
-        // Reset stale client so next attempt spawns a fresh subprocess
-        _playwrightMcpClient = null;
-        _playwrightMcpClientPromise = null;
-        if (attempt === 0 && /closed|disconnect|EPIPE|EOF/i.test(e.message)) {
-          console.log('[playwright-mcp] connection lost, retrying…');
-          continue;
-        }
-        // Application-level failure (often a transient disconnect after the
-        // machine slept). Return 200 with ok:false — the caller already
-        // handles the ok flag, and this avoids a red 500 in the console.
-        return res.json({ ok: false, error: _formatPlaywrightMcpError(e) });
+        const playwrightCli = require.resolve('playwright-core/cli');
+        const result = spawnSync(process.execPath, [playwrightCli, 'install', 'chromium'], {
+          env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+          encoding: 'utf8',
+          timeout: 10 * 60 * 1000,
+          windowsHide: isWin,
+        });
+        if (result.status !== 0) installError = result.stderr || result.stdout || `Installer exited ${result.status}`;
+      } catch (error) {
+        installError = error.message;
+      } finally {
+        installInProgress = false;
       }
-    }
+    });
+    res.json({ ok: true, status: 'installing' });
   });
+
+  async function callTool(tool, args = {}, identity = {}) {
+    const scopedIdentity = requestIdentity(identity);
+    const result = await host.call(scopedIdentity, tool, args, { deferMs: 1_000, signal: identity.signal });
+    if (!result.deferred) return result.result;
+    const completed = await host.wait(scopedIdentity, result.resultId, { waitMs: 60_000 });
+    if (completed.deferred) throw new Error(`Browser operation is still running: ${result.resultId}`);
+    return completed.result;
+  }
 
   return {
-    callTool: _callPlaywrightMcpTool,
-    reset: () => { _playwrightMcpClient = null; _playwrightMcpClientPromise = null; },
-    status: () => ({
-      installed: _playwrightMcpInstalled,
-      running: !!_playwrightMcpClient,
-      endpoint: {
-        wsUrl: 'ws://localhost:3340',
-        wsPort: 3340,
-        httpUrl: 'http://localhost:3341/mcp',
-        httpPort: 3341,
-      },
-    }),
-    prewarm: async () => {
-      try {
-        await import('@playwright/mcp');
-        _playwrightMcpInstalled = true;
-        await _getPlaywrightMcpClient();
-      } catch (_) { /* swallow — prewarm is best-effort */ }
-    },
+    callTool,
+    reset: identity => host.dispose(requestIdentity(identity || {})),
+    cleanup: () => host.disposeAll(),
+    status: () => ({ ...availability(), ...host.status() }),
   };
 }

@@ -35,6 +35,7 @@ export class FaunaBrowserManager {
     this._require = nodeRequire || null;
     this.stateDir = stateDir || path.join(os.homedir(), '.config', 'fauna', 'browser');
     this.stateFile = path.join(this.stateDir, 'state.json');
+    this.profileDir = path.join(this.stateDir, 'profile');
     this.logger = logger || console;
 
     this.browser = null;
@@ -61,6 +62,7 @@ export class FaunaBrowserManager {
       ? '"Microsoft Edge";v="146", "Chromium";v="146", "Not/A)Brand";v="24"'
       : '"Google Chrome";v="146", "Chromium";v="146", "Not/A)Brand";v="24"';
     this.warmedDomains = new Set();
+    fs.mkdirSync(this.profileDir, { recursive: true });
   }
 
   getStatus() {
@@ -511,8 +513,8 @@ export class FaunaBrowserManager {
           executablePath: this.browserPath,
           headless: false,
           args: this.launchArgs(),
+          userDataDir: this.profileDir,
         };
-        if (this.isEdge) launchOpts.userDataDir = path.join(os.homedir(), 'Library', 'Application Support', 'Microsoft Edge');
         this.browser = await puppeteerExtra.launch(launchOpts);
         this.browser._isPuppeteer = true;
         this.playwrightAvailable = true;
@@ -553,6 +555,21 @@ export class FaunaBrowserManager {
       '--window-position=-2000,-2000',
       '--lang=en-US,en',
     ];
+  }
+
+  async close() {
+    const context = this.context;
+    const browser = this.browser;
+    this.context = null;
+    this.browser = null;
+    this.page = null;
+    this.tabPages.clear();
+    this.tabs.clear();
+    this.warmedDomains.clear();
+    this.startedAt = null;
+    try { await context?.close?.(); } catch (_) {}
+    try { await browser?.close?.(); } catch (_) {}
+    this.writeState();
   }
 
   extraHeaders() {

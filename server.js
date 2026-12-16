@@ -685,8 +685,8 @@ registerChatRoute(app, {
       });
     } catch (_) {}
   },
-  callPlaywrightMcpTool: (tool, args) => playwrightMcp.callTool(tool, args),
-  resetPlaywrightMcpClient: () => playwrightMcp.reset(),
+  callPlaywrightMcpTool: (tool, args, identity) => playwrightMcp.callTool(tool, args, identity),
+  resetPlaywrightMcpClient: identity => playwrightMcp.reset(identity),
   // Shell exec deps for the native fauna_shell_exec tool
   shellBin: SHELL_BIN,
   isWin: IS_WIN,
@@ -952,6 +952,8 @@ export function startServer(port) {
       // Stop custom MCP auto-detection polling + kill processes
       customMcp.cleanup();
       // Kill MCP child
+      playwrightMcp.cleanup();
+      browseRoutes.cleanup();
       stopScheduler();
       if (_memoryMonitorTimer) {
         clearInterval(_memoryMonitorTimer);

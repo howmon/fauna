@@ -23,7 +23,7 @@ describe('packaged macOS runtime safety', () => {
     const playwrightRoutes = read('server/routes/playwright-mcp.js');
     const customMcpBridge = read('server/bridges/custom-mcp.js');
 
-    expect(playwrightRoutes).toContain("path.join(runtimeDir, 'playwright-mcp')");
+    expect(playwrightRoutes).toContain("path.join(runtimeDir, 'browser-sessions'");
     expect(playwrightRoutes).not.toContain('cwd: path.dirname(cliPath)');
     expect(customMcpBridge).toContain("path.join(faunaConfigDir, 'browser-server')");
     expect(customMcpBridge).not.toContain('cwd: path.dirname(bundledBrowserServerPath)');

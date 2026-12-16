@@ -338,6 +338,10 @@ function _destroyConvBrowserTabs(convId) {
   if (!b) return;
   b.tabs.forEach(function(t) { t.wv.remove(); });
   delete _browserTabsByConv[convId];
+  fetch('/api/playwright-mcp/dispose', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sessionId: convId })
+  }).catch(function() {});
 }
 
 function _ensureBrowserTab(convId) {
@@ -999,9 +1003,18 @@ function _mapBrowserActionToExtAction(action) {
   return mapped;
 }
 
+var _playwrightDeferredByConv = {};
+
 async function _executeBrowserActionViaPlaywright(action) {
   var tool, args;
   console.log('[Playwright MCP] attempting action:', action.action);
+
+  var conv = (typeof getConv === 'function') ? getConv(state.currentId) : null;
+  var identity = {
+    sessionId: (conv && conv.id) || state.currentId || 'desktop-default',
+    projectId: (conv && conv.projectId) || state.activeProjectId || null,
+    runId: (conv && conv._activeRunId) || null
+  };
 
   switch (action.action) {
     case 'navigate':
@@ -1039,6 +1052,34 @@ async function _executeBrowserActionViaPlaywright(action) {
       args = { text: action.value || action.text || '' };
       if (action.selector) args.target = action.selector;
       if (action.label) args.element = action.label;
+      break;
+
+    case 'hover':
+      tool = 'browser_hover';
+      args = { target: action.selector || action.ref, element: action.label || action.text || 'element' };
+      if (!args.target) return null;
+      break;
+
+    case 'drag':
+      tool = 'browser_drag';
+      args = {
+        startTarget: action.from || action.source,
+        startElement: action.fromLabel || 'source element',
+        endTarget: action.to || action.target,
+        endElement: action.toLabel || 'target element'
+      };
+      if (!args.startTarget || !args.endTarget) return null;
+      break;
+
+    case 'select':
+      tool = 'browser_select_option';
+      args = { target: action.selector || action.ref, element: action.label || 'select', values: action.values || [action.value] };
+      if (!args.target) return null;
+      break;
+
+    case 'press':
+      tool = 'browser_press_key';
+      args = { key: action.key };
       break;
 
     case 'extract':
@@ -1108,9 +1149,35 @@ async function _executeBrowserActionViaPlaywright(action) {
       args = {};
       break;
 
+    case 'network':
+      tool = 'browser_network_requests';
+      args = {};
+      break;
+
+    case 'handle-dialog':
+      tool = 'browser_handle_dialog';
+      args = { accept: action.accept !== false };
+      if (action.promptText != null) args.promptText = action.promptText;
+      break;
+
+    case 'file-upload':
+      tool = 'browser_file_upload';
+      args = { paths: action.paths || (action.path ? [action.path] : []) };
+      if (!args.paths.length) return null;
+      if (!window.confirm('Allow this browser session to upload the selected file' + (args.paths.length > 1 ? 's' : '') + '?')) {
+        throw new Error('File upload was not approved');
+      }
+      var approveResponse = await fetch('/api/playwright-mcp/uploads/approve', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(Object.assign({}, identity, { paths: args.paths }))
+      });
+      if (!approveResponse.ok) throw new Error('Could not approve browser upload');
+      break;
+
     case 'wait':
-      await new Promise(function(r) { setTimeout(r, action.ms || 1500); });
-      return { ok: true, _browserActionSource: 'playwright' };
+      tool = 'browser_wait_for';
+      args = { time: Math.max(0, Number(action.ms || 1500)) / 1000 };
+      break;
 
     case 'ask-user':
       return { ok: true, manual: true, message: action.message || action.label, _browserActionSource: 'playwright' };
@@ -1120,10 +1187,16 @@ async function _executeBrowserActionViaPlaywright(action) {
   }
 
   try {
+    if (tool === 'browser_evaluate') {
+      if (!window.confirm('Allow this browser session to evaluate JavaScript on the current page?')) {
+        throw new Error('Browser evaluation was not approved');
+      }
+      args.__faunaApproved = true;
+    }
     var r = await fetch('/api/playwright-mcp/call', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ tool: tool, args: args })
+      body: JSON.stringify(Object.assign({}, identity, { tool: tool, args: args }))
     });
     if (!r.ok) {
       var errBody = await r.json().catch(function() { return {}; });
@@ -1131,10 +1204,17 @@ async function _executeBrowserActionViaPlaywright(action) {
       return null;
     }
     var d = await r.json();
-    if (!d.ok) {
-      console.warn('[Playwright MCP] relay returned not-ok for', tool, d.error || '');
-      return null;
+    while (r.status === 202 && d.deferred && d.resultId) {
+      _playwrightDeferredByConv[identity.sessionId] = d.resultId;
+      r = await fetch('/api/playwright-mcp/wait', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(Object.assign({}, identity, { resultId: d.resultId, waitMs: 30000 }))
+      });
+      d = await r.json();
+      if (!r.ok) throw new Error(d.error || 'Deferred browser operation failed');
     }
+    delete _playwrightDeferredByConv[identity.sessionId];
+    if (d.isError) throw new Error((d.content || []).map(function(c) { return c.text || ''; }).join('\n') || 'Browser tool failed');
     console.log('[Playwright MCP] ✅', tool, 'ok');
 
     var content = d.content || [];
@@ -1198,10 +1278,12 @@ async function executeBrowserAction(action) {
   //    routing a local dev server through Playwright opens an external Chrome
   //    window instead of the visible panel, which is wrong for dev debugging.
   var isLocalUrl = action.url && /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?/i.test(action.url);
-  var preferPlaywright = !action.forceInternal && !isLocalUrl && !!(typeof state !== 'undefined' && state.playwrightMCPEnabled);
+  var explicitlyIsolated = action.target === 'isolated';
+  var preferPlaywright = explicitlyIsolated || (!action.forceInternal && !isLocalUrl && !!(typeof state !== 'undefined' && state.playwrightMCPEnabled));
   if (preferPlaywright) {
     var preferredPwResult = await _executeBrowserActionViaPlaywright(action);
     if (preferredPwResult) return preferredPwResult;
+    throw new Error('Isolated browser action failed; it was not retried in the in-app or extension browser');
   }
 
   // ── Browser extension + internal webview + optional Playwright fallback ──
@@ -1579,8 +1661,17 @@ async function _verifyBrowserJourney(action) {
       if (!step || !/^(?:click|type|assert)$/.test(step.action) || !step.selector) throw new Error('Invalid journey step');
       if (step.action !== 'assert') interacted = true;
       else {
-        var type = { count: 'number', text: 'string', value: 'string', visible: 'boolean' }[step.property];
+        var type = { count: 'number', text: 'string', value: 'string', visible: 'boolean',
+          style: 'string', rect: 'number', attribute: 'string' }[step.property];
         if (!type || typeof step.expected !== type) throw new Error('Assertion requires a typed expected DOM property');
+        if (['style', 'rect', 'attribute'].includes(step.property)) {
+          if (typeof step.name !== 'string' || !/^(?:--)?[a-z][a-z0-9-]*$/i.test(step.name)) {
+            throw new Error('Named DOM assertions require a safe property name');
+          }
+          if (step.property === 'rect' && !['x', 'y', 'width', 'height', 'top', 'right', 'bottom', 'left'].includes(step.name)) {
+            throw new Error('Unsupported geometry property');
+          }
+        }
         if (interacted) hasOutcome = true;
       }
     });
@@ -1615,12 +1706,17 @@ async function _verifyBrowserJourney(action) {
         var deadline = Math.min(started + 45000, Date.now() + 3000);
         do {
           var dom = await wvExec(wv, '(function(){var s=' + JSON.stringify(step.selector) +
-            ';var els=Array.from(document.querySelectorAll(s));var el=els[0];return {' +
+            ';var p=' + JSON.stringify(step.property) + ';var n=' + JSON.stringify(step.name || '') +
+            ';var els=Array.from(document.querySelectorAll(s));var el=els[0];var out={' +
             'count:els.length,text:el?(el.innerText||el.textContent||"").trim():null,' +
             'value:el&&"value" in el?el.value:null,visible:!!(el&&el.getClientRects().length&&' +
-            'getComputedStyle(el).visibility!=="hidden")};})()');
-          var actual = dom[step.property];
-          check = { selector: step.selector, property: step.property, expected: step.expected,
+            'getComputedStyle(el).visibility!=="hidden")};' +
+            'if(el&&p==="style")out.actual=getComputedStyle(el).getPropertyValue(n).trim();' +
+            'else if(el&&p==="rect")out.actual=Math.round(el.getBoundingClientRect()[n]);' +
+            'else if(el&&p==="attribute")out.actual=el.getAttribute(n);' +
+            'else out.actual=out[p];return out;})()');
+          var actual = dom.actual;
+          check = { selector: step.selector, property: step.property, name: step.name || null, expected: step.expected,
             actual: actual, ok: actual === step.expected };
           if (check.ok) break;
           await new Promise(function(r) { setTimeout(r, 100); });
@@ -1659,7 +1755,9 @@ if (typeof window !== 'undefined' && window.faunaApp?.onBrowserTool) {
       ? Promise.resolve({ ok: false, error: 'In-app browser busy or attached to a different conversation' })
       : ev.args && ev.args.target === 'extension'
         ? executeExtAction(ev.args)
-        : executeBrowserAction(Object.assign({}, ev.args, { forceInternal: true }));
+        : ev.args && ev.args.target === 'isolated'
+          ? executeBrowserAction(ev.args)
+          : executeBrowserAction(Object.assign({}, ev.args, { forceInternal: true }));
     Promise.resolve(result).catch(function(e) { return { ok: false, error: e.message }; }).then(function(r) {
       return fetch('/api/client-tool-result', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -2362,6 +2460,15 @@ async function _handleBotBlockIfNeeded(extractResult, url, convId) {
 function stopActiveBrowserWorkForCurrentConversation(convId) {
   var stopped = 0;
   try {
+    var deferredResultId = _playwrightDeferredByConv[convId];
+    if (deferredResultId) {
+      fetch('/api/playwright-mcp/cancel', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sessionId: convId, resultId: deferredResultId })
+      }).catch(function() {});
+      delete _playwrightDeferredByConv[convId];
+      stopped++;
+    }
     // 1) Stop any in-progress loads on this conv's webview tabs. This fires
     //    did-stop-loading, which unsticks the navigate() await in
     //    executeBrowserAction so _runBrowserActionSequence can see _cancelled

@@ -71,7 +71,7 @@
   },
   "dependencies": {
     "@azure/msal-node": "^5.1.5",
-    "@playwright/mcp": "^0.0.73",
+    "@playwright/mcp": "0.0.86",
     "@softeria/ms-365-mcp-server": "^0.114.0",
     "@xenova/transformers": "^2.0.1",
     "archiver": "^7.0.1",
@@ -85,7 +85,7 @@
     "multer": "^2.1.1",
     "openai": "^6.45.0",
     "pdf-to-img": "^6.1.0",
-    "playwright-core": "^1.58.2",
+    "playwright-core": "1.66.0-alpha-2026-11-18",
     "qrcode": "^1.5.4",
     "sharp": "^0.34.5",
     "sherpa-onnx-node": "^1.13.3",

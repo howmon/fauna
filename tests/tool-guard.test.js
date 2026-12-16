@@ -133,4 +133,28 @@ describe('getToolCategory unchanged', () => {
     expect(getToolCategory('fauna_shell_exec')).toBe('shell');
     expect(getToolCategory('agent_shell_exec')).toBe('shell');
   });
+
+  it('classifies the native browser tool as browser work', () => {
+    expect(getToolCategory('fauna_browser')).toBe('browser');
+  });
+});
+
+describe('native browser discipline', () => {
+  it('tracks in-app observations before blind actions', async () => {
+    const guard = new ToolGuardContext();
+    expect((await guard.check('fauna_browser', { action: 'navigate', url: 'https://example.test' })).action).toBe('allow');
+    expect((await guard.check('fauna_browser', { action: 'extract' })).action).toBe('allow');
+    expect((await guard.check('fauna_browser', { action: 'click', selector: '#submit' })).action).toBe('allow');
+  });
+
+  it('deduplicates native navigation and approves sensitive nested actions', async () => {
+    const onPermissionRequest = vi.fn(async () => 'deny');
+    const guard = new ToolGuardContext({ onPermissionRequest });
+    expect((await guard.check('fauna_browser', { action: 'navigate', url: 'https://example.test' })).action).toBe('allow');
+    expect((await guard.check('fauna_browser', { action: 'navigate', url: 'https://example.test' })).action).toBe('allow');
+    expect((await guard.check('fauna_browser', { action: 'navigate', url: 'https://example.test' })).action).toBe('deny');
+    guard.resetBrowserRate();
+    expect((await guard.check('fauna_browser', { action: 'evaluate', js: 'document.title' })).action).toBe('deny');
+    expect(onPermissionRequest).toHaveBeenCalledWith('fauna_browser', expect.anything(), expect.objectContaining({ category: 'browser' }));
+  });
 });

@@ -4268,16 +4268,36 @@ export function registerChatRoute(app, {
             // sequential, but we still flush any pending reads first.
             if (guardResult.action === 'inject_snapshot') {
               await _flushParallel();
+              if (toolName === 'fauna_browser') {
+                toolGuard.resetBrowserRate();
+                allMessages.push({
+                  role: 'tool',
+                  tool_call_id: tc.id,
+                  content: 'Observe the current in-app page first with fauna_browser action "extract", then retry this browser action.',
+                });
+                continue;
+              }
               send({ type: 'tool_call', name: 'browser_snapshot', label: 'Taking browser snapshot (auto)' });
               try {
                 let snapResult;
                 try {
-                  snapResult = await callPlaywrightMcpTool('browser_snapshot', {});
+                  snapResult = await callPlaywrightMcpTool('browser_snapshot', {}, {
+                    sessionId: req.body?.conversationId || 'desktop-default',
+                    projectId: req.body?.projectId || null,
+                    runId: req.body?.runId || null,
+                    signal: upstreamAbort.signal,
+                  });
                 } catch (connErr) {
                   // Auto-reconnect once if the subprocess died
                   if (/closed|disconnect|EPIPE|EOF/i.test(connErr.message)) {
-                    resetPlaywrightMcpClient();
-                    snapResult = await callPlaywrightMcpTool('browser_snapshot', {});
+                    const browserIdentity = {
+                      sessionId: req.body?.conversationId || 'desktop-default',
+                      projectId: req.body?.projectId || null,
+                      runId: req.body?.runId || null,
+                      signal: upstreamAbort.signal,
+                    };
+                    resetPlaywrightMcpClient(browserIdentity);
+                    snapResult = await callPlaywrightMcpTool('browser_snapshot', {}, browserIdentity);
                   } else { throw connErr; }
                 }
                 const snapContent = Array.isArray(snapResult?.content)

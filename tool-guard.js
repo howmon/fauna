@@ -6,6 +6,7 @@
 // ── Tool categories ───────────────────────────────────────────────────────
 
 const BROWSER_TOOLS = new Set([
+  'fauna_browser',
   'browser_navigate', 'browser_click', 'browser_type', 'browser_press_key',
   'browser_snapshot', 'browser_scroll', 'browser_select_option', 'browser_hover',
   'browser_drag', 'browser_handle_dialog', 'browser_file_upload', 'browser_evaluate',
@@ -280,6 +281,9 @@ export class ToolGuardContext {
     // ── 4. Browser discipline ──────────────────────────────────────
     if (category === 'browser') {
       const now = Date.now();
+      const browserAction = toolName === 'fauna_browser'
+        ? String(args?.action || '').replace(/^tab:/, 'tab-')
+        : toolName.replace(/^browser_/, '').replace(/_/g, '-');
 
       // 4a. Rate limit: max 3 browser actions per 2s window
       this._browserActionTimestamps.push(now);
@@ -294,7 +298,7 @@ export class ToolGuardContext {
       }
 
       // 4b. Snapshot-before-click: if last snapshot was > 2 actions ago, inject one
-      const isBlindAction = ['browser_click', 'browser_type', 'browser_press_key'].includes(toolName);
+      const isBlindAction = ['click', 'type', 'press-key', 'press'].includes(browserAction);
       if (isBlindAction && (this.totalCount - this._lastBrowserSnapshotIdx) > 2) {
         return {
           action: 'inject_snapshot',
@@ -303,12 +307,12 @@ export class ToolGuardContext {
       }
 
       // Track snapshot
-      if (toolName === 'browser_snapshot') {
+      if (['snapshot', 'extract', 'verify'].includes(browserAction)) {
         this._lastBrowserSnapshotIdx = this.totalCount;
       }
 
       // 4c. Navigation dedup: same URL visited within last 5 actions
-      if (toolName === 'browser_navigate' && args?.url) {
+      if (browserAction === 'navigate' && args?.url) {
         const nav = this._recentNavigations.get(args.url);
         if (nav && nav.count >= 2) {
           return {
@@ -323,9 +327,9 @@ export class ToolGuardContext {
 
       // 4d. Permission check for sensitive browser actions
       const sensitiveBrowserActions = new Set([
-        'browser_evaluate', 'browser_file_upload', 'browser_handle_dialog',
+        'evaluate', 'eval', 'file-upload', 'handle-dialog',
       ]);
-      if (sensitiveBrowserActions.has(toolName) && this.onPermissionRequest) {
+      if (sensitiveBrowserActions.has(browserAction) && this.onPermissionRequest) {
         const decision = await this.onPermissionRequest(toolName, args, {
           category: 'browser',
           label: formatToolLabel(toolName, args),

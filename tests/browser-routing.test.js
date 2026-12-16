@@ -170,7 +170,9 @@ describe('browser backend routing', () => {
 
   it('keeps native fauna_browser calls internal before backend arbitration', () => {
     expect(chatSource).toContain("Object.assign({}, ev.args || {}, { forceInternal: true })");
-    expect(source).toContain("var preferPlaywright = !action.forceInternal && !isLocalUrl");
+    expect(source).toContain("var explicitlyIsolated = action.target === 'isolated'");
+    expect(source).toContain("var preferPlaywright = explicitlyIsolated || (!action.forceInternal && !isLocalUrl");
+    expect(source).toContain("Isolated browser action failed; it was not retried in the in-app or extension browser");
   });
 
   it('defers mixed browser actions until shell results settle', () => {
