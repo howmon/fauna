@@ -1,5 +1,9 @@
 import { describe, it, expect, vi } from 'vitest';
-import { summarizeHistory, normalizeMessage } from '../server/lib/summarize-history.js';
+import {
+  buildDeterministicHistorySummary,
+  summarizeHistory,
+  normalizeMessage,
+} from '../server/lib/summarize-history.js';
 
 function makeClient({ content = 'SUMMARY OK', shouldThrow = null, shouldThrowOnce = null } = {}) {
   let calls = 0;
@@ -65,6 +69,31 @@ describe('normalizeMessage', () => {
   it('caps each message at 4000 chars', () => {
     const big = 'x'.repeat(5000);
     expect(normalizeMessage({ role: 'user', content: big }).content.length).toBe(4000);
+  });
+});
+
+describe('buildDeterministicHistorySummary', () => {
+  it('preserves task and verification excerpts without claiming completion', () => {
+    const summary = buildDeterministicHistorySummary([
+      { role: 'user', content: 'Implement grader authority and history.' },
+      { role: 'assistant', content: 'Edited benchmark.ts.' },
+      { role: 'assistant', content: 'Tests: 62 passed; production build pending.' },
+    ], { previousSummary: 'Browser verification remains pending.' });
+
+    expect(summary).toContain('Implement grader authority and history.');
+    expect(summary).toContain('62 passed');
+    expect(summary).toContain('Browser verification remains pending.');
+    expect(summary).toContain('OPEN / UNVERIFIED');
+    expect(summary).not.toContain('task complete');
+  });
+
+  it('stays within its context budget', () => {
+    const summary = buildDeterministicHistorySummary(
+      Array.from({ length: 30 }, (_, index) => ({ role: 'assistant', content: `${index}:` + 'x'.repeat(4000) })),
+      { maxChars: 5000 },
+    );
+    expect(summary.length).toBeLessThanOrEqual(5000);
+    expect(summary).toContain('29:');
   });
 });
 

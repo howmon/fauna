@@ -1102,16 +1102,14 @@ describe('POST /api/chat lifecycle hooks', () => {
       event.content?.includes('next request still works'))).toBe(true);
   });
 
-  it('persists late summaries after SSE closes and uses them on the next request', async () => {
+  it('does not buy a background summary below threshold and reuses the stored summary', async () => {
     const conversationStore = createConversationStore({ configDir: workspaceRoot, mode: 'split-only' });
     await conversationStore.put('summary-test', {
       messages: [], contextSummary: 'Original task: preserve evidence.', contextSummaryUpdatedAt: 1,
     });
     app = makeFakeApp();
     registerChatRoute(app, { ...makeDeps(workspaceRoot), conversationStore });
-    let resolveSummary;
     llm.create.mockImplementation(async params => {
-      if (params.stream === false) return new Promise(resolve => { resolveSummary = resolve; });
       return mockStopStream('The module exports a helper.');
     });
     const messages = Array.from({ length: 6 }, (_, i) => ({
@@ -1121,34 +1119,74 @@ describe('POST /api/chat lifecycle hooks', () => {
       body: { messages, noTools: true, conversationId: 'summary-test' },
     });
     expect(res.writableEnded).toBe(true);
-    expect(resolveSummary).toBeTypeOf('function');
-    const summary = 'Original task: preserve evidence. Observed tests: 15 passed, exit 0. Browser check remains pending.';
-    resolveSummary({ choices: [{ message: { content: summary } }] });
-    await vi.waitFor(async () => {
-      expect((await conversationStore.get('summary-test')).contextSummary).toBe(summary);
-    });
-    const reloaded = createConversationStore({ configDir: workspaceRoot, mode: 'split-only' });
-    expect((await reloaded.get('summary-test')).contextSummary).toBe(summary);
+    expect(llm.create.mock.calls.filter(([params]) => params.stream === false)).toHaveLength(0);
     mockTextStream('Here is the explanation.');
     await app.invoke('POST', '/api/chat', {
       body: { messages: [{ role: 'user', content: 'Explain the exports.' }], noTools: true,
-        conversationId: 'summary-test', contextSummary: 'Stale context', contextSummaryUpdatedAt: 1 },
+        conversationId: 'summary-test' },
     });
     const mainCall = llm.create.mock.calls.at(-1)[0];
-    expect(mainCall.messages[0].content).toContain(summary);
+    expect(mainCall.messages[0].content).toContain('Original task: preserve evidence.');
   });
 
-  it('blocks a failed compaction instead of silently dropping earlier history', async () => {
-    llm.create.mockResolvedValue({ choices: [{ message: { content: '' } }] });
+  it('uses a deterministic fallback when model compaction returns empty', async () => {
+    const conversationStore = createConversationStore({ configDir: workspaceRoot, mode: 'split-only' });
+    app = makeFakeApp();
+    registerChatRoute(app, { ...makeDeps(workspaceRoot), conversationStore });
+    llm.create.mockImplementation(async params => params.stream === false
+      ? { choices: [{ message: { content: '' } }] }
+      : mockStopStream('Continued with compacted context.'));
     const messages = Array.from({ length: 90 }, (_, i) => ({
       role: i % 2 ? 'assistant' : 'user', content: 'Explain the module. ' + 'x'.repeat(8000),
     }));
-    const res = await app.invoke('POST', '/api/chat', { body: { messages, noTools: true } });
-    expect(parseSse(res.chunks).find(event => event.type === 'task_result')).toMatchObject({
-      status: 'BLOCKED', content: expect.stringContaining('earlier history was preserved'),
+    const res = await app.invoke('POST', '/api/chat', {
+      body: { messages, noTools: true, conversationId: 'fallback-summary' },
+    });
+    const events = parseSse(res.chunks);
+    expect(events.find(event => event.type === 'context_compacted')).toMatchObject({ outcome: 'fallback' });
+    expect(events.some(event => event.type === 'content' && event.content.includes('Continued with compacted context.'))).toBe(true);
+    expect(events.some(event => event.type === 'task_result' && event.status === 'BLOCKED')).toBe(false);
+    expect((await conversationStore.get('fallback-summary')).contextCompaction).toMatchObject({
+      source: 'foreground', outcome: 'fallback',
     });
     expect(messages).toHaveLength(90);
-    expect(llm.create).toHaveBeenCalledTimes(1);
+    expect(llm.create.mock.calls.some(([params]) => params.stream === false)).toBe(true);
+    expect(llm.create.mock.calls.some(([params]) => params.stream === true)).toBe(true);
+  });
+
+  it('projects only unsummarized turns after a persisted summary anchor', async () => {
+    const conversationStore = createConversationStore({ configDir: workspaceRoot, mode: 'split-only' });
+    await conversationStore.put('anchored-summary', {
+      contextSummary: 'Original task preserved. First and second passes summarized.',
+      contextSummaryUpdatedAt: 200,
+      contextSummaryAnchor: { turnId: 'turn-2', role: 'assistant' },
+    });
+    app = makeFakeApp();
+    registerChatRoute(app, { ...makeDeps(workspaceRoot), conversationStore });
+    let mainParams;
+    llm.create.mockImplementation(async params => {
+      if (params.stream === true) {
+        mainParams = params;
+        return mockStopStream('Finished from anchored context.');
+      }
+      return { choices: [{ message: { content: 'Updated task summary with verification pending.' } }] };
+    });
+    const messages = [
+      { role: 'user', content: 'Original task', turnId: 'turn-1' },
+      { role: 'assistant', content: 'First pass raw detail', turnId: 'turn-1' },
+      { role: 'user', content: 'continue', turnId: 'turn-2' },
+      { role: 'assistant', content: 'Second pass raw detail', turnId: 'turn-2' },
+      { role: 'user', content: 'finish', turnId: 'turn-3' },
+    ];
+    await app.invoke('POST', '/api/chat', {
+      body: { messages, noTools: true, conversationId: 'anchored-summary' },
+    });
+    const promptText = mainParams.messages.map(message => typeof message.content === 'string' ? message.content : '').join('\n');
+    expect(promptText).toContain('Original task preserved. First and second passes summarized.');
+    expect(promptText).toContain('Original task');
+    expect(promptText).toContain('finish');
+    expect(promptText).not.toContain('First pass raw detail');
+    expect(promptText).not.toContain('Second pass raw detail');
   });
 
   it.each([false, true])('blocks UI completion without executed journeys, noTools=%s', async noTools => {

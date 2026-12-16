@@ -73,6 +73,11 @@ function mergeConversation(existing, incoming, id) {
   if ((existing?.contextSummaryUpdatedAt || 0) > (incoming.contextSummaryUpdatedAt || 0)) {
     merged.contextSummary = existing.contextSummary;
     merged.contextSummaryUpdatedAt = existing.contextSummaryUpdatedAt;
+    merged.contextSummaryAnchor = existing.contextSummaryAnchor;
+    merged.contextCompaction = existing.contextCompaction;
+  } else if ((existing?.contextSummaryUpdatedAt || 0) === (incoming.contextSummaryUpdatedAt || 0)) {
+    if (incoming.contextSummaryAnchor === undefined) merged.contextSummaryAnchor = existing?.contextSummaryAnchor;
+    if (incoming.contextCompaction === undefined) merged.contextCompaction = existing?.contextCompaction;
   }
   return merged;
 }

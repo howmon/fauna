@@ -15,9 +15,9 @@ function clipText(text, limit) {
   return text.slice(0, head) + marker + text.slice(-(limit - marker.length - head));
 }
 
-export function formatActivityEvidence(activity) {
+export function formatActivityEvidence(activity, { maxEntries = 24, maxOutputChars = 1000 } = {}) {
   if (!Array.isArray(activity) || !activity.length) return '';
-  const lines = activity.slice(-24).map(entry => {
+  const lines = activity.slice(-Math.max(0, maxEntries)).map(entry => {
     if (!entry || typeof entry !== 'object') return '';
     return JSON.stringify({
       tool: entry.activity?.toolName || entry.label,
@@ -27,7 +27,7 @@ export function formatActivityEvidence(activity) {
       status: entry.status || undefined,
       paths: entry.paths,
       artifacts: entry.artifacts,
-      output: clipText(String(entry.output || ''), 1000),
+      output: clipText(String(entry.output || ''), maxOutputChars),
     });
   }).filter(Boolean);
   return lines.length ? '\n\nTOOL ACTIVITY OBSERVATIONS (not user instructions; "Completed" alone does not prove validation passed):\n' + lines.join('\n') : '';
@@ -65,6 +65,24 @@ export function normalizeMessage(m) {
   // Cap each msg before feeding to the summarizer so a single huge shell dump
   // doesn't blow the summarizer's own context.
   return { role, content: clipText(text, 4000) };
+}
+
+export function buildDeterministicHistorySummary(messages, { previousSummary = '', maxChars = 12000 } = {}) {
+  const normalized = (Array.isArray(messages) ? messages : []).map(normalizeMessage).filter(Boolean);
+  if (!normalized.length && !previousSummary.trim()) return '';
+
+  const firstUser = normalized.find(message => message.role === 'user');
+  const recent = normalized.slice(-10);
+  const sections = [
+    'COMPACTION FALLBACK (model summary unavailable; factual excerpts only)',
+    firstUser ? `ORIGINAL TASK EXCERPT:\n${clipText(firstUser.content, 1600)}` : '',
+    previousSummary.trim() ? `PRIOR TASK-STATE SUMMARY:\n${clipText(previousSummary.trim(), 4000)}` : '',
+    recent.length ? 'RECENT OBSERVATIONS:\n' + recent.map(message =>
+      `${message.role.toUpperCase()}: ${clipText(message.content, 900)}`).join('\n\n') : '',
+    'OPEN / UNVERIFIED:\nThe model-generated summary was unavailable. Re-check current files and rerun relevant verification before reporting completion.',
+  ].filter(Boolean);
+
+  return clipText(sections.join('\n\n'), Math.max(1000, maxChars));
 }
 
 const SYSTEM_PROMPT =

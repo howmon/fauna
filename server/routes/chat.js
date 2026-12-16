@@ -69,7 +69,14 @@ import { extractCorrections } from '../lib/failure-learning.js';
 import { buildAgentPolicy, discoverCustomizations, expandToolAliases, filterToolsByPolicy, resolveToolPolicy } from '../../lib/customization-registry.js';
 import { getProjectSystemContext, buildContextPayload, getProject, appendAutonomousRunLog, resolveProjectSourceRoot, setWorkItemBrowserVerification, setWorkItemVerification } from '../../project-manager.js';
 import { estimateTokens, computeBudget } from '../lib/token-budget.js';
-import { summarizeHistory, formatActivityEvidence } from '../lib/summarize-history.js';
+import { buildDeterministicHistorySummary, summarizeHistory } from '../lib/summarize-history.js';
+import {
+  compactLiveToolContext,
+  createSummaryAnchor,
+  projectMessagesAfterSummaryAnchor,
+  projectStoredMessages,
+  shouldStartBackgroundCompaction,
+} from '../lib/context-projection.js';
 import { withTimeout } from '../lib/async-utils.js';
 import { loadAgentManifest } from '../lib/agent-manifest.js';
 import { buildCatalog, routeSkill } from '../../lib/skill-catalog.js';
@@ -860,6 +867,7 @@ export function registerChatRoute(app, {
     };
     res.on('close', detachClient);
     const { messages = [], model = 'claude-sonnet-4.6', systemPrompt = '', useFigmaMCP: bodyUseFigmaMCP = false, contextSummary = '',
+      contextSummaryAnchor = null,
         thinkingBudget = 'high', maxContextTurns = 20, agentName = null,
         projectId = null, projectContextIds = null, runId = null, isDelegation = false,
         sourceId = null, projectSearchApply = false,
@@ -1253,6 +1261,7 @@ export function registerChatRoute(app, {
 
       // Build system prompt — append project context, facts memory, context summary and browser context.
       let effectiveContextSummary = contextSummary;
+      let effectiveContextSummaryAnchor = contextSummaryAnchor;
       let storedConversation = null;
       if (!isolateContext && !isDelegation && conversationStore && req.body?.conversationId) {
         const stored = await conversationStore.get(req.body.conversationId);
@@ -1261,12 +1270,18 @@ export function registerChatRoute(app, {
             (!effectiveContextSummary ||
               (stored.contextSummaryUpdatedAt || 0) > (req.body.contextSummaryUpdatedAt || 0))) {
           effectiveContextSummary = stored.contextSummary;
+          effectiveContextSummaryAnchor = stored.contextSummaryAnchor || null;
+        } else if (stored?.contextSummary && stored?.contextSummaryAnchor && !effectiveContextSummaryAnchor) {
+          effectiveContextSummaryAnchor = stored.contextSummaryAnchor;
         }
       }
-      const persistSummary = async (summary, updatedAt) => {
+      const persistSummary = async (summary, updatedAt, anchor = null, compaction = null) => {
         if (conversationStore && req.body?.conversationId) {
           const saved = await conversationStore.put(req.body.conversationId, {
-            contextSummary: summary, contextSummaryUpdatedAt: updatedAt,
+            contextSummary: summary,
+            contextSummaryUpdatedAt: updatedAt,
+            contextSummaryAnchor: anchor,
+            contextCompaction: compaction,
           });
           return saved.contextSummaryUpdatedAt === updatedAt;
         }
@@ -1632,20 +1647,21 @@ export function registerChatRoute(app, {
       const MAX_MSG_TOKENS = 8_000; // cap any single message (~30KB of text)
       const TURN_LIMIT     = maxContextTurns >= 100 ? Infinity : maxContextTurns;
 
-      // 1. Strip old image payloads and cap oversized messages (token-based)
-      const stripped = messages.map((m, i) => {
-        let content = m.content;
-        const evidence = formatActivityEvidence(m.activity);
-        if (evidence && typeof content === 'string') content += evidence;
-        else if (evidence && Array.isArray(content)) content = [...content, { type: 'text', text: evidence }];
+      // 1. Build a model-only projection. UI metadata and full activity output
+      // stay in conversation storage; only bounded recent evidence is admitted.
+      const contextMessages = projectMessagesAfterSummaryAnchor(messages, effectiveContextSummaryAnchor);
+      const projectedMessages = projectStoredMessages(contextMessages);
+      const stripped = projectedMessages.map((message, i) => {
+        const stored = contextMessages[i];
+        let content = message.content;
 
-        // Promote client-side image attachments (m.images) into image_url content parts.
+        // Promote client-side image attachments (stored.images) into image_url content parts.
         // The client sends images as { base64, mime, name }[] on the message object;
         // they must become an array of content parts before the LLM can see them.
-        const isLatest = i === messages.length - 1;
-        if (m.role === 'user' && Array.isArray(m.images) && m.images.length && isLatest) {
+        const isLatest = i === contextMessages.length - 1;
+        if (stored.role === 'user' && Array.isArray(stored.images) && stored.images.length && isLatest) {
           const textPart = { type: 'text', text: typeof content === 'string' ? content : String(content || '') };
-          const imageParts = m.images.map(img => ({
+          const imageParts = stored.images.map(img => ({
             type: 'image_url',
             image_url: { url: `data:${img.mime || 'image/jpeg'};base64,${img.base64}` },
           }));
@@ -1653,7 +1669,7 @@ export function registerChatRoute(app, {
         }
 
         // Strip image bytes from non-latest vision messages
-        if (Array.isArray(content) && i < messages.length - 1) {
+        if (Array.isArray(content) && i < contextMessages.length - 1) {
           const textOnly = content.filter(c => c.type === 'text').map(c => c.text).join('\n');
           content = textOnly + '\n[image attached earlier — not repeated]';
         }
@@ -1671,7 +1687,6 @@ export function registerChatRoute(app, {
           }
         }
 
-        const { activity, ...message } = m;
         return { ...message, content };
       });
 
@@ -1703,6 +1718,7 @@ export function registerChatRoute(app, {
         const compactSlice = middle.filter(m => m?.name !== 'context_summary');
         const alreadyHasSummary = compactSlice.length === 0; // nothing new to compact
         const compactionUpdatedAt = Date.now();
+        const compactionAnchor = createSummaryAnchor(contextMessages[middle.length]);
         console.log(`[chat] auto-compact: bodyTokens=${totalBodyTokens} > limit=${budget.bodyTokenLimit}, summarizing ${compactSlice.length} msgs (skip=${alreadyHasSummary})`);
         if (!alreadyHasSummary) {
           // Bound the summarizer call so it can't stall the main turn.
@@ -1724,15 +1740,27 @@ export function registerChatRoute(app, {
               throw new Error('__FAUNA_PRECOMPACT_BLOCKED__');
             }
             send({ type: 'context_compacting', count: compactSlice.length });
-            const summary = await withTimeout(
-              summarizeHistory(compactSlice, {
-                client,
-                model: 'gpt-4o-mini',
-                signal: _compactAbort.signal,
-                previousSummary: [effectiveContextSummary, ...priorSummaries].filter(Boolean).join('\n\n'),
-              }),
-              25_000, 'Context compaction',
-            );
+            const previousSummary = [effectiveContextSummary, ...priorSummaries].filter(Boolean).join('\n\n');
+            let summary = '';
+            let compactionOutcome = 'model';
+            try {
+              summary = await withTimeout(
+                summarizeHistory(compactSlice, {
+                  client,
+                  model: 'gpt-4o-mini',
+                  signal: _compactAbort.signal,
+                  previousSummary,
+                }),
+                25_000, 'Context compaction',
+              );
+            } catch (error) {
+              console.warn('[chat] model context compaction failed; using deterministic fallback:', error?.message || error);
+              compactionOutcome = 'fallback';
+            }
+            if (!summary || summary.length <= 50) {
+              summary = buildDeterministicHistorySummary(compactSlice, { previousSummary });
+              compactionOutcome = 'fallback';
+            }
             if (summary && summary.length > 50) {
               const synthetic = {
                 role: 'system',
@@ -1756,12 +1784,28 @@ export function registerChatRoute(app, {
                 summaryTokens: estimateTokens(synthetic),
                 summary,
                 updatedAt: compactionUpdatedAt,
+                anchor: compactionAnchor,
+                outcome: compactionOutcome,
               };
-              await persistSummary(summary, compactedInfo.updatedAt);
+              await persistSummary(summary, compactedInfo.updatedAt, compactionAnchor, {
+                source: 'foreground',
+                outcome: compactionOutcome,
+                attemptedAt: compactedInfo.updatedAt,
+                bodyTokensBefore: totalBodyTokens,
+                bodyTokenLimit: budget.bodyTokenLimit,
+              });
               effectiveContextSummary = summary;
+              effectiveContextSummaryAnchor = compactionAnchor;
               console.log(`[chat] auto-compacted ${compactSlice.length} msgs → 1 summary (${compactedInfo.summaryTokens}t)`);
             } else {
-              throw new Error('Context compaction produced no summary; earlier history was preserved. Retry or reduce the request size.');
+              console.warn('[chat] context compaction produced no usable summary; continuing with token trimming');
+              await persistSummary(effectiveContextSummary, compactionUpdatedAt, effectiveContextSummaryAnchor, {
+                source: 'foreground',
+                outcome: 'failed',
+                attemptedAt: compactionUpdatedAt,
+                bodyTokensBefore: totalBodyTokens,
+                bodyTokenLimit: budget.bodyTokenLimit,
+              });
             }
           } catch (e) {
             if (e?.message !== '__FAUNA_PRECOMPACT_BLOCKED__') {
@@ -1918,7 +1962,7 @@ export function registerChatRoute(app, {
         }
       } catch (_) { /* non-fatal */ }
       console.log(
-        `[chat] context: ${trimmed.length}/${messages.length} msgs, ` +
+        `[chat] context: ${trimmed.length}/${messages.length} msgs (${contextMessages.length} after summary anchor), ` +
         `~${bodyTokens}/${budget.bodyTokenLimit} body tokens ` +
         `(sys: ${systemTokens}t, tools: ${toolTokens}t, model: ${budget.matched}, window: ${budget.window})`
       );
@@ -1930,6 +1974,8 @@ export function registerChatRoute(app, {
           summaryTokens: compactedInfo.summaryTokens,
           summary: compactedInfo.summary,
           updatedAt: compactedInfo.updatedAt,
+          anchor: compactedInfo.anchor,
+          outcome: compactedInfo.outcome,
           bodyTokens,
           limit: budget.bodyTokenLimit,
         });
@@ -2697,6 +2743,8 @@ export function registerChatRoute(app, {
       const MAX_CONTINUES = autonomousMode ? 12 : 6; // max auto-continue attempts for truncated output
       const MAX_HALF_STOP_NUDGES = autonomousMode ? 8 : 2; // re-prompt at most twice before letting the model stop
       const MAX_RESULT_CHARS = 40000; // prevent context overflow from large tool responses
+      const LIVE_TOOL_TOKEN_BUDGET = Math.max(4000,
+        Math.min(24000, Math.floor(budget.hardBodyCeiling * 0.20)));
       // Per-tool tighter caps for tools whose results are typically large JSON
       // dumps (figma node trees, etc.). Write-confirm responses are small so
       // unaffected; only introspection blobs hit the cap.
@@ -3160,6 +3208,22 @@ export function registerChatRoute(app, {
             const text = String(control.payload?.text || control.payload?.message || '').trim();
             if (text) allMessages.push({ role: 'user', content: `[Run ${control.action}] ${text}` });
           }
+        }
+
+        const toolProjection = compactLiveToolContext(allMessages, {
+          maxToolTokens: LIVE_TOOL_TOKEN_BUDGET,
+          keepRecent: 6,
+        });
+        if (toolProjection.compacted > 0) {
+          console.log(`[chat] live tool context compacted ${toolProjection.compacted} result(s), ` +
+            `${toolProjection.beforeTokens}t → ${toolProjection.afterTokens}t`);
+          send({
+            type: 'context_projection_compacted',
+            compacted: toolProjection.compacted,
+            beforeTokens: toolProjection.beforeTokens,
+            afterTokens: toolProjection.afterTokens,
+            budgetTokens: LIVE_TOOL_TOKEN_BUDGET,
+          });
         }
 
         // o-series and gpt-5+ models require max_completion_tokens instead of max_tokens
@@ -4834,14 +4898,9 @@ export function registerChatRoute(app, {
               }
             }
 
-            // VS Code-like proactive summary: after every successful turn, fire a
-            // background summarization of the recent tail and push the result to the
-            // client. Persist it server-side even when the stream has closed,
-            // so the next turn's system prompt contains the latest available
-            // compressed view of what happened — regardless of whether compaction
-            // triggered. This mirrors VS Code Copilot's strategy of maintaining a
-            // separate "conversation summary" that's re-injected independent of the
-            // message history.
+            // VS Code-like background compaction. Tool activity warms the prompt
+            // cache, so summarize around 80% context usage; cold requests wait until
+            // 90%. Low-context turns do not spend a second model call on a summary.
             //
             // Only run when: not a delegation (sub-agents manage their own context),
             // not CLI (no persistent conv), a persistent conversationId exists (the
@@ -4849,13 +4908,21 @@ export function registerChatRoute(app, {
             // anonymous/one-shot requests, including test harnesses), at least 6
             // messages exist (enough to summarize), and the turn completed normally.
             const summarizableMessages = allMessages.filter(message => message.name !== 'task_requirements');
+            const backgroundContextTokens = estimateTokens(
+              summarizableMessages.filter(message => message.role !== 'system'));
+            const shouldSummarizeInBackground = shouldStartBackgroundCompaction({
+              contextTokens: backgroundContextTokens,
+              capacityTokens: budget.hardBodyCeiling,
+              cacheWarm: toolCallCount > 0,
+            });
             if (!isolateContext && !isDelegation && !isCLI && !upstreamAbort.signal.aborted &&
                 req.body?.conversationId &&
-                client && summarizableMessages.length >= 6) {
+                client && summarizableMessages.length >= 6 && shouldSummarizeInBackground) {
               const _summarizeSnap = summarizableMessages
                 .filter(m => m.role !== 'system')
                 .slice(-24); // cap at last 24 non-system msgs (cheap window)
               const summaryUpdatedAt = Date.now();
+              const summaryAnchor = createSummaryAnchor(messages.at(-1));
               (async () => {
                 try {
                   const summary = await withTimeout(
@@ -4864,8 +4931,20 @@ export function registerChatRoute(app, {
                     }), 20_000, 'Proactive context summary',
                   );
                   if (summary && summary.length > 50) {
-                    const saved = await persistSummary(summary, summaryUpdatedAt);
-                    if (saved && !res.writableEnded) send({ type: 'context_summary_updated', summary, updatedAt: summaryUpdatedAt });
+                    const compaction = {
+                      source: 'background',
+                      outcome: 'model',
+                      attemptedAt: summaryUpdatedAt,
+                      rounds: _summarizeSnap.length,
+                    };
+                    const saved = await persistSummary(summary, summaryUpdatedAt, summaryAnchor, compaction);
+                    if (saved && !res.writableEnded) send({
+                      type: 'context_summary_updated',
+                      summary,
+                      updatedAt: summaryUpdatedAt,
+                      anchor: summaryAnchor,
+                      compaction,
+                    });
                     console.log(`[chat] proactive summary updated (${_summarizeSnap.length} msgs → ${summary.length} chars, sent=${!res.writableEnded})`);
                   } else {
                     console.warn('[chat] proactive summary was empty; previous summary preserved');

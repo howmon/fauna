@@ -59,6 +59,12 @@ describe('chat plan continuation UI contract', () => {
     expect(source).toContain('buffer = _canonicalAssistantContent(buffer);');
   });
 
+  it('carries summary anchors and compaction outcomes across renderer requests', () => {
+    expect(source).toContain('contextSummaryAnchor: conv.contextSummaryAnchor || null');
+    expect(source).toContain('_ccConv.contextSummaryAnchor = evt.anchor || null;');
+    expect(source).toContain('_csConv.contextCompaction = evt.compaction');
+  });
+
   it('carries summaries through repeated compaction and preserves messages arriving in flight', async () => {
     const requests = [];
     let resolveSummary;

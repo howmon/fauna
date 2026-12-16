@@ -2011,7 +2011,7 @@ async function streamResponse(conv) {
     var _agentNeedsFigma = (typeof activeAgent !== 'undefined' && activeAgent && activeAgent.permissions && activeAgent.permissions.figma) === true;
     var _agentNeedsBrowser = (typeof activeAgent !== 'undefined' && activeAgent && activeAgent.permissions && activeAgent.permissions.browser) === true;
     var _effectiveModel = state.model;
-    var chatBody = { messages, model: _effectiveModel, systemPrompt, useFigmaMCP: !!state.figmaMCPEnabled || _hasFigmaAttachment || _agentNeedsFigma || _userHasFigmaUrl, usePlaywrightMCP: !!state.playwrightMCPEnabled || _hasBrowserAttachment || _agentNeedsBrowser || _userHasUrl, selectedFigmaFileKeys: _selectedFigmaKeys, contextSummary: conv.contextSummary || '', thinkingBudget: state.thinkingBudget, maxContextTurns: state.maxContextTurns, enableDynamicWidgets: !!state.enableDynamicWidgets, autoCompact: state.autoCompact !== false, conversationId: (conv && conv.id) || null, runId: conv._activeRunId };
+    var chatBody = { messages, model: _effectiveModel, systemPrompt, useFigmaMCP: !!state.figmaMCPEnabled || _hasFigmaAttachment || _agentNeedsFigma || _userHasFigmaUrl, usePlaywrightMCP: !!state.playwrightMCPEnabled || _hasBrowserAttachment || _agentNeedsBrowser || _userHasUrl, selectedFigmaFileKeys: _selectedFigmaKeys, contextSummary: conv.contextSummary || '', contextSummaryAnchor: conv.contextSummaryAnchor || null, thinkingBudget: state.thinkingBudget, maxContextTurns: state.maxContextTurns, enableDynamicWidgets: !!state.enableDynamicWidgets, autoCompact: state.autoCompact !== false, conversationId: (conv && conv.id) || null, runId: conv._activeRunId };
     chatBody.contextSummaryUpdatedAt = conv.contextSummaryUpdatedAt || 0;
     // Autonomous-mode (run-until-done) flag. Per-conversation override wins;
     // otherwise the server falls back to the active project's setting.
@@ -2381,6 +2381,14 @@ async function streamResponse(conv) {
                   (evt.updatedAt || Date.now()) >= (_ccConv.contextSummaryUpdatedAt || 0)) {
                 _ccConv.contextSummary = evt.summary;
                 _ccConv.contextSummaryUpdatedAt = evt.updatedAt || Date.now();
+                _ccConv.contextSummaryAnchor = evt.anchor || null;
+                _ccConv.contextCompaction = {
+                  source: 'foreground',
+                  outcome: evt.outcome || 'model',
+                  attemptedAt: evt.updatedAt || Date.now(),
+                  bodyTokensAfter: evt.bodyTokens || 0,
+                  bodyTokenLimit: evt.limit || 0,
+                };
                 if (typeof saveConversations === 'function') saveConversations();
                 if (state && state.currentId === _ccConv.id &&
                     typeof renderContextArchiveDivider === 'function' &&
@@ -2412,6 +2420,10 @@ async function streamResponse(conv) {
                   (evt.updatedAt || Date.now()) >= (_csConv.contextSummaryUpdatedAt || 0)) {
                 _csConv.contextSummary = evt.summary;
                 _csConv.contextSummaryUpdatedAt = evt.updatedAt || Date.now();
+                _csConv.contextSummaryAnchor = evt.anchor || null;
+                _csConv.contextCompaction = evt.compaction || {
+                  source: 'background', outcome: 'model', attemptedAt: evt.updatedAt || Date.now(),
+                };
                 if (typeof saveConversations === 'function') saveConversations();
                 dbg('proactive summary updated (' + evt.summary.length + ' chars)', 'ok');
               }
