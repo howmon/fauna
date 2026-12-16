@@ -4,6 +4,7 @@ import {
   createSummaryAnchor,
   projectMessagesAfterSummaryAnchor,
   projectStoredMessages,
+  shouldSkipFailedCompaction,
   shouldStartBackgroundCompaction,
 } from '../server/lib/context-projection.js';
 
@@ -17,6 +18,16 @@ describe('background compaction thresholds', () => {
 });
 
 describe('summary anchors', () => {
+  it('suppresses only a failed retry for the same anchored round', () => {
+    const attemptedAnchor = createSummaryAnchor({ role: 'assistant', content: 'round output', turnId: 'turn-2' });
+    expect(shouldSkipFailedCompaction({ outcome: 'failed', attemptedAnchor }, attemptedAnchor)).toBe(true);
+    expect(shouldSkipFailedCompaction({ outcome: 'fallback', attemptedAnchor }, attemptedAnchor)).toBe(false);
+    expect(shouldSkipFailedCompaction({ outcome: 'failed', attemptedAnchor }, {
+      ...attemptedAnchor,
+      turnId: 'turn-3',
+    })).toBe(false);
+  });
+
   it('keeps the original task and only messages after the covered turn', () => {
     const messages = [
       { role: 'user', content: 'Original task', turnId: 'turn-1' },
@@ -66,6 +77,23 @@ describe('projectStoredMessages', () => {
 });
 
 describe('compactLiveToolContext', () => {
+  it('limits one tool result to half of the cumulative tool budget', () => {
+    const messages = [
+      { role: 'assistant', content: '', tool_calls: [{ id: 'large', function: { name: 'shell', arguments: '{}' } }] },
+      { role: 'tool', tool_call_id: 'large', content: `command\n${'x'.repeat(22000)}\nTests passed; exit code 0` },
+    ];
+
+    const result = compactLiveToolContext(messages, {
+      maxToolTokens: 8000,
+      keepRecent: 6,
+      compactedResultChars: 12000,
+    });
+    expect(result.beforeTokens).toBeLessThan(8000);
+    expect(result.compacted).toBe(1);
+    expect(result.afterTokens).toBeLessThanOrEqual(4000);
+    expect(messages[1].content).toContain('Tests passed; exit code 0');
+  });
+
   it('preserves protocol pairs while compacting older results under a cumulative budget', () => {
     const messages = [{ role: 'system', content: 'system' }];
     for (let index = 0; index < 12; index++) {

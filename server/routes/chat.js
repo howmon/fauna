@@ -75,6 +75,7 @@ import {
   createSummaryAnchor,
   projectMessagesAfterSummaryAnchor,
   projectStoredMessages,
+  shouldSkipFailedCompaction,
   shouldStartBackgroundCompaction,
 } from '../lib/context-projection.js';
 import { withTimeout } from '../lib/async-utils.js';
@@ -1719,8 +1720,12 @@ export function registerChatRoute(app, {
         const alreadyHasSummary = compactSlice.length === 0; // nothing new to compact
         const compactionUpdatedAt = Date.now();
         const compactionAnchor = createSummaryAnchor(contextMessages[middle.length]);
+        const skipFailedCompaction = shouldSkipFailedCompaction(
+          storedConversation?.contextCompaction,
+          compactionAnchor,
+        );
         console.log(`[chat] auto-compact: bodyTokens=${totalBodyTokens} > limit=${budget.bodyTokenLimit}, summarizing ${compactSlice.length} msgs (skip=${alreadyHasSummary})`);
-        if (!alreadyHasSummary) {
+        if (!alreadyHasSummary && !skipFailedCompaction) {
           // Bound the summarizer call so it can't stall the main turn.
           const _compactAbort = new AbortController();
           const _onMainAbort = () => { try { _compactAbort.abort(); } catch (_) {} };
@@ -1791,6 +1796,7 @@ export function registerChatRoute(app, {
                 source: 'foreground',
                 outcome: compactionOutcome,
                 attemptedAt: compactedInfo.updatedAt,
+                attemptedAnchor: compactionAnchor,
                 bodyTokensBefore: totalBodyTokens,
                 bodyTokenLimit: budget.bodyTokenLimit,
               });
@@ -1803,6 +1809,7 @@ export function registerChatRoute(app, {
                 source: 'foreground',
                 outcome: 'failed',
                 attemptedAt: compactionUpdatedAt,
+                attemptedAnchor: compactionAnchor,
                 bodyTokensBefore: totalBodyTokens,
                 bodyTokenLimit: budget.bodyTokenLimit,
               });
@@ -4915,14 +4922,20 @@ export function registerChatRoute(app, {
               capacityTokens: budget.hardBodyCeiling,
               cacheWarm: toolCallCount > 0,
             });
+            const backgroundSummaryAnchor = createSummaryAnchor(messages.at(-1));
+            const skipFailedBackgroundCompaction = shouldSkipFailedCompaction(
+              storedConversation?.contextCompaction,
+              backgroundSummaryAnchor,
+            );
             if (!isolateContext && !isDelegation && !isCLI && !upstreamAbort.signal.aborted &&
                 req.body?.conversationId &&
-                client && summarizableMessages.length >= 6 && shouldSummarizeInBackground) {
+                client && summarizableMessages.length >= 6 && shouldSummarizeInBackground &&
+                !skipFailedBackgroundCompaction) {
               const _summarizeSnap = summarizableMessages
                 .filter(m => m.role !== 'system')
                 .slice(-24); // cap at last 24 non-system msgs (cheap window)
               const summaryUpdatedAt = Date.now();
-              const summaryAnchor = createSummaryAnchor(messages.at(-1));
+              const summaryAnchor = backgroundSummaryAnchor;
               (async () => {
                 try {
                   const summary = await withTimeout(
@@ -4935,6 +4948,7 @@ export function registerChatRoute(app, {
                       source: 'background',
                       outcome: 'model',
                       attemptedAt: summaryUpdatedAt,
+                      attemptedAnchor: summaryAnchor,
                       rounds: _summarizeSnap.length,
                     };
                     const saved = await persistSummary(summary, summaryUpdatedAt, summaryAnchor, compaction);
@@ -4948,9 +4962,23 @@ export function registerChatRoute(app, {
                     console.log(`[chat] proactive summary updated (${_summarizeSnap.length} msgs → ${summary.length} chars, sent=${!res.writableEnded})`);
                   } else {
                     console.warn('[chat] proactive summary was empty; previous summary preserved');
+                    await persistSummary(effectiveContextSummary, summaryUpdatedAt, effectiveContextSummaryAnchor, {
+                      source: 'background',
+                      outcome: 'failed',
+                      attemptedAt: summaryUpdatedAt,
+                      attemptedAnchor: summaryAnchor,
+                      rounds: _summarizeSnap.length,
+                    });
                   }
                 } catch (e) {
                   console.warn('[chat] proactive summary failed:', e?.message || e);
+                  await persistSummary(effectiveContextSummary, summaryUpdatedAt, effectiveContextSummaryAnchor, {
+                    source: 'background',
+                    outcome: 'failed',
+                    attemptedAt: summaryUpdatedAt,
+                    attemptedAnchor: summaryAnchor,
+                    rounds: _summarizeSnap.length,
+                  });
                 }
               })();
             }

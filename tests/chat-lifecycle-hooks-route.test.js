@@ -179,7 +179,7 @@ describe('POST /api/chat lifecycle hooks', () => {
     expect(JSON.stringify(llm.create.mock.calls[0][0].messages)).not.toContain('Prior run checkpoint');
   });
 
-  it('keeps large curated code intelligence intact in the real chat result path', async () => {
+  it('bounds large curated code intelligence in the real chat result path', async () => {
     llm.supportsTools = true;
     const result = JSON.stringify({ references: [{ code: 'export const original = true;\n'.repeat(2000) }] });
     vi.spyOn(selfTools, 'executeSelfTool').mockResolvedValue(result);
@@ -189,7 +189,9 @@ describe('POST /api/chat lifecycle hooks', () => {
     await app.invoke('POST', '/api/chat', { body: { isolatedContext: true,
       messages: [{ role: 'user', content: 'Find references for the original symbol.' }] } });
     const tool = llm.create.mock.calls.at(-1)[0].messages.find(message => message.role === 'tool');
-    expect(tool.content).toBe(result);
+    expect(tool.content).toContain('[Earlier tool result compacted for model context: fauna_references');
+    expect(tool.content).toContain('export const original = true;');
+    expect(tool.content.length).toBeLessThan(result.length);
     expect(stash).not.toHaveBeenCalled();
   });
 

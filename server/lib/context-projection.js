@@ -28,6 +28,19 @@ export function createSummaryAnchor(message) {
   };
 }
 
+export function summaryAnchorsMatch(left, right) {
+  if (!left || !right) return false;
+  if (left.turnId && right.turnId) {
+    return left.turnId === right.turnId && (!left.role || !right.role || left.role === right.role);
+  }
+  return !!left.digest && left.digest === right.digest;
+}
+
+export function shouldSkipFailedCompaction(compaction, attemptedAnchor) {
+  return compaction?.outcome === 'failed' &&
+    summaryAnchorsMatch(compaction.attemptedAnchor, attemptedAnchor);
+}
+
 export function projectMessagesAfterSummaryAnchor(messages, anchor) {
   const list = Array.isArray(messages) ? messages : [];
   if (!anchor || !list.length) return list;
@@ -123,6 +136,7 @@ export function compactLiveToolContext(messages, {
   maxToolTokens = 16000,
   keepRecent = 6,
   compactedResultChars = 1600,
+  maxResultFraction = 0.50,
 } = {}) {
   if (!Array.isArray(messages)) return { compacted: 0, beforeTokens: 0, afterTokens: 0 };
   const callNames = new Map();
@@ -136,7 +150,10 @@ export function compactLiveToolContext(messages, {
     .map((message, index) => ({ message, index, tokens: message?.role === 'tool' ? estimateTokens(message) : 0 }))
     .filter(entry => entry.tokens > 0);
   const beforeTokens = tools.reduce((sum, entry) => sum + entry.tokens, 0);
-  if (beforeTokens <= maxToolTokens) return { compacted: 0, beforeTokens, afterTokens: beforeTokens };
+  const maxResultTokens = Math.max(28, Math.floor(maxToolTokens * maxResultFraction));
+  if (beforeTokens <= maxToolTokens && tools.every(entry => entry.tokens <= maxResultTokens)) {
+    return { compacted: 0, beforeTokens, afterTokens: beforeTokens };
+  }
 
   const minimumResultTokens = 28;
   const allocationTarget = Math.floor(maxToolTokens * 0.90);
@@ -146,15 +163,17 @@ export function compactLiveToolContext(messages, {
     const entry = tools[position];
     const recency = tools.length - 1 - position;
     const olderResultReserve = position * minimumResultTokens;
-    const canKeepRecent = recency < keepRecent && entry.tokens + olderResultReserve <= remainingTokens;
+    const canKeepRecent = recency < keepRecent && entry.tokens <= maxResultTokens &&
+      entry.tokens + olderResultReserve <= remainingTokens;
     if (canKeepRecent) {
       remainingTokens -= entry.tokens;
       continue;
     }
     const fairTokenShare = Math.max(minimumResultTokens,
       Math.floor((remainingTokens - olderResultReserve) / Math.max(1, position + 1)));
+    const cappedTokenShare = Math.min(maxResultTokens, fairTokenShare);
     const resultCharBudget = Math.max(100,
-      Math.min(compactedResultChars, Math.floor(fairTokenShare * 3.2)));
+      Math.min(compactedResultChars, Math.floor(cappedTokenShare * 3.2)));
     const replacement = compactToolContent(
       entry.message.content,
       callNames.get(entry.message.tool_call_id),
