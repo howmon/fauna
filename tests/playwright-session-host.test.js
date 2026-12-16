@@ -16,6 +16,16 @@ function harness(options = {}) {
 }
 
 describe('Playwright session host', () => {
+  it('coalesces concurrent creation of the same session', async () => {
+    const { host, createClient } = harness();
+    await Promise.all([
+      host.call({ sessionId: 'shared' }, 'browser_snapshot', {}),
+      host.call({ sessionId: 'shared' }, 'browser_snapshot', {}),
+    ]);
+    expect(createClient).toHaveBeenCalledTimes(1);
+    await host.disposeAll();
+  });
+
   it('isolates clients, snapshot state, and lifecycle by conversation', async () => {
     const { host, clients, createClient } = harness();
     const first = await host.call({ sessionId: 'conversation-a' }, 'browser_snapshot', {});

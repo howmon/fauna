@@ -5,6 +5,8 @@
 var tasksPanelOpen = false;
 var _tasksCache = [];
 var _tasksPoller = null;
+var _tasksFetchPromise = null;
+var _tasksFetchQueued = false;
 var _taskSSE = null;
 
 // ── Last-run inspection state ─────────────────────────────────────────────
@@ -291,13 +293,28 @@ function _initAutoResizeHandle() {
 // ── Fetch & Render ───────────────────────────────────────────────────────
 
 async function fetchTasks() {
-  try {
-    var r = await fetch('/api/tasks');
-    _tasksCache = await r.json();
-    renderTasks();
-  } catch (e) {
-    console.warn('[tasks] fetch failed:', e.message);
+  if (_tasksFetchPromise) {
+    _tasksFetchQueued = true;
+    return _tasksFetchPromise;
   }
+  var request = (async function() {
+    var r = await fetch('/api/tasks');
+    var tasks = await r.json();
+    if (!_tasksFetchQueued) {
+      _tasksCache = tasks;
+      renderTasks();
+    }
+  })().catch(function(e) {
+    console.warn('[tasks] fetch failed:', e.message);
+  });
+  _tasksFetchPromise = request.finally(function() {
+    _tasksFetchPromise = null;
+    if (_tasksFetchQueued) {
+      _tasksFetchQueued = false;
+      return fetchTasks();
+    }
+  });
+  return _tasksFetchPromise;
 }
 
 function renderTasks() {

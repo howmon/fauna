@@ -346,8 +346,22 @@
   }
   async function reload() {
     var instance = current;
-    var data = await request('');
-    if (current === instance) render(data);
+    if (!instance) return;
+    if (instance.reloadPromise) {
+      instance.reloadQueued = true;
+      return instance.reloadPromise;
+    }
+    var operation = request('').then(function(data) {
+      if (current === instance && !instance.reloadQueued) render(data);
+    });
+    instance.reloadPromise = operation.finally(function() {
+      instance.reloadPromise = null;
+      if (current === instance && instance.reloadQueued) {
+        instance.reloadQueued = false;
+        return reload();
+      }
+    });
+    return instance.reloadPromise;
   }
   function subscribe(instance) {
     if (!window.EventSource || current !== instance) return;

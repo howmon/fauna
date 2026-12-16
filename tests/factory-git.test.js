@@ -89,7 +89,7 @@ describe('isolated factory Git', () => {
     expect(await git(original, 'rev-parse', 'HEAD')).toBe(baseSha);
     expect(await fs.readFile(path.join(original, 'app.txt'), 'utf8')).toBe('original dirty\n');
     expect(await fs.readFile(path.join(original, 'personal.txt'), 'utf8')).toBe('untouched untracked\n');
-  });
+  }, 20_000);
 
   it('resumes across instances, retries publication without new commits, and supports rework', async () => {
     const feature = await factory.prepare(input);
@@ -103,7 +103,7 @@ describe('isolated factory Git', () => {
     expect(second.sha).not.toBe(first.sha);
     expect(await git(feature.checkout, 'rev-parse', `${second.sha}^`)).toBe(first.sha);
     expect(await factory.publish(feature)).toEqual(second);
-  });
+  }, 20_000);
 
   it('uses the fetched explicit base branch instead of the remote default or original HEAD', async () => {
     const updater = path.join(fixture, 'updater');

@@ -3967,18 +3967,27 @@ async function _emitBoardEventSafe(evt) {
 
 export async function executeSelfTool(toolName, args, context = {}) {
   args = scopeSelfToolArgs(toolName, args, context.cwd);
+  const researchContext = {
+    principal: context.principal,
+    policyHash: context.policyHash,
+    scope: context.outputScope || {
+      projectId: context.activeProjectId || null,
+      conversationId: context.conversationId || null,
+      runId: context.runId || null,
+    },
+  };
   switch (toolName) {
     case 'fauna_tool_search':
       if (!context.searchTools) return { status: 'unavailable', reason: 'Tool discovery is unavailable' };
       return context.searchTools(args.query, args.limit);
     case 'fauna_web_search':
       if (!context.researchService) return { status: 'unavailable', reason: 'Research service is unavailable', sources: [] };
-      return context.researchService.search({ ...args, signal: context.signal, principal: context.principal, policyHash: context.policyHash, scope: context.outputScope?.conversationId || 'global' });
+      return context.researchService.search({ ...args, signal: context.signal, ...researchContext });
     case 'fauna_fetch_web':
       if (!context.researchService) return { status: 'unavailable', reason: 'Research service is unavailable', results: [] };
-      return context.researchService.fetchWeb({ ...args, signal: context.signal, principal: context.principal, policyHash: context.policyHash, scope: context.outputScope?.conversationId || 'global' });
+      return context.researchService.fetchWeb({ ...args, signal: context.signal, ...researchContext });
     case 'fauna_research_sources':
-      return { status: 'ok', sources: context.researchService?.getSources(args.sourceIds) || [] };
+      return { status: 'ok', sources: context.researchService?.getSources(args.sourceIds, researchContext) || [] };
     // ── Memory ──
     case 'fauna_remember': {
       const scope = args.scope === 'global' ? 'global' : 'project';

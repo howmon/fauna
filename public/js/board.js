@@ -36,6 +36,8 @@
     sse: null,
     pollTimer: null,
     refreshInFlight: false,
+    refreshQueued: false,
+    refreshPromise: null,
     dragId: null,
     dragFromCol: null,
     filterAssignee: 'all',     // 'all' | 'ai' | 'human'
@@ -74,6 +76,8 @@
     var s = window._kbState;
     s.renderVersion = (s.renderVersion || 0) + 1;
     s.refreshInFlight = false;
+    s.refreshQueued = false;
+    s.refreshPromise = null;
     s.scope = opts.scope === 'global' ? 'global' : 'project';
     s.projectId = opts.projectId || null;
     s.mountEl = mountEl;
@@ -139,11 +143,14 @@
     opts = opts || {};
     var s = window._kbState;
     if (!s.mountEl) return;
-    if (s.refreshInFlight) return;
+    if (s.refreshInFlight) {
+      s.refreshQueued = true;
+      return s.refreshPromise;
+    }
     s.refreshInFlight = true;
     var renderVersion = s.renderVersion;
     var loader = s.scope === 'global' ? _fetchGlobal() : _fetchProjectBoard(s.projectId);
-    loader.then(function(data) {
+    s.refreshPromise = loader.then(function(data) {
       if (s.renderVersion !== renderVersion) return;
       if (s.scope === 'global') {
         s.items = data.items || [];
@@ -183,8 +190,15 @@
     }).catch(function(e) {
       if (s.renderVersion === renderVersion && !opts.silent) _toast('Board load failed: ' + e.message, true);
     }).finally(function() {
-      if (s.renderVersion === renderVersion) s.refreshInFlight = false;
+      if (s.renderVersion !== renderVersion) return;
+      s.refreshInFlight = false;
+      s.refreshPromise = null;
+      if (s.refreshQueued) {
+        s.refreshQueued = false;
+        return refreshKanbanBoard({ silent: true });
+      }
     });
+    return s.refreshPromise;
   }
 
   function _renderGrid() {

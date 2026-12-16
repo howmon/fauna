@@ -64,6 +64,37 @@ describe('research service', () => {
     expect(operation).toHaveBeenCalledTimes(1);
   });
 
+  it('does not let an abandoned flight poison a later subscriber', async () => {
+    const cache = new ResearchCache();
+    const controller = new AbortController();
+    const abandoned = cache.coalesce('same', () => new Promise(() => {}), { signal: controller.signal });
+    controller.abort(new Error('cancel first'));
+    await expect(abandoned).rejects.toThrow('cancel first');
+    await expect(cache.coalesce('same', async () => 'fresh')).resolves.toMatchObject({ value: 'fresh' });
+  });
+
+  it('coalesces page downloads across ranking options and scopes provenance', async () => {
+    let release;
+    const fetcher = vi.fn(url => new Promise(resolve => {
+      release = () => resolve({
+        finalUrl: url,
+        body: '<article>Alpha report. Beta analysis.</article>',
+        headers: { 'content-type': 'text/html' },
+      });
+    }));
+    const service = createResearchService({ fetcher, providers: [] });
+    const alpha = service.fetchWeb({ urls: ['https://example.com/report'], query: 'alpha', scope: { projectId: 'a' } });
+    const beta = service.fetchWeb({ urls: ['https://example.com/report'], query: 'beta', maxChunksPerUrl: 1, scope: { projectId: 'a' } });
+    await Promise.resolve();
+    release();
+    const [alphaResult, betaResult] = await Promise.all([alpha, beta]);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    const sourceId = alphaResult.results[0].sourceId;
+    expect(betaResult.results[0].sourceId).toBe(sourceId);
+    expect(service.getSources([sourceId], { scope: { projectId: 'a' } })).toHaveLength(1);
+    expect(service.getSources([sourceId], { scope: { projectId: 'b' } })).toHaveLength(0);
+  });
+
   it('labels provider outages and mixed fetch results', async () => {
     const provider = { id: 'offline', kind: 'news', search: vi.fn(async () => { throw new Error('provider offline'); }) };
     const fetcher = vi.fn(async url => {

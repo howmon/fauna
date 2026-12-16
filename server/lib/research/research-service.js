@@ -16,6 +16,14 @@ export function createResearchService({ fetcher = secureFetch, providers = null,
   const providerList = providers || [createNewsFeedProvider({ fetcher })];
   const sources = new Map();
 
+  function sourceKey(sourceId, { principal = 'local', policyHash = 'default', scope = 'global' } = {}) {
+    return researchCacheKey({ type: 'source', sourceId, principal, policyHash, scope });
+  }
+
+  function storeSource(source, context) {
+    sources.set(sourceKey(source.sourceId, context), source);
+  }
+
   async function search({ query, freshness = 'recent', limit = 10, domains = null, kind = 'news', signal = null, principal = 'local', policyHash = 'default', scope = 'global' }) {
     if (!query?.trim()) throw new Error('Research query is required');
     const provider = kind === 'news' ? providerList[0] : providerList.find(item => item.kind === kind);
@@ -30,7 +38,7 @@ export function createResearchService({ fetcher = secureFetch, providers = null,
           const duplicate = source.duplicateGroup || source.url;
           if (seen.has(duplicate)) continue;
           seen.add(duplicate);
-          sources.set(source.sourceId, source);
+          storeSource(source, { principal, policyHash, scope });
           deduped.push(source);
           if (deduped.length >= limit) break;
         }
@@ -48,18 +56,25 @@ export function createResearchService({ fetcher = secureFetch, providers = null,
     if (!Array.isArray(urls) || !urls.length) throw new Error('At least one URL is required');
     const bounded = [...new Set(urls)].slice(0, 12);
     const results = await Promise.allSettled(bounded.map(async url => {
-      const key = researchCacheKey({ type: 'fetch', url, query, maxChunksPerUrl, freshness, principal, policyHash, scope });
+      const key = researchCacheKey({ type: 'fetch-raw', url, freshness, principal, policyHash, scope });
       const outcome = await cache.coalesce(key, async operationSignal => {
         const response = await fetcher(url, { signal: operationSignal, maxBytes: 1_500_000 });
         const extracted = extractReadableContent(response.body, { contentType: response.headers['content-type'] || '', url: response.finalUrl });
-        const sourceId = crypto.createHash('sha256').update(response.finalUrl).digest('hex').slice(0, 16);
-        const chunks = rankChunks(chunkText(extracted.text), query, { limit: maxChunksPerUrl });
-        const value = { sourceId, url: response.finalUrl, title: extracted.title, fetchedAt: new Date().toISOString(), chunks };
-        sources.set(sourceId, { sourceId, url: response.finalUrl, title: extracted.title, publisher: new URL(response.finalUrl).hostname, fetchedAt: value.fetchedAt });
+        const value = { url: response.finalUrl, title: extracted.title, text: extracted.text, fetchedAt: new Date().toISOString() };
         cache.set(key, value, ttlFor(freshness));
         return value;
       }, { signal });
-      return { ...outcome.value, cache: outcome.cache };
+      const sourceId = crypto.createHash('sha256').update(outcome.value.url).digest('hex').slice(0, 16);
+      const value = {
+        sourceId,
+        url: outcome.value.url,
+        title: outcome.value.title,
+        fetchedAt: outcome.value.fetchedAt,
+        chunks: rankChunks(chunkText(outcome.value.text), query, { limit: maxChunksPerUrl }),
+        cache: outcome.cache,
+      };
+      storeSource({ sourceId, url: value.url, title: value.title, publisher: new URL(value.url).hostname, fetchedAt: value.fetchedAt }, { principal, policyHash, scope });
+      return value;
     }));
     const fulfilled = results.filter(result => result.status === 'fulfilled').length;
     return {
@@ -68,8 +83,11 @@ export function createResearchService({ fetcher = secureFetch, providers = null,
     };
   }
 
-  function getSources(sourceIds) {
-    return (sourceIds || []).flatMap(id => sources.has(id) ? [sources.get(id)] : []);
+  function getSources(sourceIds, context = {}) {
+    return (sourceIds || []).flatMap(id => {
+      const key = sourceKey(id, context);
+      return sources.has(key) ? [sources.get(key)] : [];
+    });
   }
 
   return { search, fetchWeb, getSources, cache };

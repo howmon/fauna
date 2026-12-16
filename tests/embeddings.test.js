@@ -19,6 +19,11 @@ vi.mock('fs', async () => {
       mkdirSync: vi.fn(),
       existsSync: vi.fn((p) => memFs.has(p)),
       unlinkSync: vi.fn((p) => { memFs.delete(p); }),
+      renameSync: vi.fn((from, to) => {
+        if (!memFs.has(from)) throw enoent();
+        memFs.set(to, memFs.get(from));
+        memFs.delete(from);
+      }),
     },
     readFileSync: vi.fn((p) => {
       if (memFs.has(p)) return memFs.get(p);
@@ -28,6 +33,11 @@ vi.mock('fs', async () => {
     mkdirSync: vi.fn(),
     existsSync: vi.fn((p) => memFs.has(p)),
     unlinkSync: vi.fn((p) => { memFs.delete(p); }),
+    renameSync: vi.fn((from, to) => {
+      if (!memFs.has(from)) throw enoent();
+      memFs.set(to, memFs.get(from));
+      memFs.delete(from);
+    }),
   };
 });
 

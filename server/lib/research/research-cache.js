@@ -42,14 +42,19 @@ export class ResearchCache {
       flight = { controller, subscribers: new Set(), promise: null };
       flight.promise = Promise.resolve()
         .then(() => operation(controller.signal))
-        .finally(() => this.inflight.delete(key));
+        .finally(() => {
+          if (this.inflight.get(key) === flight) this.inflight.delete(key);
+        });
       this.inflight.set(key, flight);
     }
     const subscriber = Symbol('research-subscriber');
     flight.subscribers.add(subscriber);
     const abort = () => {
       flight.subscribers.delete(subscriber);
-      if (!flight.subscribers.size) flight.controller.abort(new Error('All research subscribers cancelled'));
+      if (!flight.subscribers.size) {
+        if (this.inflight.get(key) === flight) this.inflight.delete(key);
+        flight.controller.abort(new Error('All research subscribers cancelled'));
+      }
     };
     if (signal?.aborted) abort();
     else signal?.addEventListener('abort', abort, { once: true });

@@ -84,10 +84,8 @@ describe('Project Source Control UI', () => {
         document.getElementById('workspace-host').innerHTML = _renderGitHubSection({ id: 'p' }, true);
       });
       await page.waitForFunction(() => _ghTargetsCache.p && !_ghRefreshing.p);
-      await page.locator('.gh-files-list').hover();
-      await page.mouse.wheel(0, 400);
-      await page.waitForTimeout(100);
       const reading = await page.locator('.gh-files-list').evaluate(list => {
+        list.scrollTop = 400;
         window.previousList = list;
         return list.scrollTop;
       });
@@ -102,9 +100,10 @@ describe('Project Source Control UI', () => {
         fixtureTarget.status.dirty++;
         window.pendingRefresh = _refreshGitHubSection('p');
       });
-      await page.mouse.wheel(0, 250);
-      await page.waitForTimeout(100);
-      const latestReading = await page.locator('.gh-files-list').evaluate(list => list.scrollTop);
+      const latestReading = await page.locator('.gh-files-list').evaluate(list => {
+        list.scrollTop += 250;
+        return list.scrollTop;
+      });
       expect(latestReading).toBeGreaterThan(reading);
       const workspaceTop = await page.locator('#workspace-host').evaluate(host => {
         host.scrollTop = 90;

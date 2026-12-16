@@ -162,6 +162,7 @@ export function createPlaywrightSessionHost({
   if (typeof createClient !== 'function') throw new Error('createClient is required');
   const sessions = new Map();
   let closed = false;
+  let sessionMutation = Promise.resolve();
 
   async function closeSession(session, reason = 'disposed') {
     if (!session || session.closed) return;
@@ -182,38 +183,46 @@ export function createPlaywrightSessionHost({
   }
 
   async function getSession(identity = {}) {
-    if (closed) throw new Error('Browser session host is closed');
-    const id = sanitizeSessionId(identity.sessionId);
-    await evictIdle();
-    let session = sessions.get(id);
-    if (session) {
-      session.lastActivity = now();
+    let releaseMutation;
+    const previousMutation = sessionMutation;
+    sessionMutation = new Promise(resolve => { releaseMutation = resolve; });
+    await previousMutation;
+    try {
+      if (closed) throw new Error('Browser session host is closed');
+      const id = sanitizeSessionId(identity.sessionId);
+      await evictIdle();
+      let session = sessions.get(id);
+      if (session) {
+        session.lastActivity = now();
+        return session;
+      }
+      if (sessions.size >= maxSessions) {
+        const oldest = [...sessions.values()].sort((a, b) => a.lastActivity - b.lastActivity)[0];
+        await closeSession(oldest, 'capacity');
+      }
+      session = {
+        id,
+        projectId: identity.projectId || null,
+        runId: identity.runId || null,
+        createdAt: now(),
+        lastActivity: now(),
+        clientPromise: null,
+        queue: Promise.resolve(),
+        operations: new Map(),
+        uploadGrants: new Set(),
+        lastSnapshotHash: null,
+        closed: false,
+      };
+      session.clientPromise = Promise.resolve().then(() => createClient({
+        sessionId: id,
+        projectId: session.projectId,
+        runId: session.runId,
+      }));
+      sessions.set(id, session);
       return session;
+    } finally {
+      releaseMutation();
     }
-    if (sessions.size >= maxSessions) {
-      const oldest = [...sessions.values()].sort((a, b) => a.lastActivity - b.lastActivity)[0];
-      await closeSession(oldest, 'capacity');
-    }
-    session = {
-      id,
-      projectId: identity.projectId || null,
-      runId: identity.runId || null,
-      createdAt: now(),
-      lastActivity: now(),
-      clientPromise: null,
-      queue: Promise.resolve(),
-      operations: new Map(),
-      uploadGrants: new Set(),
-      lastSnapshotHash: null,
-      closed: false,
-    };
-    session.clientPromise = Promise.resolve().then(() => createClient({
-      sessionId: id,
-      projectId: session.projectId,
-      runId: session.runId,
-    }));
-    sessions.set(id, session);
-    return session;
   }
 
   async function call(identity, tool, args = {}, options = {}) {
