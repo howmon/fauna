@@ -24,6 +24,7 @@ function escHtml(value) {
 function markdownHarness() {
   const context = {
     marked: new Marked(), URL, escHtml, dbg() {},
+    window: { faunaApp: { showFileContextMenu: vi.fn() } },
     document: { addEventListener: vi.fn() }, previewFilePath: vi.fn(),
   };
   vm.runInNewContext(markdownSource, context);
@@ -74,6 +75,26 @@ describe('local Markdown file links', () => {
     context.openMarkdownFileLink(event);
     expect(event.preventDefault).toHaveBeenCalledOnce();
     expect(context.previewFilePath).toHaveBeenCalledExactlyOnceWith('/tmp/Life Insight/ROADMAP.md');
+  });
+
+  it('opens native file actions on right-click', () => {
+    const context = markdownHarness();
+    const event = {
+      preventDefault: vi.fn(),
+      target: { closest: () => ({ getAttribute: () => '/tmp/Life Insight/ROADMAP.md' }) },
+    };
+    context.showMarkdownFileContextMenu(event);
+    expect(event.preventDefault).toHaveBeenCalledOnce();
+    expect(context.window.faunaApp.showFileContextMenu).toHaveBeenCalledExactlyOnceWith('/tmp/Life Insight/ROADMAP.md');
+  });
+
+  it('exposes native Open, Show in Finder, and Copy Path actions', () => {
+    const mainSource = fs.readFileSync(new URL('../main.js', import.meta.url), 'utf8');
+    const preloadSource = fs.readFileSync(new URL('../main-preload.js', import.meta.url), 'utf8');
+    expect(preloadSource).toContain("showFileContextMenu: (filePath) => ipcRenderer.invoke('file:show-context-menu', filePath)");
+    expect(mainSource).toContain("ipcMain.handle('file:show-context-menu'");
+    expect(mainSource).toContain("label: IS_MAC ? 'Show in Finder' : 'Show in Folder'");
+    expect(mainSource).toContain("label: 'Copy Path'");
   });
 });
 

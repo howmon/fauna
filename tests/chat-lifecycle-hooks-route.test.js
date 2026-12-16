@@ -1995,7 +1995,14 @@ describe('POST /api/chat lifecycle hooks', () => {
       });
       expect(execute.mock.calls.filter(([options]) => options.command === 'npm run test')).toHaveLength(1);
       expect(llm.create).toHaveBeenCalledTimes(2);
-      expect(parseSse(res.chunks).at(-1)).toMatchObject({ type: 'done', finish_reason: 'verification_failed' });
+      const events = parseSse(res.chunks);
+      expect(events.find(event => event.type === 'error')).toEqual({
+        type: 'error',
+        code: 'verification_failed',
+        error: 'I could not finish checking the result because `npm run test` timed out. The work is saved; details are in the activity log.',
+      });
+      expect(events.find(event => event.type === 'error').error).not.toContain('Timed out');
+      expect(events.at(-1)).toMatchObject({ type: 'done', finish_reason: 'verification_failed' });
     });
 
     it('does not reuse a printed test command or a command whose failure is masked', async () => {

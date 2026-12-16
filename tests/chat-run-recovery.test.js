@@ -16,4 +16,9 @@ describe('durable chat stream recovery', () => {
     expect(source).toContain("['completed', 'failed', 'cancelled', 'paused']");
     expect(source).toContain("'/pauses/' + encodeURIComponent(pendingUserAction.pauseId) + '/resolve'");
   });
+
+  it('renders failed checks as a concise status in live and recovered streams', () => {
+    expect(source.match(/(?:evt|recoveredEvent)\.code === 'verification_failed'/g)).toHaveLength(2);
+    expect(source.match(/> \*\*Check incomplete:\*\* /g)).toHaveLength(2);
+  });
 });

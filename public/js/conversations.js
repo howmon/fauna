@@ -98,6 +98,92 @@ function _sanitizeStoredMessage(msg, opts) {
   return copy;
 }
 
+function _canonicalAssistantContent(content) {
+  return String(content || '')
+    .replace(/(^|\n)[ \t]*```reasoning-summary[ \t]*\r?\n[\s\S]*?\r?\n[ \t]*```[ \t]*(?=\n|$)/gi, '$1')
+    .replace(/\n{2,}(?:the\s+)?user(?:'s current request)?\s+now asks:[ \t]*\n+[\s\S]{1,1000}$/i, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+function _assistantArtifactRefs(content) {
+  return String(content || '').match(/```artifact-ref:[^\n]*\n```/g) || [];
+}
+
+function _mergeAssistantActivity(previous, current) {
+  var merged = [], seen = new Set();
+  (Array.isArray(previous) ? previous : []).concat(Array.isArray(current) ? current : []).forEach(function(entry) {
+    if (!entry) return;
+    var key = entry.callId || JSON.stringify([entry.label || '', entry.command || '', entry.resultSummary || '', entry.output || '']);
+    if (seen.has(key)) return;
+    seen.add(key);
+    merged.push(entry);
+  });
+  return merged;
+}
+
+function mergeAssistantContinuation(previous, current) {
+  var merged = Object.assign({}, current);
+  merged.content = _canonicalAssistantContent(current && current.content);
+  _assistantArtifactRefs(previous && previous.content).forEach(function(ref) {
+    if (merged.content.indexOf(ref) === -1) merged.content += (merged.content ? '\n\n' : '') + ref;
+  });
+  var activity = _mergeAssistantActivity(previous && previous.activity, current && current.activity);
+  if (activity.length) merged.activity = activity;
+  else delete merged.activity;
+  merged.processDurationSeconds = Number(previous && previous.processDurationSeconds || 0)
+    + Number(current && current.processDurationSeconds || 0);
+  if (!merged.plan && previous && previous.plan) merged.plan = previous.plan;
+  if (!merged.turnId && previous && previous.turnId) merged.turnId = previous.turnId;
+  return merged;
+}
+
+function commitAssistantConversationTurn(conv, message, isContinuation) {
+  message.content = _canonicalAssistantContent(message.content);
+  if (!isContinuation || !conv || !Array.isArray(conv.messages)) {
+    conv.messages.push(message);
+    return message;
+  }
+  var previousIndex = -1;
+  for (var i = conv.messages.length - 1; i >= 0; i--) {
+    var candidate = conv.messages[i];
+    if (candidate && candidate.role === 'assistant' && (!message.turnId || !candidate.turnId || candidate.turnId === message.turnId)) {
+      previousIndex = i;
+      break;
+    }
+  }
+  if (previousIndex < 0) {
+    conv.messages.push(message);
+    return message;
+  }
+  var merged = mergeAssistantContinuation(conv.messages[previousIndex], message);
+  conv.messages[previousIndex] = merged;
+  for (var removeIndex = conv.messages.length - 1; removeIndex > previousIndex; removeIndex--) {
+    var control = conv.messages[removeIndex];
+    if (control && control.role === 'user' && control._isAutoFeed) conv.messages.splice(removeIndex, 1);
+  }
+  return merged;
+}
+
+function reconcileConversationContinuations(conv) {
+  if (!conv || !Array.isArray(conv.messages) || conv._streaming) return false;
+  var changed = false;
+  for (var i = 0; i < conv.messages.length - 2;) {
+    var previous = conv.messages[i];
+    var control = conv.messages[i + 1];
+    var next = conv.messages[i + 2];
+    if (previous && previous.role === 'assistant' && control && control.role === 'user'
+      && control._isAutoFeed && next && next.role === 'assistant') {
+      conv.messages.splice(i, 3, mergeAssistantContinuation(previous, next));
+      changed = true;
+      if (i > 0) i--;
+      continue;
+    }
+    i++;
+  }
+  return changed;
+}
+
 function _serializeConversationForStorage(conv, opts) {
   opts = opts || {};
   var copy = {};
@@ -847,6 +933,10 @@ function loadConversation(id, opts) {
   _promptHistDraft = '';
   var conv = getConv(id);
   if (!conv) return;
+  if (typeof reconcileConversationContinuations === 'function' && reconcileConversationContinuations(conv)) {
+    purgeConvDom(id);
+    saveConversations();
+  }
 
   // Tree model: opening a chat auto-activates the project that owns it (or
   // deactivates any project for a quick chat). No explicit enter/exit step.
@@ -1416,6 +1506,7 @@ function _buildConversationExport(conv) {
     if (m.agentInfo) entry.agentInfo = m.agentInfo;
     if (m.reasoning) entry.reasoning = m.reasoning;
     if (m.activity) entry.activity = m.activity;
+    if (m.processDurationSeconds != null) entry.processDurationSeconds = m.processDurationSeconds;
     if (m.widgets) entry.widgets = m.widgets;
     if (m.plan) entry.plan = m.plan;
     if (m.attachments) entry.attachments = m.attachments;

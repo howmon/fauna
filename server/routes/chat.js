@@ -4308,9 +4308,14 @@ export function registerChatRoute(app, {
             } else {
               verificationFailures++;
               if (qaResultSummary.timedOut || verificationFailures >= 3 || noTools || shellEnabled === false) {
-                const error = 'Completion blocked: verification did not pass. Command: ' + verificationCommand + '\n' + result.slice(0, 4000);
-                send({ type: 'error', error });
-                send({ type: 'task_result', status: 'BLOCKED', content: error });
+                const checkOutcome = qaResultSummary.timedOut ? 'timed out' : 'did not pass';
+                const error = noTools
+                  ? 'I could not check the result. Tool use is disabled for this conversation. The work is saved.'
+                  : shellEnabled === false
+                    ? 'I could not check the result. Shell access is disabled for this conversation. The work is saved.'
+                    : 'I could not finish checking the result because `' + verificationCommand + '` ' + checkOutcome + '. The work is saved; details are in the activity log.';
+                send({ type: 'error', code: 'verification_failed', error });
+                send({ type: 'task_result', status: 'BLOCKED', content: error, verification: qaResultSummary });
                 send({ type: 'done', finish_reason: 'verification_failed', verification: qaResultSummary });
                 continueLoop = false;
               } else {

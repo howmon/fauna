@@ -5,9 +5,10 @@ import vm from 'node:vm';
 
 describe('chat plan continuation UI contract', () => {
   const source = fs.readFileSync(path.join(process.cwd(), 'public/js/chat.js'), 'utf8');
+  const conversationsSource = fs.readFileSync(path.join(process.cwd(), 'public/js/conversations.js'), 'utf8');
 
   it('inherits the latest persisted plan for chained streams', () => {
-    expect(source).toContain('var _isChainContinuation = !!conv._chainMode;');
+    expect(source).toContain("var _isChainContinuation = conv._chainMode === 'replace';");
     expect(source).toContain("message.role === 'assistant' && message.plan && Array.isArray(message.plan.items)");
     expect(source).toContain('var _currentPlan = _latestPlannedMessage ? _latestPlannedMessage.plan : null;');
   });
@@ -16,6 +17,46 @@ describe('chat plan continuation UI contract', () => {
     expect(source).toContain('var _planStillIncompleteAtLimit');
     expect(source).toContain('the automatic continuation limit was reached while the plan still has incomplete steps');
     expect(source).toContain('conv._depthLimitNotified = true;');
+  });
+
+  it('reconciles automatic continuations into one canonical assistant turn', () => {
+    const context = {};
+    const start = conversationsSource.indexOf('function _canonicalAssistantContent');
+    const end = conversationsSource.indexOf('function _serializeConversationForStorage', start);
+    vm.runInNewContext(conversationsSource.slice(start, end), context);
+    const conv = { messages: [
+      { role: 'user', content: 'Implement it', turnId: 'turn-1' },
+      { role: 'assistant', turnId: 'turn-1', processDurationSeconds: 2, activity: [{ callId: 'a', label: 'Edit' }], content: '```reasoning-summary\n- Start\n```\n\nFirst progress.\n\n```artifact-ref:code:/tmp/a.js\n```' },
+      { role: 'user', content: '[System: continue]', _isAutoFeed: true, turnId: 'turn-1' },
+      { role: 'assistant', turnId: 'turn-1', processDurationSeconds: 3, activity: [{ callId: 'a', label: 'Edit' }, { callId: 'b', label: 'Test' }], content: '```reasoning-summary\n- Finish\n```\n\nLatest result.\n\nThe user now asks:\n\ninternal prompt text' },
+    ] };
+    expect(context.reconcileConversationContinuations(conv)).toBe(true);
+    expect(conv.messages).toHaveLength(2);
+    expect(conv.messages[1].content).toBe('Latest result.\n\n```artifact-ref:code:/tmp/a.js\n```');
+    expect(conv.messages[1].activity.map(entry => entry.callId)).toEqual(['a', 'b']);
+    expect(conv.messages[1].processDurationSeconds).toBe(5);
+    expect(conv.messages[1].turnId).toBe('turn-1');
+  });
+
+  it('does not collapse browser evidence as a retry continuation', () => {
+    const context = {};
+    const start = conversationsSource.indexOf('function _canonicalAssistantContent');
+    const end = conversationsSource.indexOf('function _serializeConversationForStorage', start);
+    vm.runInNewContext(conversationsSource.slice(start, end), context);
+    const conv = { messages: [
+      { role: 'assistant', content: 'Inspect the page.' },
+      { role: 'user', content: 'Browser snapshot evidence', _isBrowserFeed: true },
+      { role: 'assistant', content: 'The page contains the expected result.' },
+    ] };
+    expect(context.reconcileConversationContinuations(conv)).toBe(false);
+    expect(conv.messages).toHaveLength(3);
+  });
+
+  it('assigns stable turn ids and upserts chained assistant responses', () => {
+    expect(source).toContain('conv._activeTurnId = userMsg.turnId;');
+    expect(source).toContain('turnId: conv._activeTurnId || null');
+    expect(source).toContain('commitAssistantConversationTurn(conv, aiMsg, _isChainContinuation)');
+    expect(source).toContain('buffer = _canonicalAssistantContent(buffer);');
   });
 
   it('carries summaries through repeated compaction and preserves messages arriving in flight', async () => {

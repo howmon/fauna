@@ -33,6 +33,14 @@ function openMarkdownFileLink(event) {
 document.addEventListener('click', openMarkdownFileLink);
 document.addEventListener('auxclick', openMarkdownFileLink);
 
+function showMarkdownFileContextMenu(event) {
+  var link = event.target.closest && event.target.closest('a[data-local-file-path]');
+  if (!link || !window.faunaApp || typeof window.faunaApp.showFileContextMenu !== 'function') return;
+  event.preventDefault();
+  window.faunaApp.showFileContextMenu(link.getAttribute('data-local-file-path'));
+}
+document.addEventListener('contextmenu', showMarkdownFileContextMenu);
+
 function releaseMarkdownResources(root) {
   function release(kind, id) {
     if (kind === 'code-id' && typeof _codePreviewRegistry !== 'undefined') delete _codePreviewRegistry[id];

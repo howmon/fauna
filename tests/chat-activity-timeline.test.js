@@ -30,7 +30,7 @@ describe('assistant activity timeline', () => {
 
   it('persists output previews and rehydrates them before historical prose', () => {
     expect(chatSource).toContain('if (_activityEntries.length) aiMsg.activity');
-    expect(conversationsSource).toContain('m.activity || null');
+    expect(conversationsSource).toContain('message.activity || null');
     expect(conversationsSource).toContain('if (m.activity) entry.activity = m.activity;');
     expect(uiSource).toContain('el.insertBefore(activityPanel, body)');
     expect(uiSource).toContain("itemDetail || 'Completed without preview output.'");
@@ -107,7 +107,7 @@ describe('assistant activity timeline', () => {
     expect(chatSource).toContain('var doneReasoning = (_reasoning && _reasoning.durationSeconds != null)');
     expect(chatSource).toContain('aiMsg.processDurationSeconds = _processDurationSeconds');
     expect(chatSource).toContain("' · ' + _formatElapsed(elapsedSeconds * 1000)");
-    expect(conversationsSource).toContain('m.processDurationSeconds');
+    expect(conversationsSource).toContain('entry.processDurationSeconds = m.processDurationSeconds');
     expect(uiSource).toContain('formatActivityElapsedSeconds(processDurationSeconds)');
     expect(uiSource).toContain('+ processDurationMeta +');
     expect(formatterContext.formatActivityElapsedSeconds(65)).toBe('1m 5s');

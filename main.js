@@ -1525,6 +1525,23 @@ ipcMain.on('browser:open-external', (_event, url) => {
   if (url && /^https?:\/\//i.test(url)) shell.openExternal(url);
 });
 
+ipcMain.handle('file:show-context-menu', (event, filePath) => {
+  if (typeof filePath !== 'string' || filePath.length > 32768 || filePath.includes('\0') || !path.isAbsolute(filePath)) {
+    return false;
+  }
+  const resolvedPath = path.normalize(filePath);
+  if (!fs.existsSync(resolvedPath)) return false;
+  const window = BrowserWindow.fromWebContents(event.sender);
+  const menu = Menu.buildFromTemplate([
+    { label: 'Open', click: () => { void shell.openPath(resolvedPath); } },
+    { label: IS_MAC ? 'Show in Finder' : 'Show in Folder', click: () => shell.showItemInFolder(resolvedPath) },
+    { type: 'separator' },
+    { label: 'Copy Path', click: () => clipboard.writeText(resolvedPath) },
+  ]);
+  menu.popup({ window: window || undefined });
+  return true;
+});
+
 // Renderer-driven request to open another window (multi-window support).
 ipcMain.on('fauna:open-window', (_event, payload) => {
   const { convId, projectId, blank } = payload || {};

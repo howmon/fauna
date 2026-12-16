@@ -762,11 +762,19 @@ async function sendDirectMessage(content, opts) {
 
   var isCurrentConv = (targetId === state.currentId);
   var isChainFeed = !!(opts.isAutoFeed || opts.isBrowserFeed);
+  var isReplaceContinuation = !!(opts.isAutoFeed || opts.fromAutoFeed);
 
   var displayText = typeof content === 'string' ? content
     : (content.find(function(c){ return c.type === 'text'; }) || {}).text || '';
 
-  var userMsg = { role: 'user', content: content, timestamp: Date.now() };
+  var previousTurn = (conv.messages || []).slice().reverse().find(function(message) {
+    return message && message.role === 'assistant' && message.turnId;
+  });
+  var chainTurnId = isReplaceContinuation
+    ? (conv._activeTurnId || (previousTurn && previousTurn.turnId) || ('turn-' + Date.now() + '-' + Math.random().toString(36).slice(2, 9)))
+    : ('turn-' + Date.now() + '-' + Math.random().toString(36).slice(2, 9));
+  conv._activeTurnId = chainTurnId;
+  var userMsg = { role: 'user', content: content, timestamp: Date.now(), turnId: chainTurnId };
   if (opts.isBrowserFeed) userMsg._isBrowserFeed = true;
   if (opts.isAutoFeed || opts.fromAutoFeed) userMsg._isAutoFeed = true;
   if (opts.isWriteFileFeed) userMsg._isWriteFileFeed = true;
@@ -784,7 +792,7 @@ async function sendDirectMessage(content, opts) {
   conv.messages.push(userMsg);
 
   // Mark chain mode so streamResponse can merge the next AI bubble
-  if (isChainFeed) conv._chainMode = true;
+  if (isChainFeed) conv._chainMode = isReplaceContinuation ? 'replace' : 'append';
   if (opts.suppressShellAutoRun) conv._suppressShellAutoRunOnce = true;
 
   if (isCurrentConv) {
@@ -1007,6 +1015,8 @@ async function sendMessage(opts) {
     userMsg._modelPolicy = conv._pendingModelPolicy;
     delete conv._pendingModelPolicy;
   }
+  userMsg.turnId = 'turn-' + Date.now() + '-' + Math.random().toString(36).slice(2, 9);
+  conv._activeTurnId = userMsg.turnId;
   conv.messages.push(userMsg);
 
   bumpConvToTop(conv.id);
@@ -1340,7 +1350,13 @@ async function streamResponse(conv) {
   var _streamArtifacts = [];
   // Chained turns inherit the latest persisted plan even when the server
   // suppresses an unchanged plan_update event.
-  var _isChainContinuation = !!conv._chainMode;
+  var _isChainContinuation = conv._chainMode === 'replace';
+  var _chainPreviousMessage = _isChainContinuation
+    ? (conv.messages || []).slice().reverse().find(function(message) {
+        return message && message.role === 'assistant'
+          && (!conv._activeTurnId || !message.turnId || message.turnId === conv._activeTurnId);
+      })
+    : null;
   var _latestPlannedMessage = _isChainContinuation
     ? (conv.messages || []).slice().reverse().find(function(message) {
         return message && message.role === 'assistant' && message.plan && Array.isArray(message.plan.items);
@@ -1385,6 +1401,11 @@ async function streamResponse(conv) {
   // Chain-merge: if this is a continuation from auto-feed, visually merge with previous AI message
   if (conv._chainMode) {
     msgEl.classList.add('chain-msg');
+    if (_chainPreviousMessage) {
+      Array.from(getConvInner(convId).children).forEach(function(existing) {
+        if (existing._conversationMessage === _chainPreviousMessage) existing.remove();
+      });
+    }
     conv._chainMode = false;
   }
   getConvInner(convId).appendChild(msgEl);
@@ -2123,7 +2144,7 @@ async function streamResponse(conv) {
           }
 
           if (evt.type === 'content')   { _clearToolStatuses(); buffer += evt.content; _syncPublicReasoningSummary(); if (_hasVisibleAssistantStreamContent()) _finalizeReasoningPhase(); tokenCount++; if (tokenCount === 1) dbg('first token received', 'ok'); if (tokenCount % 25 === 0) dbg('stream chunk: tokens=' + tokenCount + ' buffer=' + buffer.length + 'ch elapsed=' + (Date.now() - _streamStartedAt) + 'ms lastChunk=' + (evt.content || '').length + 'ch', 'info'); if (typeof processDesignStreamChunk === 'function') processDesignStreamChunk(evt.content, buffer); scheduleRender(); }
-          if (evt.type === 'error')     { _stopReasoningTicker(); _clearToolStatuses(); dbg('SSE error: ' + evt.error, 'err'); buffer += '\n\nError: ' + evt.error; scheduleRender(); }
+          if (evt.type === 'error')     { _stopReasoningTicker(); _clearToolStatuses(); dbg('SSE error: ' + evt.error, 'err'); buffer += '\n\n' + (evt.code === 'verification_failed' ? '> **Check incomplete:** ' : 'Error: ') + evt.error; scheduleRender(); }
           if (evt.type === 'notice')    { dbg('notice: ' + (evt.message || ''), 'warn'); _showInlineNotice(evt.message || '', evt.action); }
           if (evt.type === 'reasoning') {
             if (!_reasoning) _reasoning = { startedAt: Date.now() };
@@ -2500,7 +2521,7 @@ async function streamResponse(conv) {
               lastRunEventId = Math.max(lastRunEventId, Number(envelope.id) || 0);
               var recoveredEvent = envelope.data || {};
               if (recoveredEvent.type === 'content') buffer += recoveredEvent.content || '';
-              if (recoveredEvent.type === 'error') buffer += (buffer ? '\n\n' : '') + 'Error: ' + (recoveredEvent.error || 'Run failed');
+              if (recoveredEvent.type === 'error') buffer += (buffer ? '\n\n' : '') + (recoveredEvent.code === 'verification_failed' ? '> **Check incomplete:** ' : 'Error: ') + (recoveredEvent.error || 'Run failed');
               if (recoveredEvent.type === 'requires_user_action') conv._waitingForUserAction = recoveredEvent.action || { kind: 'interactive' };
               if (recoveredEvent.type === 'done') recovered = true;
             }
@@ -2569,9 +2590,10 @@ async function streamResponse(conv) {
         buffer += '\n\n```artifact-ref:' + (a.type || 'text') + ':' + a.path + '\n```';
       });
     }
+    buffer = _canonicalAssistantContent(buffer);
 
     // Always save the AI message regardless of which conv is active
-    var aiMsg = { role: 'assistant', content: buffer, timestamp: Date.now() };
+    var aiMsg = { role: 'assistant', content: buffer, timestamp: Date.now(), turnId: conv._activeTurnId || null };
     aiMsg.processDurationSeconds = _processDurationSeconds;
     if (_currentAgentInfo) aiMsg.agentInfo = _currentAgentInfo;
     if (_reasoning) aiMsg.reasoning = {
@@ -2579,11 +2601,11 @@ async function streamResponse(conv) {
       summary: _reasoningSummary || _publicReasoningSummary || undefined,
     };
     if (_activityEntries.length) aiMsg.activity = _activityEntries.map(function(entry) {
-      return { label: entry.label, command: entry.command || '', activity: entry.activity || null, resultSummary: entry.resultSummary || '', output: entry.output || entry.progress || '' };
+      return { callId: entry.callId || '', label: entry.label, command: entry.command || '', activity: entry.activity || null, resultSummary: entry.resultSummary || '', output: entry.output || entry.progress || '' };
     });
     if (_streamWidgets.length) aiMsg.widgets = _streamWidgets;
     if (_currentPlan && _currentPlan.items && _currentPlan.items.length) aiMsg.plan = _currentPlan;
-    conv.messages.push(aiMsg);
+    aiMsg = commitAssistantConversationTurn(conv, aiMsg, _isChainContinuation);
     conv.updatedAt = aiMsg.timestamp;
     conv._streaming = false;
     conv._abortController = null;

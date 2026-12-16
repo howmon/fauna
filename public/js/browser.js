@@ -1579,16 +1579,8 @@ async function _verifyBrowserJourney(action) {
       if (!step || !/^(?:click|type|assert)$/.test(step.action) || !step.selector) throw new Error('Invalid journey step');
       if (step.action !== 'assert') interacted = true;
       else {
-        var type = { count: 'number', text: 'string', value: 'string', visible: 'boolean',
-          style: 'string', attribute: 'string', rect: 'number' }[step.property];
+        var type = { count: 'number', text: 'string', value: 'string', visible: 'boolean' }[step.property];
         if (!type || typeof step.expected !== type) throw new Error('Assertion requires a typed expected DOM property');
-        if (type === 'number' && !Number.isFinite(step.expected)) throw new Error('Expected measurement must be finite');
-        if (/^(?:style|attribute)$/.test(step.property) && !/^(?:--)?[a-zA-Z_][\w:-]*$/.test(step.name || '')) {
-          throw new Error('Style/attribute assertions require a valid property name');
-        }
-        if (step.property === 'rect' && !/^(?:width|height|x|y|top|right|bottom|left)$/.test(step.name || '')) {
-          throw new Error('Rect assertions require a supported bounding rectangle measurement');
-        }
         if (interacted) hasOutcome = true;
       }
     });
@@ -1626,15 +1618,10 @@ async function _verifyBrowserJourney(action) {
             ';var els=Array.from(document.querySelectorAll(s));var el=els[0];return {' +
             'count:els.length,text:el?(el.innerText||el.textContent||"").trim():null,' +
             'value:el&&"value" in el?el.value:null,visible:!!(el&&el.getClientRects().length&&' +
-            'getComputedStyle(el).visibility!=="hidden"),' +
-            'style:el&&' + JSON.stringify(step.property) + '==="style"?getComputedStyle(el).getPropertyValue(' + JSON.stringify(step.name || '') + ').trim():null,' +
-            'attribute:el&&' + JSON.stringify(step.property) + '==="attribute"?el.getAttribute(' + JSON.stringify(step.name || '') + '):null,' +
-            'rect:el&&' + JSON.stringify(step.property) + '==="rect"?el.getBoundingClientRect()[' + JSON.stringify(step.name || '') + ']:null};})()');
+            'getComputedStyle(el).visibility!=="hidden")};})()');
           var actual = dom[step.property];
           check = { selector: step.selector, property: step.property, expected: step.expected,
-            actual: actual, ok: step.property === 'rect'
-              ? Number.isFinite(actual) && Math.abs(actual - step.expected) <= 0.5 : actual === step.expected };
-          if (step.name) check.name = step.name;
+            actual: actual, ok: actual === step.expected };
           if (check.ok) break;
           await new Promise(function(r) { setTimeout(r, 100); });
         } while (Date.now() < deadline);
