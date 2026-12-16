@@ -3,6 +3,12 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { executeSelfTool, isSelfTool, SELF_TOOL_DEFS } from '../self-tools.js';
+
+it('describes substeps as milestone updates rather than per-action narration', () => {
+  const substep = SELF_TOOL_DEFS.find(tool => tool.function.name === 'fauna_substep');
+  expect(substep.function.description).toContain('milestone changes');
+  expect(substep.function.description).toContain('do not call this before individual reads');
+});
 import { readEvents } from '../lib/run-ledger.js';
 
 // Mock memory-store

@@ -7,6 +7,20 @@ describe('chat plan continuation UI contract', () => {
   const source = fs.readFileSync(path.join(process.cwd(), 'public/js/chat.js'), 'utf8');
   const conversationsSource = fs.readFileSync(path.join(process.cwd(), 'public/js/conversations.js'), 'utf8');
 
+  it('does not authorize unfinished-plan execution from a status question', () => {
+    const context = {};
+    const end = source.indexOf('// Keywords that suggest');
+    vm.runInNewContext(source.slice(0, end), context);
+    expect(context.classifyTurnIntent('where are we?')).toBe('status');
+    expect(context.classifyTurnIntent('what is left?')).toBe('status');
+    expect(context.classifyTurnIntent('continue')).toBe('continue');
+    expect(context.classifyTurnIntent('run the focused tests')).toBe('execute');
+    expect(context.turnAllowsPlanContinuation('status')).toBe(false);
+    expect(context.turnAllowsPlanContinuation('continue')).toBe(true);
+    expect(source).toContain('turnAllowsPlanContinuation(turnIntent) && typeof getUncompletedTodos');
+    expect(source).toContain('turnAllowsPlanContinuation(conv._activeTurnIntent)');
+  });
+
   it('inherits the latest persisted plan for chained streams', () => {
     expect(source).toContain("var _isChainContinuation = conv._chainMode === 'replace';");
     expect(source).toContain("message.role === 'assistant' && message.plan && Array.isArray(message.plan.items)");

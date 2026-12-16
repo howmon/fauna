@@ -1,5 +1,19 @@
 // ── Sending messages ──────────────────────────────────────────────────────
 
+function classifyTurnIntent(text) {
+  var value = String(text || '').trim().toLowerCase();
+  if (!value) return 'answer';
+  if (/^(?:stop|cancel|pause|abort|never mind|nevermind)[.!?\s]*$/i.test(value)) return 'cancel';
+  if (/^(?:continue|resume|proceed|keep going|go on|finish it|carry on)[.!?\s]*$/i.test(value)) return 'continue';
+  if (/^(?:where are we|what(?:'s| is) the (?:status|progress)|status(?: update)?|progress(?: update)?|what remains|what(?:'s| is) left|how far (?:are we|did you get)|give me (?:a )?(?:status|progress) update|update me)(?:\?|\.|!|\s)*$/i.test(value)) return 'status';
+  if (/\b(?:implement|fix|repair|update|change|modify|edit|write|create|add|remove|delete|refactor|migrate|install|build|run|test|verify|deploy|publish|generate|produce|execute|apply|investigate|debug)\b/i.test(value)) return 'execute';
+  return 'answer';
+}
+
+function turnAllowsPlanContinuation(intent) {
+  return intent === 'execute' || intent === 'continue';
+}
+
 // Keywords that suggest the user wants system/file actions performed
 var SYSTEM_TASK_PATTERNS = [
   /\bdesktop\b/i, /\barrange\s+(my\s+)?files/i, /clean\s*up\s+(my\s+)?(desktop|files|folder)/i,
@@ -774,7 +788,8 @@ async function sendDirectMessage(content, opts) {
     ? (conv._activeTurnId || (previousTurn && previousTurn.turnId) || ('turn-' + Date.now() + '-' + Math.random().toString(36).slice(2, 9)))
     : ('turn-' + Date.now() + '-' + Math.random().toString(36).slice(2, 9));
   conv._activeTurnId = chainTurnId;
-  var userMsg = { role: 'user', content: content, timestamp: Date.now(), turnId: chainTurnId };
+  var chainIntent = conv._activeTurnIntent || 'execute';
+  var userMsg = { role: 'user', content: content, timestamp: Date.now(), turnId: chainTurnId, turnIntent: chainIntent };
   if (opts.isBrowserFeed) userMsg._isBrowserFeed = true;
   if (opts.isAutoFeed || opts.fromAutoFeed) userMsg._isAutoFeed = true;
   if (opts.isWriteFileFeed) userMsg._isWriteFileFeed = true;
@@ -908,6 +923,9 @@ async function sendMessage(opts) {
   }
   hideAgentAutocomplete();
 
+  var turnIntent = classifyTurnIntent(text);
+  conv._activeTurnIntent = turnIntent;
+
   // ── Slash command interception (smart features) ─────────────────────────
   if (typeof handleSlashCommand === 'function' && handleSlashCommand(text)) {
     input.value = '';
@@ -968,7 +986,7 @@ async function sendMessage(opts) {
   var apiContent = sysContext ? content + sysContext : content;
 
   // Inject uncompleted todos so the AI can continue where it left off
-  if (typeof getUncompletedTodos === 'function') {
+  if (turnAllowsPlanContinuation(turnIntent) && typeof getUncompletedTodos === 'function') {
     var _pendingTodos = getUncompletedTodos();
     if (_pendingTodos.length) {
       apiContent += '\n\n[Remaining todos from the active plan:\n' +
@@ -983,6 +1001,7 @@ async function sendMessage(opts) {
   var userMsg = {
     role: 'user',
     content: apiContent,
+    turnIntent: turnIntent,
     _displayText: displayContent,
     images: pendingImages.length ? pendingImages : undefined,
     attachments: state.pendingAttachments.map(function(a) {
@@ -2817,6 +2836,7 @@ async function streamResponse(conv) {
             && !conv._waitingForUserAction
             && !writeFailed
             && _depth < _MAX_PLAN_CHAIN
+            && turnAllowsPlanContinuation(conv._activeTurnIntent)
             && (_remaining.length > 0 || _stalled);
           if (_shouldContinue) {
             dbg('plan auto-continue: remaining=' + _remaining.length + ' stalled=' + _stalled + ' depth=' + _depth, 'info');

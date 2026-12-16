@@ -45,6 +45,22 @@ describe('chat.js result-guarantee guards', () => {
     expect(chatSource).toMatch(/let\s+declaredWorkNudgeFired\s*=\s*false/);
   });
 
+  it('requires host admission for substantive tools and explicit approval after exhaustion', () => {
+    expect(chatSource).toContain('sessionActionLimiter.reserve(actionSessionId)');
+    expect(chatSource).toContain("kind: 'orchestration-limit'");
+    expect(chatSource).toContain('[Fauna orchestration approval: more]');
+    expect(chatSource).toContain('[Fauna orchestration approval: session]');
+    expect(chatSource).toContain('Do not retry until the user responds.');
+  });
+
+  it('reuses successful manual validation at the current workspace revision', () => {
+    expect(chatSource).toContain('Same validation already passed for the current workspace revision.');
+    expect(chatSource).toContain('reusableValidation?.revision === verificationRevision');
+    expect(chatSource.indexOf('if (toolCallsSeen.has(callKey)')).toBeLessThan(
+      chatSource.indexOf('const admission = sessionActionLimiter.reserve(actionSessionId)'),
+    );
+  });
+
   it('forces a real mutation when the model says it will build/write an artifact but never mutates', () => {
     expect(chatSource).toContain('declaredWorkNudgeFired = true;');
     expect(chatSource).toContain('declared-work-without-mutation detected');

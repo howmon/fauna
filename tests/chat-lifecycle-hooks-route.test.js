@@ -3,7 +3,7 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { registerChatRoute, isInlineMediaRequest } from '../server/routes/chat.js';
+import { buildStatusProcessContext, isStatusOnlyTurn, registerChatRoute, isInlineMediaRequest } from '../server/routes/chat.js';
 import { createRunStore } from '../server/lib/run-store.js';
 import { createConversationStore } from '../server/lib/conversation-store.js';
 import * as shellRunner from '../server/lib/shell-runner.js';
@@ -16,6 +16,26 @@ import { FAUNA_CORE_GUIDELINES, FAUNA_FRONTEND_QUALITY } from '../server/prompts
 import { buildTaskRequirements } from '../server/lib/task-requirements.js';
 
 const llm = vi.hoisted(() => ({ create: vi.fn(), supportsTools: false, providerId: 'test' }));
+
+describe('status-only truth grounding', () => {
+  it('recognizes persisted intent and plain status questions', () => {
+    expect(isStatusOnlyTurn([{ role: 'user', content: 'continue', turnIntent: 'status' }])).toBe(true);
+    expect(isStatusOnlyTurn([{ role: 'user', content: 'where are we?\n\n[Current date and time: Tuesday]' }])).toBe(true);
+    expect(isStatusOnlyTurn([{ role: 'user', content: 'continue', turnIntent: 'continue' }])).toBe(false);
+  });
+
+  it('distinguishes pending work from a verified active command', () => {
+    const idle = buildStatusProcessContext({ items: [] }, { conversationId: 'conv-1' });
+    expect(idle).toContain('No host-tracked command or test is currently running');
+    expect(idle).toContain('pending, incomplete, or unverified work is NOT in progress');
+
+    const active = buildStatusProcessContext({ items: [{
+      conversationId: 'conv-1', projectId: 'project-1', status: 'running', command: 'bun test',
+    }] }, { conversationId: 'conv-1' });
+    expect(active).toContain('running: bun test');
+    expect(active).not.toContain('NOT in progress');
+  });
+});
 
 vi.mock('../server/llm/registry.js', () => ({
   getLLMClient: vi.fn(() => ({
@@ -145,6 +165,23 @@ describe('POST /api/chat lifecycle hooks', () => {
   afterEach(() => {
     vi.restoreAllMocks();
     fs.rmSync(workspaceRoot, { recursive: true, force: true });
+  });
+
+  it('grounds status answers in host state and disables execution tools', async () => {
+    llm.supportsTools = true;
+    mockTextStream('No command is running. Browser verification remains pending and has not started.');
+
+    await app.invoke('POST', '/api/chat', { body: {
+      conversationId: 'status-truth-conversation',
+      projectId: 'status-truth-project',
+      messages: [{ role: 'user', content: 'where are we?', turnIntent: 'status' }],
+    } });
+
+    const request = llm.create.mock.calls[0][0];
+    expect(request.tools).toBeUndefined();
+    expect(request.tool_choice).toBeUndefined();
+    expect(JSON.stringify(request.messages)).toContain('No host-tracked command or test is currently running');
+    expect(JSON.stringify(request.messages)).toContain('pending, incomplete, or unverified work is NOT in progress');
   });
 
   it('persists tool observations without a plan and restores the checkpoint only for the matching task after restart', async () => {

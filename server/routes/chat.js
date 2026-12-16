@@ -38,6 +38,7 @@ import { isUserRequest } from '../lib/message-provenance.js';
 import { buildRunCheckpoint, formatRunCheckpoint } from '../lib/run-checkpoint.js';
 import { stashOutput } from '../lib/tool-output-cache.js';
 import { runShell, formatShellResultForLLM, isUnboundedRecursiveSearch, annotateRegistryBlock } from '../lib/shell-runner.js';
+import { createManagedShellProfile } from '../lib/managed-shell-profile.js';
 import { runHooks } from '../lib/hooks-runtime.js';
 import { createTaskCoverage, hasUserFileDeferral } from '../lib/task-coverage.js';
 import {
@@ -92,6 +93,53 @@ import { buildTaskRequirements, TASK_FIDELITY_RULES } from '../lib/task-requirem
 import { executionRecoveryHint } from '../lib/execution-recovery.js';
 import { isUiChange, passedBrowserVerification } from '../../lib/browser-verification.js';
 import { browserWebEvidence } from '../../lib/web-evidence.js';
+import { SessionActionLimiter, formatActionLimit } from '../lib/session-action-limiter.js';
+import { ActionResultCache } from '../lib/action-result-cache.js';
+import { testRunRegistry } from '../lib/test-run-registry.js';
+
+const ACTION_BUDGET_EXEMPT_TOOLS = new Set(['fauna_plan', 'fauna_substep']);
+const CROSS_TURN_CACHEABLE_TOOLS = new Set([
+  'fauna_read_file', 'fauna_grep', 'fauna_file_search', 'fauna_workspace_search',
+  'fauna_semantic_search', 'fauna_workspace_context', 'fauna_symbols',
+  'fauna_diagnostics', 'fauna_language_diagnostics', 'fauna_get_agent_instructions',
+  'fauna_list_skills', 'fauna_get_skill',
+]);
+
+export function isStatusOnlyTurn(messages = []) {
+  const latest = [...messages].reverse().find(message => message?.role === 'user');
+  if (!latest) return false;
+  if (latest.turnIntent === 'status') return true;
+  const visible = String(latest._displayText || latest.content || '')
+    .replace(/\n\n\[Current date and time:[\s\S]*?\]\s*$/u, '')
+    .trim();
+  return /^(?:where are we|what(?:'s| is) the (?:status|progress)|status(?: update)?|progress(?: update)?|what remains|what(?:'s| is) left|how far (?:are we|did you get)|give me (?:a )?(?:status|progress) update|update me)(?:\?|\.|!|\s)*$/i.test(visible);
+}
+
+export function buildStatusProcessContext(snapshot, { conversationId, projectId } = {}) {
+  const items = Array.isArray(snapshot?.items) ? snapshot.items : [];
+  const relevant = items.filter(item =>
+    (conversationId && item.conversationId === conversationId)
+    || (projectId && item.projectId === projectId));
+  const active = relevant.filter(item => item.status === 'running' || item.status === 'stopping');
+  const recent = relevant.filter(item => !active.includes(item)).slice(0, 5);
+  const lines = [
+    '## Authoritative status snapshot',
+    'This is a status-only turn. Answer the question without calling tools or resuming the plan.',
+  ];
+  if (active.length) {
+    lines.push('Host-tracked commands currently active for this conversation/project:');
+    for (const item of active) lines.push(`- ${item.status}: ${item.command}`);
+  } else {
+    lines.push('No host-tracked command or test is currently running for this conversation/project.');
+    lines.push('Planned, pending, incomplete, or unverified work is NOT in progress. Never describe it as running or say you will check its result later.');
+  }
+  if (recent.length) {
+    lines.push('Most recent completed host-tracked commands:');
+    for (const item of recent) lines.push(`- ${item.status}${item.exitCode === null ? '' : ` (exit ${item.exitCode})`}: ${item.command}`);
+  }
+  lines.push('Report only states supported by this snapshot and recorded conversation evidence. Clearly label remaining work as pending or not run.');
+  return lines.join('\n');
+}
 
 export function isInlineMediaRequest(text) {
   const request = String(text || '').trim();
@@ -677,7 +725,18 @@ export function registerChatRoute(app, {
   resolveTelegramManagement = () => null,
   resolveTelegramBrowser = () => false,
   resolveTelegramConversationPermissions = () => null,
+  actionLimiter = null,
 }) {
+  const sessionActionLimiter = actionLimiter || new SessionActionLimiter({
+    maxActions: Math.max(10, Number(process.env.FAUNA_SESSION_ACTION_LIMIT) || 60),
+  });
+  const actionResultCache = new ActionResultCache();
+  const managedShellProfile = createManagedShellProfile({
+    augmentedPath,
+    extraEnv: npmEnv,
+    homeDir: userHome || os.homedir(),
+    isWin,
+  });
   // ── File-edit undo ledger ─────────────────────────────────────────────
   // Stores old file contents from the most recent AI turn per conversation
   // so the client can offer Keep / Undo / View all edits.
@@ -885,6 +944,35 @@ export function registerChatRoute(app, {
         toolLimits: bodyToolLimits = null,
         toolPolicy: bodyToolPolicy = null,
         selectedFigmaFileKeys = [], runId: requestedRunId = null } = req.body;
+    const actionSessionId = String(req.body?.conversationId || requestedRunId || crypto.randomUUID());
+    const statusOnlyTurn = isStatusOnlyTurn(messages);
+    const efficiencyStartedAt = Date.now();
+    const efficiency = {
+      substantiveActions: 0,
+      exactCacheHits: 0,
+      crossTurnCacheHits: 0,
+      validationReuses: 0,
+      progressEvents: 0,
+      approvals: 0,
+      toolOutputChars: 0,
+      modelRounds: 0,
+    };
+    const efficiencySnapshot = () => ({
+      ...efficiency,
+      estimatedToolOutputTokens: Math.ceil(efficiency.toolOutputChars / 4),
+      elapsedMs: Date.now() - efficiencyStartedAt,
+    });
+    const approvalText = (() => {
+      const latest = [...messages].reverse().find(message => message?.role === 'user');
+      return typeof latest?.content === 'string' ? latest.content : '';
+    })();
+    if (/\[Fauna orchestration approval: more\]/i.test(approvalText)) {
+      efficiency.approvals++;
+      sessionActionLimiter.allowMore(actionSessionId);
+    } else if (/\[Fauna orchestration approval: session\]/i.test(approvalText)) {
+      efficiency.approvals++;
+      sessionActionLimiter.allowUnlimited(actionSessionId);
+    }
     const isCLI = clientContext === 'cli';
     const telegramManagement = resolveTelegramManagement(req);
     const telegramBrowserAllowed = resolveTelegramBrowser(req) === true;
@@ -951,6 +1039,18 @@ export function registerChatRoute(app, {
       ? effectiveQa.command.trim()
       : '';
     const verificationProjectRoot = _projectRecord?.rootPath || taskCwd || workspaceRoot;
+    const actionCacheScope = projectId || `workspace:${path.resolve(verificationProjectRoot)}`;
+    let statusProcessContext = '';
+    if (statusOnlyTurn) {
+      try {
+        statusProcessContext = buildStatusProcessContext(await testRunRegistry.list(), {
+          conversationId: actionSessionId,
+          projectId,
+        });
+      } catch (error) {
+        statusProcessContext = '## Authoritative status snapshot\nThis is a status-only turn. The host process registry is unavailable, so do not claim that any command, test, or browser verification is running. Report only completed and pending work from recorded evidence.';
+      }
+    }
     let verificationCwd = verificationProjectRoot;
     const changedVerificationFiles = new Set();
     let verificationRevision = 0;
@@ -1621,6 +1721,7 @@ export function registerChatRoute(app, {
         factsCtx,
         (!isolateContext && effectiveContextSummary) ? `\n## Task Context (auto-summarized from earlier conversation)\n${effectiveContextSummary}` : '',
         activePlanCtx,
+        statusProcessContext,
         shellExecReminder,
         figmaFilesCtx,
         customMcpCtx,
@@ -2231,6 +2332,17 @@ export function registerChatRoute(app, {
           const shellWorkDir = effectiveCwd || os.homedir();
           const launchProjectDir = commandWorkingDirectory(command, shellWorkDir);
           const validationKeys = validationCommandKeys(command, launchProjectDir);
+          const reusableValidation = validationKeys.length === 1
+            ? successfulValidations.get(validationKeys[0])
+            : null;
+          if (reusableValidation?.revision === verificationRevision) {
+            efficiency.validationReuses++;
+            const reused = { ...reusableValidation.result, reused: true,
+              note: 'Same validation already passed for the current workspace revision.' };
+            return structured
+              ? scrubSecrets(JSON.stringify(reused)).text
+              : formatShellResultForLLM(reused);
+          }
           if (validationKeys.some(key => timedOutValidations.get(key) === verificationRevision)) {
             return JSON.stringify({
               ok: false, code: 'VALIDATION_TIMEOUT_RETRY_BLOCKED', timedOut: true,
@@ -2270,17 +2382,10 @@ export function registerChatRoute(app, {
                 cwd: launchProjectDir,
               });
             }
-            const env = {
-              ...process.env,
-              ...(augmentedPath ? { PATH: augmentedPath } : {}),
-              HOME: os.homedir(),
-              USER: os.userInfo().username,
-              ...(isWin ? {} : { SHELL: '/bin/zsh', TERM: 'xterm-256color' }),
-            };
             const child = _spawnDetached(
               shellBin,
               isWin ? ['-Command', command] : ['-c', command],
-              { cwd: shellWorkDir, env, stdio: ['pipe', 'pipe', 'pipe'] },
+              { cwd: shellWorkDir, env: managedShellProfile.env, stdio: ['pipe', 'pipe', 'pipe'] },
             );
             let devServerId = null;
             try { devServerId = registerDevServer(child, { command, cwd: launchProjectDir }); } catch (_) {}
@@ -2318,8 +2423,10 @@ export function registerChatRoute(app, {
               cwd: effectiveCwd,
               shellBin,
               isWin,
-              augmentedPath: [augmentedPath || process.env.PATH, path.join(os.homedir(), '.bun', 'bin')].filter(Boolean).join(path.delimiter),
-              env: reason === 'task completion verification' ? { ...npmEnv, CI: '1' } : npmEnv,
+              augmentedPath: managedShellProfile.env.PATH,
+              env: reason === 'task completion verification'
+                ? managedShellProfile.verificationEnv
+                : managedShellProfile.env,
               timeoutMs: typeof timeoutMs === 'number' ? Math.min(timeoutMs, 600000) : undefined,
               maxOutputChars: typeof maxOutputBytes === 'number' && maxOutputBytes > 0
                 ? Math.min(maxOutputBytes, 500_000)
@@ -3271,6 +3378,10 @@ export function registerChatRoute(app, {
           delete params.tools;
           delete params.tool_choice;
         }
+        if (statusOnlyTurn) {
+          delete params.tools;
+          delete params.tool_choice;
+        }
         // Widget-claim verifier: if a prior iteration detected the model
         // promising a widget without calling `fauna_emit_widget`, force the
         // next response to invoke that tool. Consumed once.
@@ -3485,6 +3596,7 @@ export function registerChatRoute(app, {
           turnUsage.billedPrompt += ip;
           turnUsage.billedTotal  += it;
           turnUsage.iterations  += 1;
+          efficiency.modelRounds++;
           emitTokenUsage();
         }
 
@@ -3828,6 +3940,7 @@ export function registerChatRoute(app, {
                   toolContent = JSON.stringify({ ok: false, error: 'tool result not serializable: ' + serErr.message });
                 }
               }
+              efficiency.toolOutputChars += toolContent.length;
               const requiredAction = originalAction;
               if (requiredAction && !requiresUserActionThisTurn) {
                 const pause = durableRunId && runStore
@@ -3844,6 +3957,9 @@ export function registerChatRoute(app, {
                 if (hint) toolContent += '\n\n[Fauna recovery guidance: ' + hint + ']';
               } else {
                 toolCallsSeen.set(callKey, toolContent);
+                if (CROSS_TURN_CACHEABLE_TOOLS.has(toolName)) {
+                  actionResultCache.set(actionCacheScope, toolName, args, toolContent);
+                }
               }
               if (toolName === 'fauna_plan' && !toolFailed) {
                 const planResult = JSON.parse(originalToolContent);
@@ -3913,6 +4029,12 @@ export function registerChatRoute(app, {
                   runtimeVerificationUsed = false;
                 }
                 if (_isRuntimeVerificationTool(toolName, args)) runtimeVerificationUsed = true;
+              }
+              if (!toolFailed && (MUTATING_TOOLS.has(toolName)
+                || (toolName === 'fauna_shell_exec' && !_isReadOnlyShellCommand(args?.command))
+                || _isMutatingBrowserAction(toolName, args)
+                || (toolName === 'fauna_manage' && isTelegramManagementMutation(args.action)))) {
+                actionResultCache.invalidate(actionCacheScope, toolName);
               }
               if (toolName === 'fauna_browser' && args?.action === 'verify') {
                 try { browserVerification = JSON.parse(originalToolContent); }
@@ -4024,6 +4146,7 @@ export function registerChatRoute(app, {
           for (const tc of calls) {
             if (upstreamAbort.signal.aborted) break;
             const toolName = tc.function.name;
+            if (toolName === 'fauna_substep') efficiency.progressEvents++;
             if (toolName === 'fauna_manage') managementToolUsed = true;
             toolCallCount++;
 
@@ -4059,7 +4182,61 @@ export function registerChatRoute(app, {
               && !(toolName === 'fauna_plan' && args.workItems !== undefined)
               && !(toolName === 'fauna_shell_exec' && _isValidationShellCommand(args?.command))) {
               allMessages.push({ role: 'tool', tool_call_id: tc.id, content: toolCallsSeen.get(callKey) });
+              efficiency.exactCacheHits++;
               continue;
+            }
+            if (CROSS_TURN_CACHEABLE_TOOLS.has(toolName)) {
+              const cachedResult = actionResultCache.get(actionCacheScope, toolName, args);
+              if (cachedResult !== null) {
+                efficiency.crossTurnCacheHits++;
+                toolCallsSeen.set(callKey, cachedResult);
+                allMessages.push({ role: 'tool', tool_call_id: tc.id, content: cachedResult });
+                continue;
+              }
+            }
+
+            if (!ACTION_BUDGET_EXEMPT_TOOLS.has(toolName)) {
+              const admission = sessionActionLimiter.reserve(actionSessionId);
+              if (!admission.admitted) {
+                const limit = admission.limit;
+                const action = {
+                  id: `orchestration-limit-${Date.now()}`,
+                  kind: 'orchestration-limit',
+                  title: 'Action limit reached',
+                  prompt: formatActionLimit(limit),
+                  allowCustom: false,
+                  options: [
+                    {
+                      id: 'allow-more',
+                      label: `Allow ${limit.max} more`,
+                      response: '[Fauna orchestration approval: more] Continue the unfinished task with another bounded action tranche.',
+                    },
+                    {
+                      id: 'allow-session',
+                      label: 'Allow for this session',
+                      response: '[Fauna orchestration approval: session] Continue the unfinished task without an action limit for this session.',
+                    },
+                    {
+                      id: 'stop',
+                      label: 'Stop',
+                      response: 'Stop the current task and summarize completed work and remaining blockers.',
+                    },
+                  ],
+                };
+                const pause = durableRunId && runStore
+                  ? runStore.pause(durableRunId, { type: 'user_action', prompt: action.prompt, payload: action })
+                  : null;
+                requiresUserActionThisTurn = pause ? { ...action, pauseId: pause.id } : action;
+                send({ type: 'requires_user_action', action: requiresUserActionThisTurn });
+                allMessages.push({
+                  role: 'tool',
+                  tool_call_id: tc.id,
+                  content: `Action blocked by the host orchestration budget. ${action.prompt} Do not retry until the user responds.`,
+                });
+                continue;
+              }
+              admission.reservation.record();
+              efficiency.substantiveActions++;
             }
 
             // ── Pre-tool-call guard ─────────────────────────────────────────
@@ -4329,6 +4506,7 @@ export function registerChatRoute(app, {
             const keys = validationCommandKeys(verificationCommand, checkCwd);
             const priorCheck = keys.length === 1 ? successfulValidations.get(keys[0]) : null;
             const reuseCheck = priorCheck?.revision === verificationRevision;
+            if (reuseCheck) efficiency.validationReuses++;
             send({
               type: 'tool_call', name, callId, args, command: verificationCommand,
               label: reuseCheck ? 'Reuse passed completion check' : 'Run completion checks',
@@ -4993,6 +5171,8 @@ export function registerChatRoute(app, {
           verification: { ...(qaResultSummary || {}), ok: false, browser: browserVerification || { ok: false, error } },
         });
       }
+      const efficiencySummary = efficiencySnapshot();
+      console.log('[chat] efficiency ' + JSON.stringify(efficiencySummary));
       if (_traceLedgerFile) tracer.done({ aborted: upstreamAbort.signal.aborted, totalTurns: turnUsage.iterations, totalTools: toolCallCount, durationMs: Date.now() - autonomousStartedAt });
       if (durableRunId && runStore && !requiresUserActionThisTurn) {
         const verification = browserVerificationRequired
@@ -5000,7 +5180,7 @@ export function registerChatRoute(app, {
             ok: qaResultSummary?.ok !== false && passedBrowserVerification(browserVerification) }
           : qaResultSummary;
         runStore.setStatus(durableRunId, upstreamAbort.signal.aborted ? 'cancelled' : verification?.ok === false ? 'failed' : 'completed',
-          { totalTurns: turnUsage.iterations, totalTools: toolCallCount, verification });
+          { totalTurns: turnUsage.iterations, totalTools: toolCallCount, verification, efficiency: efficiencySummary });
       }
     } catch (err) {
       // Suppress noise from intentional aborts (Stop button / client disconnect).      // Only treat as abort if we actually aborted the controller — checking the

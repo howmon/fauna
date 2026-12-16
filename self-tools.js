@@ -3133,7 +3133,7 @@ export const SELF_TOOL_DEFS = [
     type: 'function',
     function: {
       name: 'fauna_substep',
-      description: 'Stream a tiny "what I am doing right now" line that appears NESTED under the current in-progress plan step. Use this INSTEAD of long narrative prose between actions. Each call replaces the previous live substep for that step (the user only sees the latest). When the parent plan item flips to completed, all its substeps collapse into a click-to-expand history. Keep messages SHORT (3-8 words, action verbs): "Reading vite.config.ts", "Wiring API route", "Creating migration 0001_init". Call this BEFORE each tool action or whenever you would otherwise write a status sentence.',
+      description: 'Stream a short milestone update nested under the current in-progress plan step. Use only when the milestone changes, after several substantive actions, or when work becomes blocked. Ordinary tool activity is already displayed automatically; do not call this before individual reads, searches, edits, or validations. Each call replaces the previous live milestone for that step. Keep messages short (3-8 words, action verbs).',
       parameters: {
         type: 'object',
         properties: {

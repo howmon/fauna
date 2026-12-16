@@ -1,0 +1,8 @@
+[
+  { "id": "status-request", "kind": "status", "message": "what is the status?", "maxSubstantiveActions": 0 },
+  { "id": "repeated-validation", "kind": "cache", "tool": "validation", "calls": 2, "expectedExecutions": 1 },
+  { "id": "repeated-log-read", "kind": "cache", "tool": "fauna_read_file", "calls": 2, "expectedExecutions": 1 },
+  { "id": "toolchain-mismatch", "kind": "shell-profile", "expectedPathParity": true },
+  { "id": "cancelled-action", "kind": "reservation", "expectedRecordedActions": 0 },
+  { "id": "long-refactor", "kind": "tranche", "initialLimit": 2, "additionalActions": 2, "expectedRecordedActions": 2 }
+]
