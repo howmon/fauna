@@ -3,8 +3,9 @@
 // 'add to taskboard'" class of bug).
 
 import { describe, it, expect } from 'vitest';
+import { profileRequest } from '../server/lib/request-profiler.js';
 
-const { computeToolFlags, computeContextFlags } = await import('../server/prompts/context-gating.js');
+const { computeToolFlags, computeContextFlags, filterToolSchemas } = await import('../server/prompts/context-gating.js');
 
 function withUserText(text) {
   return computeToolFlags({
@@ -20,8 +21,24 @@ it('keeps editing tools for the exact compacted dropdown implementation request'
   expect(withUserText('Finish the model dropdown implementation').code).toBe(true);
 });
 
-it('keeps requirement/checklist tools for review fixes without enabling unrelated project creation', async () => {
-  const { filterToolSchemas } = await import('../server/prompts/context-gating.js');
+it.each([
+  ['Restart the local dev service', 'fauna_shell_exec'],
+  ['Start the local app', 'fauna_dev_servers'],
+  ['Check the application logs', 'fauna_shell_exec'],
+  ['Open localhost:8000', 'fauna_browser'],
+  ['Visit example.com', 'fauna_browser'],
+  ['Draw an org chart', 'fauna_render_diagram'],
+  ['Proofread this report', 'fauna_document_issues'],
+])('exposes the relevant tool on the first call for "%s"', (content, name) => {
+  const messages = [{ role: 'user', content }];
+  const tools = [{ function: { name } }];
+  for (const requestProfile of [null, profileRequest({ messages })]) {
+    expect(filterToolSchemas(tools, computeToolFlags({ messages, requestProfile }))).toEqual(tools);
+    expect(filterToolSchemas(tools, computeToolFlags({ messages, requestProfile, noTools: true }))).toEqual([]);
+  }
+});
+
+it('keeps requirement/checklist tools for review fixes without enabling unrelated project creation', () => {
   const tools = ['fauna_plan', 'fauna_substep', 'fauna_create_project', 'fauna_shell_exec']
     .map(name => ({ type: 'function', function: { name } }));
   const names = filterToolSchemas(tools, withUserText('Fix all active library.mjs review feedback and verify it.'))

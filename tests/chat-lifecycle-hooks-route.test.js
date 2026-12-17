@@ -1759,6 +1759,27 @@ describe('POST /api/chat lifecycle hooks', () => {
     });
   });
 
+  it.each([true, false])('recovers a hidden shell schema only when enabled, shellEnabled=%s', async shellEnabled => {
+    llm.supportsTools = true;
+    llm.create.mockResolvedValueOnce(mockStopStream('BLOCKED: No shell tool is exposed. fauna_shell_exec is unavailable.'));
+    if (shellEnabled) {
+      llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_shell_exec', { command: 'pwd', cwd: workspaceRoot }));
+      llm.create.mockResolvedValueOnce(mockStopStream('I confirmed the working directory.'));
+    }
+
+    const res = await app.invoke('POST', '/api/chat', {
+      body: { messages: [{ role: 'user', content: 'Tell me where I am' }], shellEnabled, clientContext: 'test' },
+    });
+    const shellWasExposed = ([params]) => params.tools?.some(tool => tool.function?.name === 'fauna_shell_exec');
+    expect(shellWasExposed(llm.create.mock.calls[0])).toBeFalsy();
+    expect(llm.create.mock.calls.slice(1).some(shellWasExposed)).toBe(shellEnabled);
+    const events = parseSse(res.chunks);
+    const shellResult = events.find(event => event.type === 'tool_activity_result' && event.name === 'fauna_shell_exec');
+    expect(Boolean(shellResult)).toBe(shellEnabled);
+    expect(shellResult?.status).not.toBe('failed');
+    expect(events.filter(event => event.type === 'error')).toEqual([]);
+  });
+
   it('rejects an evidence-free autonomous BLOCKED marker once', async () => {
     llm.create
       .mockResolvedValueOnce(mockStopStream('BLOCKED: I am stuck.'))

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { latestUserText, profileRequest } from '../server/lib/request-profiler.js';
+import { computeToolFlags, filterToolSchemas } from '../server/prompts/context-gating.js';
 
 describe('request profiler', () => {
   it('classifies current news as read-only research without scanning system text', () => {
@@ -31,6 +32,27 @@ describe('request profiler', () => {
       taskKind: 'conversation',
       mode: 'read_only',
     });
+  });
+
+  it.each([
+    'seed 5 properties and 5 tenants into the app',
+    'Seed five properties and tenant users',
+    'Resume seeding the properties',
+    'resume seeding',
+    'Populate the test database',
+    'Insert five tenant records',
+  ])('retains the shell schema for "%s" unless tools are disabled', content => {
+    const messages = [{ role: 'user', content }];
+    const requestProfile = profileRequest({ messages });
+    const shell = { function: { name: 'fauna_shell_exec' } };
+    expect(requestProfile).toMatchObject({ turnIntent: 'execute', taskKind: 'engineering', mode: 'mutating' });
+    expect(filterToolSchemas([shell], computeToolFlags({ messages, requestProfile }))).toEqual([shell]);
+    expect(filterToolSchemas([shell], computeToolFlags({ messages, requestProfile, noTools: true }))).toEqual([]);
+  });
+
+  it('does not classify a question about seeding as a mutation', () => {
+    expect(profileRequest({ messages: [{ role: 'user', content: 'How does database seeding work?' }] }))
+      .toMatchObject({ turnIntent: 'answer', mode: 'read_only' });
   });
 
   it('inherits task kind only for an authorized continuation', () => {

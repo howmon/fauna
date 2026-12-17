@@ -191,6 +191,13 @@ const TOOL_KW = {
   pcb:        /\b(pcb|printed circuit|footprint|board layout|gerber|bill of materials|\bbom\b)\b/i,
 };
 
+const DIRECT_TOOL_INTENTS = {
+  code: /\b(?:(?:start|restart|stop)\s+(?:(?:the|my|our|local|dev|development)\s+)*(?:app|service)\b|(?:check|inspect|show|tail|read)\s+(?:(?:the|my|our|local|app|application|server|error)\s+)*logs\b)/i,
+  browser: /\b(?:open|visit|go to)\s+(?:https?:\/\/|localhost\b|127\.0\.0\.1\b|(?:[\w-]+\.)+[a-z]{2,}(?=[:/#?]|[.!?,;\s]|$))/i,
+  documents: /\b(?:proofread|copyedit)\s+(?:(?:my|our|the|this|that|attached)\s+)*(?:report|draft|manuscript)\b/i,
+  design: /\b(?:org(?:anization(?:al)?)?\s+chart)\b/i,
+};
+
 // Sticky markers — if the assistant already used a tool, keep its schema on
 // so follow-ups still work without the user having to repeat keywords.
 function stickyToolFlags(messages) {
@@ -230,7 +237,8 @@ export function computeToolFlags({ messages, systemPrompt, isDelegation, isCLI, 
   const flags = { core: true }; // always on
   if (noTools) return {}; // no tools at all → caller should pass undefined
   const sticky = stickyToolFlags(messages);
-  const probe = requestProfile ? lastUserText(messages).slice(0, 4000) : (lastUserText(messages) + ' ' + (systemPrompt || '')).slice(0, 4000);
+  const userText = lastUserText(messages).slice(0, 4000);
+  const probe = requestProfile ? userText : (userText + ' ' + (systemPrompt || '')).slice(0, 4000);
   if (requestProfile?.taskKind === 'research') flags.research = true;
   if (requestProfile?.taskKind === 'engineering') flags.code = true;
   if (requestProfile?.taskKind === 'browser') flags.browser = true;
@@ -238,7 +246,7 @@ export function computeToolFlags({ messages, systemPrompt, isDelegation, isCLI, 
     if (cluster === 'core') continue;
     if (sticky[cluster]) { flags[cluster] = true; continue; }
     const kw = TOOL_KW[cluster];
-    if (kw && kw.test(probe)) flags[cluster] = true;
+    if (DIRECT_TOOL_INTENTS[cluster]?.test(userText) || kw?.test(probe)) flags[cluster] = true;
   }
   if (VISUALIZER_KW.test(probe)) flags.widget = true;
   // Surface-specific overrides

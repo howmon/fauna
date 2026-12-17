@@ -1,6 +1,7 @@
 const STATUS_RE = /^(?:status|progress|where (?:are we|did we get to)|what(?:'s| is) (?:running|left|the status))\??$/i;
 const CANCEL_RE = /^(?:cancel|stop|abort|never mind|nevermind)(?:\s+(?:it|that|the task))?[.!]?$/i;
 const CONTINUE_RE = /^(?:continue|resume|keep going|go on|proceed|finish it|do the rest)[.!]?$/i;
+const DATA_MUTATION_RE = /^(?:please\s+)?(?:(?:resume|continue)\s+(?:seeding|populating|inserting)\b|(?:seed|populate|insert)\s+\S)/i;
 const RESEARCH_RE = /\b(news|research|latest|today|current events?|sources?|citations?|look up|web search|find online|search the web)\b/i;
 const BROWSER_RE = /\b(browser|navigate|click|fill (?:in|out)|sign in|log in|web ?page|website|screenshot|playwright)\b|https?:\/\//i;
 const MANAGEMENT_RE = /\b(settings?|permissions?|models?|agents?|projects?|backlog|work ?items?|notifications?)\b/i;
@@ -32,11 +33,12 @@ function classifyTurnIntent(text, previousTask) {
   if (CANCEL_RE.test(text)) return 'cancel';
   if (STATUS_RE.test(text)) return 'status';
   if (CONTINUE_RE.test(text)) return previousTask ? 'continue' : 'answer';
-  return MUTATION_RE.test(text) ? 'execute' : 'answer';
+  return DATA_MUTATION_RE.test(text) || MUTATION_RE.test(text) ? 'execute' : 'answer';
 }
 
 function classifyTaskKind(text, previousTask, turnIntent) {
   if (turnIntent === 'continue' && previousTask?.taskKind) return previousTask.taskKind;
+  if (DATA_MUTATION_RE.test(text)) return 'engineering';
   if (RESEARCH_RE.test(text)) return 'research';
   if (BROWSER_RE.test(text)) return 'browser';
   if (ENGINEERING_RE.test(text)) return 'engineering';
@@ -48,7 +50,7 @@ export function profileRequest({ messages, previousTask = null, noTools = false 
   const text = latestUserText(messages);
   const turnIntent = classifyTurnIntent(text, previousTask);
   const taskKind = classifyTaskKind(text, previousTask, turnIntent);
-  const mutating = turnIntent === 'execute' && MUTATION_RE.test(text);
+  const mutating = turnIntent === 'execute';
   const freshness = LIVE_RE.test(text) ? 'live'
     : TODAY_RE.test(text) ? 'today'
       : RECENT_RE.test(text) ? 'recent'

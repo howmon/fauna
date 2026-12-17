@@ -2624,11 +2624,12 @@ export function registerChatRoute(app, {
         },
       };
       const activatedDeferredTools = new Set();
-      selfToolContext.searchTools = (query, limit = 5) => {
-        const policyAllows = (name) => filterToolsByPolicy(
-          selfToolCatalog.definitions([name]),
-          effectiveToolPolicy,
-        ).length > 0;
+      const catalogPolicyAllows = (name) => filterToolsByPolicy(
+        selfToolCatalog.definitions([name]),
+        effectiveToolPolicy,
+      ).length > 0;
+      const activateCatalogTools = (query, limit, eligible = () => true) => {
+        const policyAllows = name => eligible(name) && catalogPolicyAllows(name);
         const matches = searchToolCatalog(selfToolCatalog, query, { limit, policyAllows });
         for (const match of matches) activatedDeferredTools.add(match.name);
         const activeDefinitions = selfToolCatalog.definitions([...activatedDeferredTools], policyAllows);
@@ -2636,6 +2637,7 @@ export function registerChatRoute(app, {
         mcpTools = [...(mcpTools || []), ...activeDefinitions.filter(tool => !existing.has(tool.function?.name || tool.name))];
         return { status: 'ok', catalogVersion: selfToolCatalog.version, tools: matches };
       };
+      selfToolContext.searchTools = (query, limit = 5) => activateCatalogTools(query, limit);
       if (!isCLI && !noTools && !isProjectSearch) {
         mcpTools = [...(mcpTools || []), ...SELF_TOOL_DEFS];
         if (enableDynamicWidgets) mcpTools = [...mcpTools, ...DYNAMIC_WIDGET_TOOL_DEFS];
@@ -2670,6 +2672,7 @@ export function registerChatRoute(app, {
         mcpTools = deduped;
       }
 
+      const registeredToolNames = new Set((mcpTools || []).map(tool => tool.function?.name || tool.name));
       // ── Tool-schema gating ────────────────────────────────────────────
       // Filter fauna_* tools down to clusters the current turn actually
       // needs. Saves ~6-10k tokens on typical turns (the full 56-tool set
@@ -2923,6 +2926,8 @@ export function registerChatRoute(app, {
       let markerNudgeFired = false;
       let verificationNudgeFired = false;
       let blockedEvidenceNudgeFired = false;
+      let missingToolRetryUsed = false;
+      let toolFailureObserved = false;
       let qaRan = false;
       let qaResultSummary = null;
       let codeMutationUsed = false;
@@ -4266,6 +4271,7 @@ export function registerChatRoute(app, {
                   validation: validationState.snapshot(),
                 });
               }
+              if (toolFailed) toolFailureObserved = true;
               if (actionRecord) turnLedger.settle(actionRecord, toolFailed ? 'failed' : 'completed', { observedEffect });
               clearInterval(toolProgressTimer);
               const elapsedMs = Math.max(0, Date.now() - toolStartedAt);
@@ -4625,6 +4631,28 @@ export function registerChatRoute(app, {
             send({ type: 'error', code: 'telegram_management_failed', error: managementFailureMessage || 'A Fauna management action failed. Check resource permissions and desktop sign-in.' });
             send({ type: 'done', finish_reason: 'management_failed' });
             continueLoop = false;
+          } else if (!missingToolRetryUsed && !noTools && !isCLI && !isProjectSearch && !isOrchestratorTurn
+            && mcpTools?.length && !statusOnlyTurn && !toolFailureObserved && !requiresUserActionThisTurn && !toolsLockedForFinalResponse
+            && finalStatusFromText(assistantText) === 'BLOCKED'
+            && /\b(?:tool(?:s| set)? (?:is |are )?(?:unavailable|not (?:available|exposed))|(?:no|does not expose|doesn't expose)\b[^.\n]{0,180}\btools?\b)/i.test(assistantText)
+            && (() => {
+              const activeNames = new Set((mcpTools || []).map(tool => tool.function?.name || tool.name));
+              const namedTools = new Set(assistantText.match(/\bfauna_[a-z_]+\b/g) || []);
+              const query = namedTools.size ? [...namedTools].map(name => name.slice(6)).join(' ')
+                : (taskRequirements.intent || _lastUserQuery).slice(0, 1000);
+              const { tools } = activateCatalogTools(query, 3, name => registeredToolNames.has(name)
+                && !activeNames.has(name) && (!namedTools.size || namedTools.has(name))
+                && (name !== 'fauna_shell_exec' || shellEnabled !== false)
+                && (name !== 'fauna_browser' || (browserEnabled && !projectBrowserDenied)));
+              if (!tools.length) return false;
+              missingToolRetryUsed = true;
+              allMessages.push({ role: 'assistant', content: assistantText });
+              allMessages.push({ role: 'user', content: '[System: Fauna made these previously hidden tools available: '
+                + tools.map(tool => tool.name).join(', ')
+                + '. Continue the original request using the appropriate tool if it fits. Existing permissions still apply. If the task is genuinely blocked, report the observed reason.]' });
+              return true;
+            })()) {
+            // Retry once with the recovered schemas.
           } else if (_writeIntentTurn && _mustExecuteZeroToolIntent && toolCallCount === 0 && !mutatingToolUsed
             && assistantText.trim() && inspectionOnlyNudges < MAX_INSPECTION_ONLY_NUDGES
             && !/^\s*(?:BLOCKED|NEEDS-INPUT)\s*:/i.test(assistantText)) {
