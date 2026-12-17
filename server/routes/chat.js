@@ -2979,7 +2979,10 @@ export function registerChatRoute(app, {
       // (transcript: fauna-30-Page-Strategy-Report-Rewrite).
       const _inlineMediaTurn = isInlineMediaRequest(_lastUserQuery);
       // Isolated tool-free requests classify text; implementation words in their input are data.
-      const _writeIntentTurn = !(isolateContext && noTools) && !taskRequirements.readOnly && !_inlineMediaTurn && /\b(?:fix|fixes|fixed|implement|(?:finish|complete)\s+(?:[\w-]+\s+){0,8}implementation|resolve|repair|patch|update|change|modify|edit|write|create|add|remove|delete|hide|replace|refactor|migrate|install|extract|port|integrate|copy|move|bring|build\s+out|make\s+(?:all|the|this)|proceed|rewrite|rebuild|regenerate|generate|scaffold|produce|draft|assemble|compose|render(?:\s+out)?)\b/i.test(
+      const _writeIntentTurn = !(isolateContext && noTools) && !taskRequirements.readOnly && !_inlineMediaTurn && /\b(?:fix|fixes|fixed|implement|(?:finish|complete)\s+(?:[\w-]+\s+){0,8}implementation|resolve|repair|patch|update|change|modify|edit|write|create|add|remove|delete|hide|replace|refactor|migrate|install|extract|port|integrate|copy|move|bring|seed|seeding|populate|insert|build\s+out|make\s+(?:all|the|this)|proceed|resume(?:\s+(?:the|this))?\s+(?:implementation|seeding|migration|update|work)|rewrite|rebuild|regenerate|generate|scaffold|produce|draft|assemble|compose|render(?:\s+out)?)\b/i.test(
+        (!isDelegation ? taskRequirements.intent : _lastUserQuery) || '',
+      );
+      const _mustExecuteZeroToolIntent = /\b(?:seed|seeding|populate|insert)\b|\bresume(?:\s+(?:the|this))?\s+(?:implementation|seeding|migration|update|work)\b/i.test(
         (!isDelegation ? taskRequirements.intent : _lastUserQuery) || '',
       );
       let uiChangeDetected = !smartAgentV2 && (_writeIntentTurn || autonomousMode) && isUiChange(_lastUserQuery);
@@ -4476,9 +4479,12 @@ export function registerChatRoute(app, {
           if (requiresUserActionThisTurn) {
             toolsLockedForFinalResponse = true;
             finalResponseStopReason = 'Execution is paused for the user decision.';
+            const pauseInstruction = requiresUserActionThisTurn.kind === 'orchestration-limit'
+              ? '[System: The host action budget is exhausted. Stop all tools now. Briefly tell the user Fauna is paused at the action limit and is waiting for their choice in the composer. Do not call this an authentication prompt, retry tools, or claim work will continue automatically. The next real user response will resume the workflow.]'
+              : '[System: A tool produced an interactive user-action prompt. Stop all tools and retries now. Briefly tell the user Fauna is paused for their decision in the composer and end the response. Do not poll, open another terminal, or claim work will continue automatically. The next real user response will resume the workflow.]';
             allMessages.push({
               role: 'user',
-              content: '[System: A tool produced an interactive authentication prompt. Stop all tools and authentication retries now. Briefly tell the user Fauna is paused for their decision in the composer and end the response. Never suggest or retry `cowork auth login --device-code`. Do not poll, restart login, create another terminal, or claim you will continue automatically. The next real user response will resume the workflow.]',
+              content: pauseInstruction,
             });
           }
           // Silent-burst tally: this iteration ended in tool_calls. If the
@@ -4619,6 +4625,22 @@ export function registerChatRoute(app, {
             send({ type: 'error', code: 'telegram_management_failed', error: managementFailureMessage || 'A Fauna management action failed. Check resource permissions and desktop sign-in.' });
             send({ type: 'done', finish_reason: 'management_failed' });
             continueLoop = false;
+          } else if (_writeIntentTurn && _mustExecuteZeroToolIntent && toolCallCount === 0 && !mutatingToolUsed
+            && assistantText.trim() && inspectionOnlyNudges < MAX_INSPECTION_ONLY_NUDGES
+            && !/^\s*(?:BLOCKED|NEEDS-INPUT)\s*:/i.test(assistantText)) {
+            inspectionOnlyNudges++;
+            const seedIntent = /\b(?:seed|seeding|populate|insert)\b/i.test(taskRequirements.intent || _lastUserQuery);
+            const preferredMutationTool = seedIntent ? 'fauna_shell_exec'
+              : ['fauna_apply_patch', 'fauna_write_file', 'fauna_shell_exec']
+                .find(name => mcpTools?.some(tool => tool.function?.name === name));
+            if (preferredMutationTool && mcpTools?.some(tool => tool.function?.name === preferredMutationTool)) {
+              forceToolChoice = preferredMutationTool;
+            }
+            console.log('[chat] write-intent zero-tool stop detected — forcing concrete action (' + inspectionOnlyNudges + '/' + MAX_INSPECTION_ONLY_NUDGES + ')');
+            allMessages.push({ role: 'assistant', content: assistantText });
+            allMessages.push({ role: 'user', content: seedIntent
+              ? '[System: The user asked you to seed or populate data, but your response only narrated resuming and made no tool call. Execute the seed operation NOW with the appropriate shell or project tool, then verify the resulting records. Do not narrate intent or stop silently. If execution is unsafe or impossible, respond BLOCKED: with the exact reason.]'
+              : '[System: The user requested a concrete change, but your response made no tool call and performed no mutation. Execute the next concrete action NOW with the appropriate tool. Do not narrate intent or ask to continue. If execution is impossible, respond BLOCKED: with the exact reason.]' });
           } else if (_writeIntentTurn && managementToolUsed && !managementMutationUsed && !managementFailed && !codeMutationUsed
             && inspectionOnlyNudges < MAX_INSPECTION_ONLY_NUDGES && !/^\s*(?:BLOCKED|NEEDS-INPUT)\s*:/i.test(assistantText || '')) {
             inspectionOnlyNudges++;

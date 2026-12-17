@@ -425,10 +425,12 @@ async function createWindow({ convId, projectId, bounds, blank, restored } = {})
     applyBrowserColorScheme(wc);
     wc.on('did-finish-load', () => applyBrowserColorScheme(wc));
     // Intercept popup windows opened by pages inside the in-app browser
-    // webview (e.g. window.open / target=_blank links). Without this handler
-    // the popup escapes as a real OS BrowserWindow or an about:blank window.
+    // webview (e.g. window.open / target=_blank links) and return them to the
+    // owning Fauna renderer so they become internal tabs.
     wc.setWindowOpenHandler(({ url }) => {
-      if (url && /^https?:\/\//i.test(url)) shell.openExternal(url);
+      if (url && /^https?:\/\//i.test(url)) {
+        win.webContents.send('fauna:browser-popup', { url, sourceWebContentsId: wc.id });
+      }
       return { action: 'deny' };
     });
   });

@@ -18,7 +18,18 @@ beforeAll(async () => {
   runtimeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fauna-playwright-live-'));
   const app = express();
   app.get('/fixture', (_req, res) => {
-    res.type('html').send('<!doctype html><title>Fauna browser fixture</title><button id="verify">Verify browser</button>');
+    res.type('html').send(`<!doctype html><title>Fauna browser fixture</title>
+      <label>Email <input id="email" /></label>
+      <label>Status <select id="status"><option>Open</option><option>Closed</option></select></label>
+      <button id="menu" aria-haspopup="menu">Actions</button>
+      <div id="popover" role="menu" hidden><button id="apply" role="menuitem">Apply</button></div>
+      <output id="result">Pending</output>
+      <script>
+        document.querySelector('#menu').onclick = () => { document.querySelector('#popover').hidden = false; };
+        document.querySelector('#apply').onclick = () => {
+          document.querySelector('#result').textContent = document.querySelector('#email').value + ':' + document.querySelector('#status').value;
+        };
+      </script>`);
   });
   handles = registerPlaywrightMcpRoutes(app, {
     express,
@@ -54,5 +65,16 @@ it.runIf(runLive)('drives a real scoped Playwright MCP session', async () => {
   const snapshot = await call('browser_snapshot');
   expect(snapshot._fauna.page).toMatchObject({ url: `${baseUrl}/fixture`, title: 'Fauna browser fixture' });
   expect(snapshot._fauna.references.length).toBeGreaterThan(0);
-  expect(snapshot.content.some(item => item.type === 'text' && item.text.includes('Verify browser'))).toBe(true);
+  expect(snapshot.content.some(item => item.type === 'text' && item.text.includes('Actions'))).toBe(true);
+
+  await call('browser_fill_form', { fields: [
+    { name: 'Email', type: 'textbox', target: '#email', value: 'person@example.com' },
+    { name: 'Status', type: 'combobox', target: '#status', value: 'Closed' },
+  ] });
+  await call('browser_click', { element: 'Actions menu', target: '#menu' });
+  const opened = await call('browser_snapshot');
+  expect(opened.content.some(item => item.type === 'text' && item.text.includes('Apply'))).toBe(true);
+  await call('browser_click', { element: 'Apply menu item', target: '#apply' });
+  const completed = await call('browser_snapshot');
+  expect(completed.content.some(item => item.type === 'text' && item.text.includes('person@example.com:Closed'))).toBe(true);
 });

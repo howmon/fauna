@@ -71,7 +71,7 @@ describe('chat.js result-guarantee guards', () => {
     expect(chatSource).toMatch(/declaredWorkNudgeFired\s*=\s*true;[\s\S]{0,120}forceToolChoice\s*=\s*'fauna_write_file'/);
   });
 
-  it('write-intent regex covers rewrite/rebuild/regenerate/generate/scaffold/produce/draft', () => {
+  it('write-intent regex covers artifact creation, data seeding, and explicit resume work', () => {
     // Extract the exact regex source for _writeIntentTurn and construct it.
     const m = chatSource.match(/const\s+_writeIntentTurn\s*=[^\n]*?\s*(\/[^\n]+\/i)\.test\(/);
     expect(m, 'could not locate _writeIntentTurn regex').toBeTruthy();
@@ -90,9 +90,24 @@ describe('chat.js result-guarantee guards', () => {
     expect(re.test('scaffold the new module')).toBe(true);
     expect(re.test('produce a full PDF report')).toBe(true);
     expect(re.test('draft the outline for me')).toBe(true);
+    expect(re.test('seed five properties and tenant users')).toBe(true);
+    expect(re.test('resume seeding the properties')).toBe(true);
+    expect(re.test('populate the test database')).toBe(true);
     // Non-intent messages still miss.
     expect(re.test('what does this codebase do?')).toBe(false);
     expect(re.test('where are we?')).toBe(false);
+  });
+
+  it('does not accept narrated implementation progress with zero tool calls', () => {
+    expect(chatSource).toContain('write-intent zero-tool stop detected');
+    expect(chatSource).toContain('your response only narrated resuming and made no tool call');
+    expect(chatSource).toContain("forceToolChoice = preferredMutationTool");
+  });
+
+  it('does not mislabel orchestration action limits as authentication prompts', () => {
+    expect(chatSource).toContain("requiresUserActionThisTurn.kind === 'orchestration-limit'");
+    expect(chatSource).toContain('Fauna is paused at the action limit');
+    expect(chatSource).toContain('Do not call this an authentication prompt');
   });
 
   it('forward-promise detector recognises gerund phrasings like "Building it now"', () => {

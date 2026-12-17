@@ -165,6 +165,7 @@ const IS_WIN = process.platform === 'win32';
 const SERVER_ONLY_MODE = process.argv.includes('--server') || process.argv.includes('-s');
 const EAGER_MCP_STARTUP = process.env.FAUNA_EAGER_MCP_STARTUP === '1'
   || (!SERVER_ONLY_MODE && process.env.FAUNA_EAGER_MCP_STARTUP !== '0');
+const EAGER_PLAYWRIGHT_STARTUP = process.env.FAUNA_EAGER_PLAYWRIGHT_STARTUP === '1';
 const MEMORY_WARN_RSS_MB = Number(process.env.FAUNA_MEMORY_WARN_MB || (SERVER_ONLY_MODE ? 1024 : 2048));
 const MEMORY_MONITOR_MS = Number(process.env.FAUNA_MEMORY_MONITOR_MS || 60000);
 const PATH_SEP = IS_WIN ? ';' : ':';
@@ -557,13 +558,13 @@ setTimeout(() => {
   figma.start();
   // Start custom MCP auto-detection
   customMcp.startAutoDetect({ spawnFallback: EAGER_MCP_STARTUP });
-  if (EAGER_MCP_STARTUP) {
+  if (EAGER_PLAYWRIGHT_STARTUP) {
     // Pre-warm Playwright MCP if available so it shows READY immediately.
     playwrightMcp.prewarm().then(() => {
       console.log('[playwright-mcp] pre-warmed on startup');
     }).catch(() => {});
   } else {
-    console.log('[playwright-mcp] startup prewarm skipped in server-only mode (lazy start via /api/playwright-mcp/start)');
+    console.log('[playwright-mcp] startup prewarm disabled (lazy start on explicit isolated browser action)');
   }
 }, 500);  // slight delay so the main server is fully up first
 // ── Figma plugin/status/rules routes moved → server/bridges/figma.js ──

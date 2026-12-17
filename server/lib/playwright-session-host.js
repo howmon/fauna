@@ -16,6 +16,7 @@ export const PLAYWRIGHT_TOOL_ALLOWLIST = new Set([
   'browser_click',
   'browser_hover',
   'browser_drag',
+  'browser_fill_form',
   'browser_type',
   'browser_press_key',
   'browser_select_option',
@@ -36,7 +37,7 @@ const SENSITIVE_TOOLS = new Set(['browser_evaluate']);
 const MUTATING_TOOLS = new Set([
   'browser_navigate', 'browser_navigate_back', 'browser_navigate_forward',
   'browser_reload', 'browser_click', 'browser_hover', 'browser_drag',
-  'browser_type', 'browser_press_key', 'browser_select_option',
+  'browser_fill_form', 'browser_type', 'browser_press_key', 'browser_select_option',
   'browser_mouse_wheel', 'browser_evaluate', 'browser_handle_dialog',
   'browser_file_upload',
 ]);

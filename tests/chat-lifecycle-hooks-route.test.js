@@ -1539,6 +1539,37 @@ describe('POST /api/chat lifecycle hooks', () => {
     expect(events.some(event => event.type === 'content' && /BLOCKED:/.test(event.content))).toBe(true);
   });
 
+  it('does not silently stop when a seed request only narrates resuming', async () => {
+    llm.supportsTools = true;
+    llm.create
+      .mockResolvedValueOnce(mockStopStream('I am resuming the property and tenant seeding now.'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_shell_exec', {
+        command: "printf 'seeded' > seed-result.txt",
+        cwd: workspaceRoot,
+      }, 'seed-data'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_shell_exec', {
+        command: 'test -f seed-result.txt',
+        cwd: workspaceRoot,
+      }, 'verify-seed-data'))
+      .mockResolvedValueOnce(mockStopStream('The requested records are seeded; focused validation passed.'))
+      .mockResolvedValueOnce(mockStopStream('The requested records are seeded; project validation passed.'))
+      .mockResolvedValueOnce(mockStopStream('Seeded and verified the requested records.'));
+
+    const res = await app.invoke('POST', '/api/chat', {
+      body: { messages: [{ role: 'user', content: 'resume seeding the properties and tenant users' }], clientContext: 'test' },
+    });
+
+    const callTrace = llm.create.mock.calls.map(call => ({
+      toolChoice: call[0].tool_choice,
+      lastMessage: call[0].messages.at(-1)?.content,
+    }));
+    expect(llm.create.mock.calls.length, JSON.stringify({ events: parseSse(res.chunks), callTrace })).toBe(6);
+    const retryMessages = llm.create.mock.calls[1][0].messages;
+    expect(retryMessages.some(message => message.role === 'user' && /only narrated resuming/.test(message.content))).toBe(true);
+    expect(fs.readFileSync(path.join(workspaceRoot, 'seed-result.txt'), 'utf8')).toBe('seeded');
+    expect(parseSse(res.chunks).some(event => event.type === 'content' && /Seeded and verified/.test(event.content))).toBe(true);
+  });
+
   it.each([
     'render the Bo Sheyn Gbon Gbon into our audio player here',
     'show my Suno songs in a playlist here',

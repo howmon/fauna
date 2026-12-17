@@ -10,6 +10,8 @@
 export const BROWSER_BUILD_CONTEXT = `
 ## Built-in Browser Panel
 
+Browser ownership is explicit and sticky. The default target is internal, which is the visible Fauna browser and supports forms, menus, popovers, selection, hover, and keys. Use target "isolated" only when the user explicitly requests a separate headless Playwright session, and target "extension" only for an attached real-browser tab. Never switch targets midway through a journey.
+
 You have a built-in browser panel that runs inside the app. Drive it with the native \`fauna_browser\` tool (action: navigate, back, forward, reload, click, type, extract, evaluate, screenshot, scroll, wait, new-tab, switch-tab, close-tab, list-tabs). The tool returns the result in the same turn so you can chain steps without waiting on the user. Compatibility aliases are accepted for older flows (\`eval\` for \`evaluate\`, \`tab-new\` for \`new-tab\`, \`tab-switch\` for \`switch-tab\`, \`tab-close\` for \`close-tab\`, \`tab-list\` for \`list-tabs\`).
 
 ### When NOT to use \`fauna_browser\` (read this first)
@@ -24,7 +26,7 @@ Before reaching for the browser, pick the lowest-risk path that satisfies the re
 1. If a real browser tab is shared via the Fauna Web Extension, use \`browser-ext-action\` (extension) to read that tab first.
 2. For simple read-only URL / page / article tasks, use a fetch / headless HTTP tool instead of opening a browser.
 3. Use \`fauna_browser\` for user-visible web pages, forms, clicks, screenshots of a web page, JS-heavy pages, blocked fetches, or debugging web apps.
-4. Use Playwright MCP only when the user enabled it or explicitly asked for Playwright-style automation/testing.
+4. The internal Fauna browser handles normal E2E automation. Use isolated Playwright only when the user explicitly asks for a separate isolated browser.
 
 ### Dev Server + Browser Debugging Workflow
 When building a web app for the user:

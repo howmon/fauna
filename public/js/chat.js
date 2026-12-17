@@ -2291,11 +2291,9 @@ async function streamResponse(conv) {
               }
               try {
                 if (ev.name === 'browser' && typeof executeBrowserAction === 'function') {
-                  // fauna_browser is explicitly the in-app browser tool. Mark
-                  // the route before dispatch so Playwright cannot create an
-                  // external about:blank page for URL-less actions such as
-                  // screenshot/extract and then fall back to this webview.
-                  executeBrowserAction(Object.assign({}, ev.args || {}, { forceInternal: true }))
+                  // Browser ownership is explicit and sticky. Internal is the
+                  // default; isolated and extension targets must be requested.
+                  executeBrowserAction(Object.assign({ target: 'internal' }, ev.args || {}))
                     .then(function(r) { reply({ result: r }); })
                     .catch(function(e) { reply({ error: e && e.message ? e.message : String(e) }); });
                 } else {

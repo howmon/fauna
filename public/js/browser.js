@@ -224,6 +224,21 @@ function browserAddTab(url, convId) {
   return tabId;
 }
 
+if (typeof window !== 'undefined' && window.faunaApp?.onBrowserPopup) {
+  window.faunaApp.onBrowserPopup(function(payload) {
+    if (!payload || !/^https?:\/\//i.test(payload.url || '')) return;
+    var ownerConvId = null;
+    Object.keys(_browserTabsByConv).some(function(convId) {
+      var owner = _browserTabsByConv[convId].tabs.find(function(tab) {
+        try { return tab.wv.getWebContentsId() === payload.sourceWebContentsId; } catch (_) { return false; }
+      });
+      if (owner) ownerConvId = convId;
+      return !!owner;
+    });
+    browserAddTab(payload.url, ownerConvId || state.currentId);
+  });
+}
+
 function browserCloseTab(tabId, convId) {
   var cid = convId || state.currentId;
   var b = _getConvBrowser(cid);
@@ -968,6 +983,13 @@ async function wvExec(wv, js, retries) {
 function _normalizeBrowserAction(action) {
   if (!action || typeof action.action !== 'string') return action;
   var normalized = Object.assign({}, action);
+  if (normalized.forceInternal && normalized.target && normalized.target !== 'internal') {
+    throw new Error('Browser action cannot combine forceInternal with target "' + normalized.target + '"');
+  }
+  normalized.target = normalized.forceInternal ? 'internal' : (normalized.target || 'internal');
+  if (!['internal', 'isolated', 'extension'].includes(normalized.target)) {
+    throw new Error('Unknown browser target: ' + normalized.target);
+  }
   var actionMap = {
     'evaluate': 'eval',
     'press-key': 'keyboard',
@@ -1049,9 +1071,7 @@ async function _executeBrowserActionViaPlaywright(action) {
     case 'click':
       tool = 'browser_click';
       args = {};
-      // @playwright/mcp v0.0.73 uses 'element' (human description) + 'target' (snapshot ref).
-      // We map our action's selector/text/label fields to these.
-      if (action.selector) args.target = action.selector;
+      if (action.ref || action.selector) args.target = action.ref || action.selector;
       if (action.label || action.text) args.element = action.label || action.text;
       if (!args.target && !args.element) return null;
       break;
@@ -1059,13 +1079,30 @@ async function _executeBrowserActionViaPlaywright(action) {
     case 'type':
       tool = 'browser_type';
       args = { text: action.value || action.text || '' };
-      if (action.selector) args.target = action.selector;
+      if (action.ref || action.selector) args.target = action.ref || action.selector;
       if (action.label) args.element = action.label;
+      if (action.submit != null) args.submit = !!action.submit;
+      if (action.slowly != null) args.slowly = !!action.slowly;
+      if (!args.target) return null;
+      break;
+
+    case 'fill':
+    case 'fill-form':
+      tool = 'browser_fill_form';
+      args = { fields: (action.fields || []).map(function(field) {
+        return {
+          name: field.name || field.label || 'field',
+          type: field.type || 'textbox',
+          target: field.ref || field.target || field.selector,
+          value: String(field.value == null ? '' : field.value)
+        };
+      }) };
+      if (!args.fields.length || args.fields.some(function(field) { return !field.target; })) return null;
       break;
 
     case 'hover':
       tool = 'browser_hover';
-      args = { target: action.selector || action.ref, element: action.label || action.text || 'element' };
+      args = { target: action.ref || action.selector, element: action.label || action.text || 'element' };
       if (!args.target) return null;
       break;
 
@@ -1082,11 +1119,12 @@ async function _executeBrowserActionViaPlaywright(action) {
 
     case 'select':
       tool = 'browser_select_option';
-      args = { target: action.selector || action.ref, element: action.label || 'select', values: action.values || [action.value] };
+      args = { target: action.ref || action.selector, element: action.label || 'select', values: action.values || [action.value] };
       if (!args.target) return null;
       break;
 
     case 'press':
+    case 'keyboard':
       tool = 'browser_press_key';
       args = { key: action.key };
       break;
@@ -1185,7 +1223,12 @@ async function _executeBrowserActionViaPlaywright(action) {
 
     case 'wait':
       tool = 'browser_wait_for';
-      args = { time: Math.max(0, Number(action.ms || 1500)) / 1000 };
+      args = {};
+      if (action.ms != null || (!action.text && !action.textGone)) {
+        args.time = Math.min(30, Math.max(0, Number(action.ms || 1500)) / 1000);
+      }
+      if (action.text) args.text = action.text;
+      if (action.textGone) args.textGone = action.textGone;
       break;
 
     case 'ask-user':
@@ -1278,35 +1321,28 @@ async function _executeBrowserActionViaExtension(action) {
 
 async function executeBrowserAction(action) {
   action = _normalizeBrowserAction(action);
-  if (action.action === 'verify') return _verifyBrowserJourney(action);
+  if (action.action === 'verify') {
+    if (action.target !== 'internal') throw new Error('Browser verification is only available in the internal Fauna browser');
+    return _verifyBrowserJourney(action);
+  }
   if (_browserJourneyBusy && action._journeyToken !== _browserJourneyToken) {
     return { ok: false, error: 'In-app browser is reserved for an active verification journey' };
   }
-  // Routing order mirrors VS Code/Copilot's lower-risk web flow:
-  // 1. Built-in browser webview for normal browser-action blocks.
-  // 2. Playwright MCP only when explicitly enabled, or as a final fallback for
-  //    actions the webview cannot perform. Shared real-browser tabs are handled
-  //    through browser-ext-action, not by hijacking browser-action.
-  //    EXCEPTION: localhost / 127.0.0.1 URLs always use the internal webview —
-  //    routing a local dev server through Playwright opens an external Chrome
-  //    window instead of the visible panel, which is wrong for dev debugging.
-  var isLocalUrl = action.url && /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?/i.test(action.url);
-  var explicitlyIsolated = action.target === 'isolated';
-  var preferPlaywright = explicitlyIsolated || (!action.forceInternal && !isLocalUrl && !!(typeof state !== 'undefined' && state.playwrightMCPEnabled));
-  if (preferPlaywright) {
+  if (action.target === 'isolated') {
     var preferredPwResult = await _executeBrowserActionViaPlaywright(action);
     if (preferredPwResult) return preferredPwResult;
-    throw new Error('Isolated browser action failed; it was not retried in the in-app or extension browser');
+    throw new Error('Isolated browser action failed; it was not retried in another browser target');
+  }
+  if (action.target === 'extension') {
+    var extensionResult = await _executeBrowserActionViaExtension(action);
+    if (extensionResult) return extensionResult;
+    throw new Error('Browser extension action failed; it was not retried in another browser target');
   }
 
-  // ── Browser extension + internal webview + optional Playwright fallback ──
+  // Internal target owns the visible Fauna webview for the entire action chain.
   var wv = getActiveWebview();
 
   if (action.action === 'navigate') {
-    if (!wv && _extConnectedBrowsers.length && action.preferExtension) {
-      var extNav = await _executeBrowserActionViaExtension(action);
-      if (extNav) return extNav;
-    }
     openBrowserPane(); // opens pane + ensures a tab exists
     wv = getActiveWebview();
     if (!wv) throw new Error('No browser tab available');
@@ -1340,11 +1376,7 @@ async function executeBrowserAction(action) {
     return { ok: true, url: wv.getURL() };
 
   } else if (!wv) {
-    if (!preferPlaywright && !action.forceInternal) {
-      var fallbackPwResult = await _executeBrowserActionViaPlaywright(action);
-      if (fallbackPwResult) return fallbackPwResult;
-    }
-    throw new Error('Browser pane not open and no browser extension tab is available — send a navigate action first');
+    throw new Error('Internal browser pane is not open — send an internal navigate action first');
 
   } else if (action.action === 'back') {
     if (wv.canGoBack && wv.canGoBack()) await wv.goBack().catch(function() {});
@@ -1357,6 +1389,56 @@ async function executeBrowserAction(action) {
   } else if (action.action === 'reload') {
     if (wv.reload) wv.reload();
     return { ok: true, url: wv.getURL ? wv.getURL() : '' };
+
+  } else if (action.action === 'fill-form' || action.action === 'fill') {
+    if (!Array.isArray(action.fields) || !action.fields.length) throw new Error('fill-form requires fields');
+    for (var field of action.fields) {
+      var fieldSelector = field.selector || field.target;
+      if (!fieldSelector) throw new Error('Internal fill-form fields require selectors');
+      if (field.type === 'combobox') {
+        await executeBrowserAction({ action: 'select', target: 'internal', selector: fieldSelector, value: field.value,
+          _journeyToken: action._journeyToken });
+      } else if (field.type === 'checkbox' || field.type === 'radio') {
+        var checked = String(field.value) === 'true';
+        await wvExec(wv, '(function(){var el=document.querySelector(' + JSON.stringify(fieldSelector) + ');' +
+          'if(!el)throw new Error("Not found");el.checked=' + JSON.stringify(checked) + ';' +
+          'el.dispatchEvent(new Event("input",{bubbles:true}));el.dispatchEvent(new Event("change",{bubbles:true}));})()');
+      } else {
+        await executeBrowserAction({ action: 'type', target: 'internal', selector: fieldSelector, value: field.value,
+          _journeyToken: action._journeyToken });
+      }
+    }
+    return { ok: true, fields: action.fields.length };
+
+  } else if (action.action === 'hover') {
+    var hoverResult = await wvExec(wv, '(function(){var el=document.querySelector(' + JSON.stringify(action.selector) + ');' +
+      'if(!el)return false;el.scrollIntoView();' +
+      '["pointerover","mouseover","mouseenter"].forEach(function(type){el.dispatchEvent(new MouseEvent(type,{bubbles:true,view:window}));});' +
+      'return true;})()');
+    if (!hoverResult) throw new Error('Element not found: ' + action.selector);
+    await new Promise(function(r) { setTimeout(r, 200); });
+    return { ok: true };
+
+  } else if (action.action === 'select') {
+    var selectValues = action.values || [action.value];
+    var selectResult = await wvExec(wv, '(function(){var el=document.querySelector(' + JSON.stringify(action.selector) + ');' +
+      'if(!el||el.tagName!=="SELECT")return false;var wanted=' + JSON.stringify(selectValues.map(String)) + ';' +
+      'Array.from(el.options).forEach(function(option){option.selected=wanted.includes(option.value)||wanted.includes(option.text);});' +
+      'el.dispatchEvent(new Event("input",{bubbles:true}));el.dispatchEvent(new Event("change",{bubbles:true}));return true;})()');
+    if (!selectResult) throw new Error('Select element not found: ' + action.selector);
+    return { ok: true, values: selectValues };
+
+  } else if (action.action === 'keyboard') {
+    if (!action.key) throw new Error('keyboard requires a key');
+    if (typeof wv.sendInputEvent === 'function') {
+      wv.sendInputEvent({ type: 'keyDown', keyCode: action.key });
+      wv.sendInputEvent({ type: 'keyUp', keyCode: action.key });
+    } else {
+      await wvExec(wv, '(function(){var el=document.activeElement||document.body;' +
+        'el.dispatchEvent(new KeyboardEvent("keydown",{key:' + JSON.stringify(action.key) + ',bubbles:true}));' +
+        'el.dispatchEvent(new KeyboardEvent("keyup",{key:' + JSON.stringify(action.key) + ',bubbles:true}));})()');
+    }
+    return { ok: true, key: action.key };
 
   } else if (action.action === 'type') {
     var js =
@@ -1671,7 +1753,7 @@ async function _verifyBrowserJourney(action) {
     var interacted = false;
     var hasOutcome = false;
     action.steps.forEach(function(step) {
-      if (!step || !/^(?:click|type|assert)$/.test(step.action) || !step.selector) throw new Error('Invalid journey step');
+      if (!step || !/^(?:click|type|select|hover|press|assert)$/.test(step.action) || (step.action !== 'press' && !step.selector)) throw new Error('Invalid journey step');
       if (step.action !== 'assert') interacted = true;
       else {
         var type = { count: 'number', text: 'string', value: 'string', visible: 'boolean',
@@ -1705,11 +1787,13 @@ async function _verifyBrowserJourney(action) {
       if (Date.now() - started > 45000) throw new Error('Browser journey timed out');
       if (getActiveWebview() !== wv) throw new Error('Browser target changed during verification');
       if (step.action !== 'assert') {
-        var usable = await wvExec(wv, '(function(){var el=document.querySelector(' + JSON.stringify(step.selector) +
-          ');return !!(el&&el.getClientRects().length&&getComputedStyle(el).visibility!=="hidden"&&' +
-          '!el.disabled&&el.getAttribute("aria-disabled")!=="true"&&' +
-          '(' + JSON.stringify(step.action) + '!=="type"||!el.readOnly));})()');
-        if (!usable) throw new Error('Interaction target is missing, hidden, disabled, or read-only: ' + step.selector);
+        if (step.action !== 'press') {
+          var usable = await wvExec(wv, '(function(){var el=document.querySelector(' + JSON.stringify(step.selector) +
+            ');return !!(el&&el.getClientRects().length&&getComputedStyle(el).visibility!=="hidden"&&' +
+            '!el.disabled&&el.getAttribute("aria-disabled")!=="true"&&' +
+            '(' + JSON.stringify(step.action) + '!=="type"||!el.readOnly));})()');
+          if (!usable) throw new Error('Interaction target is missing, hidden, disabled, or read-only: ' + step.selector);
+        }
         var result = await executeBrowserAction(Object.assign({}, step, { forceInternal: true,
           _journeyToken: _browserJourneyToken }));
         evidence.steps.push({ action: step.action, selector: step.selector, ok: result.ok === true });
@@ -2152,7 +2236,7 @@ async function _runBrowserActionSequence(widgets, convId, initialBrowserTabIds) 
         var hasFollowingExtract = widgets.slice(i + 1).some(function(fw) { return fw.action.action === 'extract'; });
         if (!hasFollowingExtract) {
           try {
-            var navExtract = await executeBrowserAction({ action: 'extract' });
+            var navExtract = await executeBrowserAction({ action: 'extract', target: w.action.target });
 
             // Bot-block detection — pause and let the user decide before feeding AI
             var navBotChoice = await _handleBotBlockIfNeeded(navExtract, w.action.url, convId);
@@ -2266,7 +2350,7 @@ async function _runBrowserActionSequence(widgets, convId, initialBrowserTabIds) 
         var hasLaterExtract = widgets.slice(i + 1).some(function(fw) { return fw.action.action === 'extract'; });
         if (!hasLaterExtract) {
           try {
-            var clickExtract = await executeBrowserAction({ action: 'extract' });
+            var clickExtract = await executeBrowserAction({ action: 'extract', target: w.action.target });
             var clickSrc  = clickExtract && clickExtract._browserActionSource;
             var clickFrom = clickSrc === 'playwright' ? 'Playwright MCP' : 'browser panel';
             var clickFeed = (clickExtract.text
@@ -2279,7 +2363,7 @@ async function _runBrowserActionSequence(widgets, convId, initialBrowserTabIds) 
       // new-tab with URL — auto-extract the loaded page
       if (w.action.action === 'new-tab' && w.action.url) {
         try {
-          var ntExtract = await executeBrowserAction({ action: 'extract' });
+          var ntExtract = await executeBrowserAction({ action: 'extract', target: w.action.target });
           var ntFeed = 'Opened new tab and extracted page:\n\n**Title:** ' + (ntExtract.title||'') + '\n**URL:** ' + (ntExtract.url||'') + '\n\n' + (ntExtract.text||'').slice(0, 10000)
 ;
           await browserFeedAI(ntFeed, convId);
@@ -2288,7 +2372,7 @@ async function _runBrowserActionSequence(widgets, convId, initialBrowserTabIds) 
       // switch-tab — tell AI which tab is now active + auto-extract
       if (w.action.action === 'switch-tab') {
         try {
-          var stExtract = await executeBrowserAction({ action: 'extract' });
+          var stExtract = await executeBrowserAction({ action: 'extract', target: w.action.target });
           var stFeed = 'Switched to tab: **' + (result.title||'') + '** (' + (result.url||'') + ')\n\n' + (stExtract.text||'').slice(0, 10000)
 ;
           await browserFeedAI(stFeed, convId);

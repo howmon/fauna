@@ -8,6 +8,9 @@ import { resolveBrowserExtensionRoot } from '../lib/verification-command.js';
 const source = fs.readFileSync(path.join(process.cwd(), 'public/js/browser.js'), 'utf8');
 const chatSource = fs.readFileSync(path.join(process.cwd(), 'public/js/chat.js'), 'utf8');
 const shellSource = fs.readFileSync(path.join(process.cwd(), 'public/js/shell.js'), 'utf8');
+const mainSource = fs.readFileSync(path.join(process.cwd(), 'main.js'), 'utf8');
+const preloadSource = fs.readFileSync(path.join(process.cwd(), 'main-preload.js'), 'utf8');
+const serverSource = fs.readFileSync(path.join(process.cwd(), 'server.js'), 'utf8');
 
 it('does not turn explicitly excluded UI work into mandatory browser verification', () => {
   expect(isUiChange('Fix mesh.mjs. Keep this a controller module: no UI, dependencies or settings changes.', ['mesh.mjs'])).toBe(false);
@@ -42,6 +45,61 @@ it('scopes extension verification from real manifests without exempting web or m
 });
 
 describe('browser backend routing', () => {
+  it('defaults to internal ownership and rejects conflicting target aliases', () => {
+    const context = vm.createContext({});
+    const start = source.indexOf('function _normalizeBrowserAction');
+    const end = source.indexOf('function _mapBrowserActionToExtAction', start);
+    vm.runInContext(source.slice(start, end), context);
+    expect(context._normalizeBrowserAction({ action: 'navigate' }).target).toBe('internal');
+    expect(context._normalizeBrowserAction({ action: 'navigate', target: 'isolated' }).target).toBe('isolated');
+    expect(() => context._normalizeBrowserAction({ action: 'navigate', target: 'isolated', forceInternal: true }))
+      .toThrow(/cannot combine/);
+  });
+
+  function playwrightTranslationHarness() {
+    const calls = [];
+    const context = vm.createContext({
+      console,
+      window: { confirm: vi.fn(() => true) },
+      state: { currentId: 'conversation-a', activeProjectId: null },
+      getConv: () => ({ id: 'conversation-a' }),
+      fetch: vi.fn(async (_url, options) => {
+        calls.push(JSON.parse(options.body));
+        return { ok: true, status: 200, json: async () => ({ result: { ok: true } }) };
+      }),
+    });
+    const start = source.indexOf('var _playwrightDeferredByConv = {};');
+    const end = source.indexOf('async function _executeBrowserActionViaExtension', start);
+    vm.runInContext(source.slice(start, end), context);
+    return { calls, run: action => context._executeBrowserActionViaPlaywright(action) };
+  }
+
+  it('preserves fresh snapshot refs for menu and popover interactions', async () => {
+    const harness = playwrightTranslationHarness();
+    await harness.run({ action: 'click', ref: 'e17', selector: '#stale-menu', text: 'Account menu' });
+    await harness.run({ action: 'select', ref: 'e23', selector: '#stale-option', label: 'Status', value: 'Open' });
+    expect(harness.calls.map(call => ({ tool: call.tool, args: call.args }))).toEqual([
+      { tool: 'browser_click', args: { target: 'e17', element: 'Account menu' } },
+      { tool: 'browser_select_option', args: { target: 'e23', element: 'Status', values: ['Open'] } },
+    ]);
+  });
+
+  it('maps multi-field forms and normalized keyboard actions to Playwright MCP', async () => {
+    const harness = playwrightTranslationHarness();
+    await harness.run({ action: 'fill-form', fields: [
+      { name: 'Email', type: 'textbox', ref: 'e4', value: 'person@example.com' },
+      { name: 'Remember me', type: 'checkbox', selector: '#remember', value: true },
+    ] });
+    await harness.run({ action: 'keyboard', key: 'Escape' });
+    expect(harness.calls.map(call => ({ tool: call.tool, args: call.args }))).toEqual([
+      { tool: 'browser_fill_form', args: { fields: [
+        { name: 'Email', type: 'textbox', target: 'e4', value: 'person@example.com' },
+        { name: 'Remember me', type: 'checkbox', target: '#remember', value: 'true' },
+      ] } },
+      { tool: 'browser_press_key', args: { key: 'Escape' } },
+    ]);
+  });
+
   it.each([
     [{ id: 'desktop-chat' }, null, true],
     [{ id: 'desktop-chat', _streaming: true }, null, false],
@@ -85,11 +143,22 @@ describe('browser backend routing', () => {
         tagName: 'BUTTON', scrollIntoView() {}, focus() {}, getClientRects: () => [1], getAttribute: () => null,
         click() { outcome.innerText = 'After'; if (consoleError) tab.consoleLogs.push({ level: 'error', text: 'UI crashed' }); },
       };
+      const select = {
+        tagName: 'SELECT', value: 'Open', disabled: false, readOnly: false,
+        options: [{ value: 'Open', text: 'Open', selected: true }, { value: 'Closed', text: 'Closed', selected: false }],
+        scrollIntoView() {}, getClientRects: () => [1], getAttribute: () => null,
+        dispatchEvent(event) {
+          const selected = this.options.find(option => option.selected);
+          if (selected) this.value = selected.value;
+          if (event.type === 'change') outcome.innerText = this.value;
+        },
+      };
       const domContext = vm.createContext({
         document: {
-          querySelector: selector => selector === '#submit' && !missing ? button : null,
+          querySelector: selector => selector === '#submit' && !missing ? button : selector === '#status' ? select : null,
           querySelectorAll: selector => selector === '#outcome' ? [outcome] : [],
         },
+        Event: class { constructor(type) { this.type = type; } },
         getComputedStyle: () => ({ visibility: 'visible',
           getPropertyValue: name => themed && ['padding-left', '--spacing'].includes(name) ? '6px' : '0px' }),
       });
@@ -102,7 +171,7 @@ describe('browser backend routing', () => {
       };
       const tab = { wv, consoleLogs: [] };
       const context = vm.createContext({
-        _normalizeBrowserAction: action => action,
+        _normalizeBrowserAction: action => ({ target: 'internal', ...action }),
         getActiveWebview: () => noWebview ? null : wv,
         _getConvTabs: () => [tab], openBrowserPane() {},
         browserNavigateTo: next => { url = next; listeners.get('did-stop-loading')?.(); },
@@ -133,6 +202,14 @@ describe('browser backend routing', () => {
       expect(evidence).toMatchObject({ ok: true, source: 'internal', consoleChecked: true,
         checks: [{ actual: 'After', expected: 'After', ok: true }] });
       expect(passedBrowserVerification(evidence)).toBe(true);
+    });
+
+    it('selects form values inside the internal browser journey', async () => {
+      const evidence = await journeyHarness()({ ...journey, steps: [
+        { action: 'select', selector: '#status', value: 'Closed' },
+        { action: 'assert', selector: '#outcome', property: 'text', expected: 'Closed' },
+      ] });
+      expect(evidence).toMatchObject({ ok: true, checks: [{ actual: 'Closed', ok: true }] });
     });
 
     it('rejects navigation-only, failed interactions, wrong DOM outcomes and console errors', async () => {
@@ -169,10 +246,24 @@ describe('browser backend routing', () => {
   });
 
   it('keeps native fauna_browser calls internal before backend arbitration', () => {
-    expect(chatSource).toContain("Object.assign({}, ev.args || {}, { forceInternal: true })");
-    expect(source).toContain("var explicitlyIsolated = action.target === 'isolated'");
-    expect(source).toContain("var preferPlaywright = explicitlyIsolated || (!action.forceInternal && !isLocalUrl");
-    expect(source).toContain("Isolated browser action failed; it was not retried in the in-app or extension browser");
+    expect(chatSource).toContain("Object.assign({ target: 'internal' }, ev.args || {})");
+    expect(source).toContain("if (action.target === 'isolated')");
+    expect(source).toContain("if (action.target === 'extension')");
+    expect(source).not.toContain('var preferPlaywright =');
+    expect(source).toContain('Internal target owns the visible Fauna webview for the entire action chain.');
+    expect(source).toContain("{ action: 'extract', target: w.action.target }");
+  });
+
+  it('keeps internal popups in Fauna and starts isolated Playwright lazily', () => {
+    const attachStart = mainSource.indexOf("win.webContents.on('did-attach-webview'");
+    const attachEnd = mainSource.indexOf('\n  });', attachStart) + 6;
+    const attachHandler = mainSource.slice(attachStart, attachEnd);
+    expect(attachHandler).toContain("win.webContents.send('fauna:browser-popup'");
+    expect(attachHandler).not.toContain('shell.openExternal');
+    expect(preloadSource).toContain('onBrowserPopup(callback)');
+    expect(source).toContain('window.faunaApp.onBrowserPopup(function(payload)');
+    expect(serverSource).toContain("const EAGER_PLAYWRIGHT_STARTUP = process.env.FAUNA_EAGER_PLAYWRIGHT_STARTUP === '1';");
+    expect(serverSource).toContain('if (EAGER_PLAYWRIGHT_STARTUP)');
   });
 
   it('uses a fixed public-page reader for intent-authorized research', () => {
