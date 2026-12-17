@@ -33,6 +33,10 @@ export function resolveModelCapabilities({ providerId = 'copilot', model = '', s
     caps.temperature = false;
   }
 
+  if (/avocet/.test(normalized)) {
+    caps.temperature = false;
+  }
+
   if (/gpt-5-4|gpt-54|gpt-5-5|gpt-55/.test(normalized)) {
     caps.reasoningEffort = false;
   }

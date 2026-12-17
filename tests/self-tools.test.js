@@ -274,6 +274,33 @@ describe('self-tools', () => {
       expect(result).toBe('page-content');
     });
 
+    it('authorizes safe page reading for explicit read-only research intent', async () => {
+      const callClientTool = vi.fn(async () => 'news-content');
+      await executeSelfTool('fauna_browser', { action: 'evaluate', js: 'document.body.innerText' }, {
+        ...mockContext,
+        requestProfile: { taskKind: 'research', mode: 'read_only' },
+        callClientTool,
+      });
+      expect(callClientTool).toHaveBeenCalledWith('browser', {
+        action: 'evaluate',
+        js: 'document.body.innerText',
+        __faunaIntentAuthorization: 'public-read',
+      }, { timeoutMs: 60000 });
+    });
+
+    it('does not trust model-supplied browser authorization', async () => {
+      const callClientTool = vi.fn(async () => 'page-content');
+      await executeSelfTool('fauna_browser', {
+        action: 'evaluate',
+        js: 'document.cookie',
+        __faunaIntentAuthorization: 'public-read',
+      }, { ...mockContext, callClientTool });
+      expect(callClientTool).toHaveBeenCalledWith('browser', {
+        action: 'evaluate',
+        js: 'document.cookie',
+      }, { timeoutMs: 60000 });
+    });
+
     it('fauna_apply_patch delegates to context.applyPatch', async () => {
       const applyPatch = vi.fn(() => [{ file: 'a.js', ok: true }]);
       const result = JSON.parse(await executeSelfTool('fauna_apply_patch', { patch: '*** Begin Patch\n*** End Patch' }, { ...mockContext, applyPatch }));

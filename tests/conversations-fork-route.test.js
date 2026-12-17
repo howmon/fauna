@@ -53,3 +53,30 @@ describe('conversation fork route', () => {
     expect(res.body.conversation.messages.map(message => message.id)).toEqual(['m1', 'm2']);
   });
 });
+
+describe('conversation auxiliary model routes', () => {
+  it('uses the requested avocet model without unsupported temperature', async () => {
+    const create = vi.fn(async () => ({
+      choices: [{ message: { content: '["Run the tests","Review the diff","Build the app"]' } }],
+    }));
+    const routes = new Map();
+    const app = {};
+    for (const method of ['get', 'post', 'put', 'delete']) {
+      app[method] = (route, handler) => routes.set(`${method.toUpperCase()} ${route}`, handler);
+    }
+    registerConversationRoutes(app, {
+      fs: {}, path: {}, configDir: '/tmp', conversationStore: {},
+      getCopilotClient: () => ({ chat: { completions: { create } } }),
+    });
+
+    const res = response();
+    await routes.get('POST /api/conversation-suggestions')({
+      body: { model: 'avocet', messages: [{ role: 'user', content: 'Fix the tests' }] },
+    }, res);
+
+    expect(create).toHaveBeenCalledOnce();
+    expect(create.mock.calls[0][0]).toMatchObject({ model: 'avocet', max_tokens: 120 });
+    expect(create.mock.calls[0][0]).not.toHaveProperty('temperature');
+    expect(res.body.suggestions).toEqual(['Run the tests', 'Review the diff', 'Build the app']);
+  });
+});

@@ -175,6 +175,12 @@ describe('browser backend routing', () => {
     expect(source).toContain("Isolated browser action failed; it was not retried in the in-app or extension browser");
   });
 
+  it('uses a fixed public-page reader for intent-authorized research', () => {
+    expect(source).toContain("action.__faunaIntentAuthorization === 'public-read'");
+    expect(source).toContain('args.function = _PUBLIC_PAGE_READER');
+    expect(source).toContain('Public page reading is limited to public HTTP(S) pages');
+  });
+
   it('defers mixed browser actions until shell results settle', () => {
     expect(chatSource).toContain('var deferBrowserActions = shellBlocks > 0;');
     expect(chatSource).toContain('extractAndRenderBrowserActions(buffer, msgEl, false, convId, deferBrowserActions)');

@@ -22,6 +22,13 @@ describe('model capability compatibility', () => {
     expect(params).not.toHaveProperty('reasoning_effort');
   });
 
+  it('removes unsupported temperature for avocet', () => {
+    const caps = resolveModelCapabilities({ model: 'avocet' });
+    const params = applyModelRequestCompatibility({ model: 'avocet', temperature: 0.7, max_tokens: 50 }, caps);
+    expect(params).not.toHaveProperty('temperature');
+    expect(params.max_tokens).toBe(50);
+  });
+
   it('strips tools and stream usage for providers that do not support them', () => {
     const caps = resolveModelCapabilities({
       providerId: 'openai-compat',

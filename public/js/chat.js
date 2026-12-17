@@ -721,7 +721,7 @@ function _doGenerateContextualSuggestions(convId) {
   fetch('/api/conversation-suggestions', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ messages: recent, model: 'gpt-4.1-mini' })
+    body: JSON.stringify({ messages: recent, model: conv.model || state.model })
   }).then(function(r) { return r.json(); }).then(function(data) {
     var items = (data && Array.isArray(data.suggestions)) ? data.suggestions : [];
     // Only cache REAL results. Caching an empty array (transient model failure /

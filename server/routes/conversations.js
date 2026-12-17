@@ -2,6 +2,7 @@ import { createConversationStore, PayloadTooLargeError, migrateLegacyToSplit } f
 import { extractFacts as extractMemoryFacts } from '../lib/memory-extractor.js';
 import { getProject } from '../../project-manager.js';
 import { generateMini, tryMini, isModelCached as isMiniCached, warmupMini, getMiniModelId, isLocalMiniEnabled } from '../llm/local-mini.js';
+import { applyModelRequestCompatibility, resolveModelCapabilities } from '../llm/model-capabilities.js';
 import * as syncEngine from '../lib/sync-engine.js';
 
 // Normalize a model-generated title: strip wrapping quotes, a leading "Title:"
@@ -16,6 +17,15 @@ function _cleanTitle(raw) {
   t = t.replace(/^["'`*_\s]+|["'`*_.\s]+$/g, '');
   t = t.replace(/\s+/g, ' ').trim();
   return t.slice(0, 80);
+}
+
+function _auxiliaryCompletionRequest({ model, messages, maxTokens, temperature }) {
+  return applyModelRequestCompatibility({
+    model,
+    messages,
+    max_tokens: maxTokens,
+    temperature,
+  }, resolveModelCapabilities({ providerId: 'copilot', model }));
 }
 
 
@@ -287,16 +297,16 @@ export function registerConversationRoutes(app, deps) {
       // requested model first, then fall back to the reliable OpenAI minis so a
       // transient empty response doesn't poison the title.
       const client = getCopilotClient();
-      const chain = [reqModel || 'gpt-4.1', 'gpt-4.1-mini', 'gpt-4.1']
+      const chain = [reqModel || 'gpt-4.1', 'gpt-4.1']
         .filter((m, i, a) => m && a.indexOf(m) === i);
       for (const m of chain) {
         try {
-          const completion = await client.chat.completions.create({
+          const completion = await client.chat.completions.create(_auxiliaryCompletionRequest({
             model: m,
             messages: titleMessages,
-            max_tokens: 50,
+            maxTokens: 50,
             temperature: 0.7,
-          });
+          }));
           const title = _cleanTitle(completion.choices?.[0]?.message?.content);
           if (title) return res.json({ title, source: 'copilot', model: m });
         } catch (e) {
@@ -411,17 +421,17 @@ export function registerConversationRoutes(app, deps) {
       // (discovered gh token, no separate AI key). claude-* can return empty
       // choices on this endpoint, so default to the OpenAI minis.
       const client = getCopilotClient();
-      const primary = reqModel || 'gpt-4.1-mini';
+      const primary = reqModel || 'gpt-4.1';
       const chain = [primary, 'gpt-4.1'].filter((m, i, a) => a.indexOf(m) === i);
       let suggestions = [];
       for (const m of chain) {
         try {
-          const completion = await client.chat.completions.create({
+          const completion = await client.chat.completions.create(_auxiliaryCompletionRequest({
             model: m,
             messages: sugMessages,
-            max_tokens: 120,
+            maxTokens: 120,
             temperature: 0.4,
-          });
+          }));
           suggestions = _parseSuggestionArray(completion.choices?.[0]?.message?.content);
           if (suggestions.length) break;
         } catch (e) {

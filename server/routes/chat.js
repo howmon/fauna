@@ -2296,6 +2296,7 @@ export function registerChatRoute(app, {
       const selfToolContext = {
         outputScope,
         signal: upstreamAbort.signal,
+        requestProfile,
         researchService,
         principal: req.body?.principalId || 'local-user',
         policyHash: crypto.createHash('sha256').update(JSON.stringify(effectiveToolPolicy || {})).digest('hex').slice(0, 16),

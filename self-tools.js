@@ -4361,7 +4361,13 @@ export async function executeSelfTool(toolName, args, context = {}) {
       if (typeof context.callClientTool !== 'function') {
         return JSON.stringify({ ok: false, error: 'fauna_browser is not available in this context (no renderer attached).' });
       }
-      return context.callClientTool('browser', args, { timeoutMs: 60000 }).then(
+      const { __faunaIntentAuthorization: _untrustedAuthorization, ...trustedBrowserArgs } = args;
+      const browserArgs = context.requestProfile?.taskKind === 'research'
+        && context.requestProfile?.mode === 'read_only'
+        && ['evaluate', 'eval'].includes(args.action)
+        ? { ...trustedBrowserArgs, __faunaIntentAuthorization: 'public-read' }
+        : trustedBrowserArgs;
+      return context.callClientTool('browser', browserArgs, { timeoutMs: 60000 }).then(
         function(result) {
           if (typeof result === 'string' && result.length > 8000) {
             return result.slice(0, 8000) + '\n…[truncated ' + (result.length - 8000) + ' chars]';

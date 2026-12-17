@@ -1005,6 +1005,15 @@ function _mapBrowserActionToExtAction(action) {
 
 var _playwrightDeferredByConv = {};
 
+var _PUBLIC_PAGE_READER = '() => {' +
+  'const h=location.hostname.toLowerCase();' +
+  'const privateHost=h==="localhost"||h==="::1"||h.endsWith(".local")||/^127\\./.test(h)||/^10\\./.test(h)||/^192\\.168\\./.test(h)||/^169\\.254\\./.test(h)||/^172\\.(1[6-9]|2\\d|3[01])\\./.test(h);' +
+  'if(!/^https?:$/.test(location.protocol)||privateHost)throw new Error("Public page reading is limited to public HTTP(S) pages");' +
+  'const root=document.querySelector("main,article,[role=main]")||document.body;' +
+  'const links=Array.from(root.querySelectorAll("a[href]"),a=>({text:(a.innerText||a.textContent||"").trim(),href:a.href})).filter(a=>a.text||a.href).slice(0,200);' +
+  'return {title:document.title,url:location.href,text:(root.innerText||root.textContent||"").slice(0,200000),links};' +
+'}';
+
 async function _executeBrowserActionViaPlaywright(action) {
   var tool, args;
   console.log('[Playwright MCP] attempting action:', action.action);
@@ -1188,8 +1197,12 @@ async function _executeBrowserActionViaPlaywright(action) {
 
   try {
     if (tool === 'browser_evaluate') {
-      if (!window.confirm('Allow this browser session to evaluate JavaScript on the current page?')) {
-        throw new Error('Browser evaluation was not approved');
+      if (action.__faunaIntentAuthorization === 'public-read') {
+        args.function = _PUBLIC_PAGE_READER;
+      } else {
+        if (!window.confirm('Allow this browser session to evaluate JavaScript on the current page?')) {
+          throw new Error('Browser evaluation was not approved');
+        }
       }
       args.__faunaApproved = true;
     }
