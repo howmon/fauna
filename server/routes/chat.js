@@ -4622,6 +4622,13 @@ export function registerChatRoute(app, {
             console.log('[chat] empty final response (finish_reason=' + (finishReason || 'unset') + ') — retrying once with thinking disabled');
             allMessages.push({ role: 'user', content: '[System: Your previous turn produced no visible text and no tool call. Do not sit silent. Either (a) call the appropriate tool to make progress on the user\'s request, or (b) produce a brief textual answer. If the user just confirmed a previously offered action, execute that action now with the correct tool. If you truly cannot proceed, respond with one sentence starting `BLOCKED:` and the exact reason.]' });
             // keep continueLoop = true
+          } else if (emptyFinalNudgeFired && !assistantText.trim() && pendingCalls.length === 0 && toolCallCount === 0) {
+            const error = 'Fauna could not complete your request. The model returned no answer and took no action, even after a retry.';
+            sendContent(error);
+            if (autonomousMode) send({ type: 'task_result', status: 'BLOCKED', content: error });
+            send({ type: 'done', finish_reason: 'empty_response', usage: streamUsage || null,
+              reasoning: sawReasoning ? { durationSeconds: reasoningStart ? Math.round((Date.now() - reasoningStart) / 1000) : null } : null });
+            continueLoop = false;
           // If this was an implementation request, read/search/audit tools are
           // not enough to terminate the turn. VS Code's agent loop keeps the
           // host in control until an edit/command mutation lands or the model

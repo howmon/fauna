@@ -167,6 +167,26 @@ describe('POST /api/chat lifecycle hooks', () => {
     fs.rmSync(workspaceRoot, { recursive: true, force: true });
   });
 
+  it('reports an incomplete mail check after two reasoning-only responses', async () => {
+    llm.create.mockImplementation(async () => (async function* () {
+      yield { choices: [{ delta: { reasoning_content: 'Check Microsoft 365 authentication, then look for recent mail.' } }] };
+      yield { choices: [{ delta: {}, finish_reason: 'stop' }] };
+    })());
+
+    const res = await app.invoke('POST', '/api/chat', {
+      body: { model: 'avocet', messages: [{ role: 'user', content: 'check my mail' }], clientContext: 'test' },
+    });
+    const events = parseSse(res.chunks);
+    expect(llm.create).toHaveBeenCalledTimes(2);
+    expect(events.some(event => event.type === 'reasoning' && event.summary)).toBe(true);
+    expect(events.some(event => event.type === 'tool_call')).toBe(false);
+    expect(events.filter(event => event.type === 'content').map(event => event.content).join(''))
+      .toContain('no answer and took no action');
+    expect(events.filter(event => event.type === 'done')).toEqual([
+      expect.objectContaining({ finish_reason: 'empty_response' }),
+    ]);
+  });
+
   it('grounds status answers in host state and disables execution tools', async () => {
     llm.supportsTools = true;
     mockTextStream('No command is running. Browser verification remains pending and has not started.');
