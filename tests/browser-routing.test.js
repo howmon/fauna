@@ -48,6 +48,56 @@ it('scopes extension verification from real manifests without exempting web or m
 });
 
 describe('browser backend routing', () => {
+  it('keeps a delayed chat browser request in its originating project after a switch', async () => {
+    const state = { currentId: 'b', activeProjectId: 'project-b' };
+    const pane = { classList: { add: vi.fn() }, addEventListener() {} };
+    const urlBar = { value: 'https://b.test/' };
+    function createView() {
+      const listeners = {};
+      return {
+        style: {}, setAttribute() {}, getURL() { return this.url; },
+        addEventListener(name, fn) { (listeners[name] ||= []).push(fn); }, removeEventListener() {},
+        async loadURL(url) {
+          this.url = url;
+          listeners['did-navigate'].forEach(fn => fn({ url }));
+          listeners['did-stop-loading'].forEach(fn => fn());
+        },
+      };
+    }
+    const visible = Object.assign(createView(), { url: urlBar.value, style: { display: 'flex' } });
+    const elements = { 'browser-pane': pane, 'browser-url-input': urlBar, 'browser-page-title': {},
+      'browser-webview-wrap': { appendChild() {} } };
+    let finish;
+    const response = new Promise(resolve => { finish = resolve; });
+    const context = vm.createContext({
+      state, convId: 'a', evt: { type: 'client_tool_pending', name: 'browser', callId: 'navigate-a',
+        args: { action: 'navigate', url: 'https://a.test/next', convId: 'b' } },
+      document: { getElementById: id => elements[id], createElement: createView },
+      _browserTabsByConv: { b: { activeTabId: 'b1', tabs: [{ id: 'b1', wv: visible, url: visible.url }] } },
+      _tabIdCounter: 0, _browserUA: '', _isElectronRenderer: true, _renderTabBar() {},
+      _restoreBrowserPaneWidth() {}, _waitForDomReady: async () => {}, getConv: id => ({ id }),
+      _normalizeBrowserAction: action => action, _browserJourneyBusy: false,
+      dbg() {}, setTimeout: fn => { queueMicrotask(fn); return 1; }, setInterval: () => 1, clearInterval() {},
+      fetch: async (_, opts) => finish(JSON.parse(opts.body)),
+    });
+    vm.runInContext(source.slice(source.indexOf('function _getConvBrowser('), source.indexOf('function _renderTabBar(')), context);
+    vm.runInContext(source.slice(source.indexOf('function _initWebviewEvents('), source.indexOf('function browserGo(')), context);
+    vm.runInContext(source.slice(source.indexOf('async function executeBrowserAction('), source.indexOf('var _browserJourneyBusy')), context);
+    const start = chatSource.indexOf("if (evt.type === 'client_tool_pending')");
+    vm.runInContext(chatSource.slice(start, chatSource.indexOf("if (evt.type === 'tool_permission_request')", start)), context);
+    expect(await response).toMatchObject({ result: { ok: true, url: 'https://a.test/next' } });
+    expect(visible.url).toBe('https://b.test/');
+    expect(visible.style.display).toBe('flex');
+    expect(context.getActiveWebview('a').style.display).toBe('none');
+    expect(urlBar.value).toBe('https://b.test/');
+    expect(pane.classList.add).not.toHaveBeenCalled();
+    state.currentId = 'a';
+    context._showConvBrowserTabs('a');
+    expect(visible.style.display).toBe('none');
+    expect(context.getActiveWebview('a').style.display).toBe('flex');
+    expect(urlBar.value).toBe('https://a.test/next');
+  });
+
   it('defaults to internal ownership and rejects conflicting target aliases', () => {
     const context = vm.createContext({});
     const start = source.indexOf('function _normalizeBrowserAction');
@@ -113,6 +163,7 @@ describe('browser backend routing', () => {
     const execute = vi.fn(async () => ({ ok: true, title: 'News' }));
     const context = vm.createContext({
       window: { faunaApp: { onBrowserTool: callback => { handler = callback; } } },
+      state: { currentId: conversation.id },
       getConv: () => conversation,
       executeBrowserAction: execute,
       executeExtAction: execute,
@@ -196,7 +247,7 @@ describe('browser backend routing', () => {
         clearTimeout() {}, setInterval: () => 1, clearInterval() {},
         Date, console, URL, _showToast: vi.fn(),
       });
-      const start = source.indexOf('async function executeBrowserAction(action)');
+      const start = source.indexOf('async function executeBrowserAction(');
       const end = source.indexOf("\nif (typeof window !== 'undefined' && window.faunaApp?.onBrowserTool)", start);
       vm.runInContext(source.slice(start, end), context);
       return action => context.executeBrowserAction(action);
@@ -316,7 +367,7 @@ describe('browser backend routing', () => {
     expect(source).toContain("if (action.target === 'isolated')");
     expect(source).toContain("if (action.target === 'extension')");
     expect(source).not.toContain('var preferPlaywright =');
-    expect(source).toContain('Internal target owns the visible Fauna webview for the entire action chain.');
+    expect(chatSource).toContain("executeBrowserAction(Object.assign({ target: 'internal' }, ev.args || {}), convId)");
     expect(source).toContain("{ action: 'extract', target: w.action.target }");
   });
 

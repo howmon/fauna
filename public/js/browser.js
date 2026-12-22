@@ -235,7 +235,8 @@ if (typeof window !== 'undefined' && window.faunaApp?.onBrowserPopup) {
       if (owner) ownerConvId = convId;
       return !!owner;
     });
-    browserAddTab(payload.url, ownerConvId || state.currentId);
+    if (ownerConvId) browserAddTab(payload.url, ownerConvId);
+    else dbg('Ignored browser popup without a matching source tab', 'warn');
   });
 }
 
@@ -364,7 +365,8 @@ function _ensureBrowserTab(convId) {
   if (tabs.length === 0) browserAddTab(null, convId);
 }
 
-function openBrowserPane(url) {
+function openBrowserPane(url, convId) {
+  var cid = convId || state.currentId;
   // Agent sandbox: check browser permission
   if (typeof isAgentActive === 'function' && isAgentActive()) {
     var perm = checkAgentPermission('browser');
@@ -375,13 +377,19 @@ function openBrowserPane(url) {
   }
   var pane = document.getElementById('browser-pane');
   if (!pane) return;
+  if (cid !== state.currentId) {
+    _ensureBrowserTab(cid);
+    if (url) browserNavigateTo(url, cid);
+    return;
+  }
   pane.classList.add('open');
   _restoreBrowserPaneWidth();
-  _ensureBrowserTab();
-  if (url) browserNavigateTo(url);
+  _ensureBrowserTab(cid);
+  if (url) browserNavigateTo(url, cid);
   pane.addEventListener('transitionend', function onTransEnd() {
     pane.removeEventListener('transitionend', onTransEnd);
-    var wv = getActiveWebview();
+    if (state.currentId !== cid) return;
+    var wv = getActiveWebview(cid);
     if (!wv) return;
     wv.style.opacity = '0.9999';
     requestAnimationFrame(function() { wv.style.opacity = ''; });
@@ -393,13 +401,13 @@ function closeBrowserPane() {
   if (pane) pane.classList.remove('open');
 }
 
-function browserNavigateTo(url) {
+function browserNavigateTo(url, convId) {
   if (!url) return;
   if (!/^(https?:|file:|about:|data:)/i.test(url)) url = 'https://' + url;
-  _ensureBrowserTab();
-  var wv = getActiveWebview();
+  _ensureBrowserTab(convId);
+  var wv = getActiveWebview(convId);
   if (!wv) return;
-  document.getElementById('browser-url-input').value = url;
+  if (!convId || convId === state.currentId) document.getElementById('browser-url-input').value = url;
   _waitForDomReady(wv).then(function() { wv.loadURL(url).catch(function() {}); });
 }
 
@@ -1036,14 +1044,14 @@ var _PUBLIC_PAGE_READER = '() => {' +
   'return {title:document.title,url:location.href,text:(root.innerText||root.textContent||"").slice(0,200000),links};' +
 '}';
 
-async function _executeBrowserActionViaPlaywright(action) {
+async function _executeBrowserActionViaPlaywright(action, convId) {
   var tool, args;
   console.log('[Playwright MCP] attempting action:', action.action);
 
-  var conv = (typeof getConv === 'function') ? getConv(state.currentId) : null;
+  var conv = (typeof getConv === 'function') ? getConv(convId || state.currentId) : null;
   var identity = {
-    sessionId: (conv && conv.id) || state.currentId || 'desktop-default',
-    projectId: (conv && conv.projectId) || state.activeProjectId || null,
+    sessionId: convId || (conv && conv.id) || state.currentId || 'desktop-default',
+    projectId: conv ? conv.projectId || null : (convId ? null : state.activeProjectId || null),
     runId: (conv && conv._activeRunId) || null
   };
 
@@ -1303,7 +1311,7 @@ async function _executeBrowserActionViaPlaywright(action) {
   }
 }
 
-async function _executeBrowserActionViaExtension(action) {
+async function _executeBrowserActionViaExtension(action, convId) {
   if (!_extConnectedBrowsers.length) return null;
   var mapped = _mapBrowserActionToExtAction(action);
   if (!mapped) return null;
@@ -1314,40 +1322,42 @@ async function _executeBrowserActionViaExtension(action) {
     'download', 'download:list', 'tab:group', 'tab:ungroup', 'wait-navigation'
   ]);
   if (!supported.has(mapped.action)) return null;
-  var result = await executeExtAction(mapped);
+  var result = await executeExtAction(mapped, convId);
   if (result && typeof result === 'object' && !result._browserActionSource) result._browserActionSource = 'extension';
   return result;
 }
 
-async function executeBrowserAction(action) {
+async function executeBrowserAction(action, convId) {
+  convId = convId || state.currentId;
+  if (convId && typeof getConv === 'function' && !getConv(convId)) throw new Error('Browser conversation no longer exists');
   action = _normalizeBrowserAction(action);
   if (action.action === 'verify') {
     if (action.target !== 'internal') throw new Error('Browser verification is only available in the internal Fauna browser');
-    return _verifyBrowserJourney(action);
+    return _verifyBrowserJourney(action, convId);
   }
   if (_browserJourneyBusy && action._journeyToken !== _browserJourneyToken) {
     return { ok: false, error: 'In-app browser is reserved for an active verification journey' };
   }
   if (action.target === 'isolated') {
-    var preferredPwResult = await _executeBrowserActionViaPlaywright(action);
+    var preferredPwResult = await _executeBrowserActionViaPlaywright(action, convId);
     if (preferredPwResult) return preferredPwResult;
     throw new Error('Isolated browser action failed; it was not retried in another browser target');
   }
   if (action.target === 'extension') {
-    var extensionResult = await _executeBrowserActionViaExtension(action);
+    var extensionResult = await _executeBrowserActionViaExtension(action, convId);
     if (extensionResult) return extensionResult;
     throw new Error('Browser extension action failed; it was not retried in another browser target');
   }
 
-  // Internal target owns the visible Fauna webview for the entire action chain.
-  var wv = getActiveWebview();
+  // Background turns own hidden tabs; never retarget them to the visible chat.
+  var wv = getActiveWebview(convId);
 
   if (action.action === 'navigate') {
-    openBrowserPane(); // opens pane + ensures a tab exists
-    wv = getActiveWebview();
+    openBrowserPane(null, convId);
+    wv = getActiveWebview(convId);
     if (!wv) throw new Error('No browser tab available');
 
-    var navConv = (typeof getConv === 'function') ? getConv() : null;
+    var navConv = (typeof getConv === 'function') ? getConv(convId) : null;
     // Wait for did-stop-loading (or 15s timeout) then a flat settle for SPA JS to run.
     // Also resolve early if the user pressed Stop — stopActiveBrowserWorkForCurrentConversation
     // already calls wv.stop() (which fires did-stop-loading), but poll _cancelled as a
@@ -1362,7 +1372,7 @@ async function executeBrowserAction(action) {
       }, 100);
       setTimeout(function() { clearInterval(cancelPoll); finish(); }, 15000);
     });
-    browserNavigateTo(action.url);
+    browserNavigateTo(action.url, convId);
     await loadDone;
     if (navConv && navConv._cancelled) return { ok: false, cancelled: true };
     // Brief settle for SPA hydration, but bail fast if the user hits Stop.
@@ -1397,7 +1407,7 @@ async function executeBrowserAction(action) {
       if (!fieldSelector) throw new Error('Internal fill-form fields require selectors');
       if (field.type === 'combobox') {
         await executeBrowserAction({ action: 'select', target: 'internal', selector: fieldSelector, value: field.value,
-          _journeyToken: action._journeyToken });
+          _journeyToken: action._journeyToken }, convId);
       } else if (field.type === 'checkbox' || field.type === 'radio') {
         var checked = String(field.value) === 'true';
         await wvExec(wv, '(function(){var el=document.querySelector(' + JSON.stringify(fieldSelector) + ');' +
@@ -1405,7 +1415,7 @@ async function executeBrowserAction(action) {
           'el.dispatchEvent(new Event("input",{bubbles:true}));el.dispatchEvent(new Event("change",{bubbles:true}));})()');
       } else {
         await executeBrowserAction({ action: 'type', target: 'internal', selector: fieldSelector, value: field.value,
-          _journeyToken: action._journeyToken });
+          _journeyToken: action._journeyToken }, convId);
       }
     }
     return { ok: true, fields: action.fields.length };
@@ -1513,7 +1523,7 @@ async function executeBrowserAction(action) {
         wv.addEventListener('did-stop-loading', onStop);
         setTimeout(resolve, 15000);
       });
-      browserNavigateTo(href);
+      browserNavigateTo(href, convId);
       await navDone;
       await new Promise(function(r) { setTimeout(r, 600); });
     } else {
@@ -1566,7 +1576,7 @@ async function executeBrowserAction(action) {
     return { ok: true, title: d.title, url: d.url, text: d.text.slice(0, 10000) + linksBlock };
 
   } else if (action.action === 'extract-forms') {
-    var extForms = await _executeBrowserActionViaExtension(action);
+    var extForms = await _executeBrowserActionViaExtension(action, convId);
     if (extForms) return extForms;
     throw new Error('extract-forms is only available through the browser extension');
 
@@ -1609,11 +1619,11 @@ async function executeBrowserAction(action) {
 
   } else if (action.action === 'new-tab') {
     // AI creates a new tab, optionally navigating to a URL
-    openBrowserPane();
-    var newTabId = browserAddTab(action.url || null);
+    openBrowserPane(null, convId);
+    var newTabId = browserAddTab(action.url || null, convId);
     if (action.url) {
       // Wait for page to load
-      var newWv = getActiveWebview();
+      var newWv = getActiveWebview(convId);
       if (newWv) {
         var ntLoadDone = new Promise(function(resolve) {
           var onStop = function() { newWv.removeEventListener('did-stop-loading', onStop); resolve(); };
@@ -1624,12 +1634,12 @@ async function executeBrowserAction(action) {
         await new Promise(function(r) { setTimeout(r, 800); });
       }
     }
-    var tabs = _getConvTabs();
+    var tabs = _getConvTabs(convId);
     return { ok: true, tabId: newTabId, tabIndex: tabs.length - 1, totalTabs: tabs.length };
 
   } else if (action.action === 'switch-tab') {
     // AI switches to a specific tab by index (0-based) or by tabId
-    var convTabs = _getConvTabs();
+    var convTabs = _getConvTabs(convId);
     var targetTab;
     if (typeof action.index === 'number') {
       targetTab = convTabs[action.index];
@@ -1637,12 +1647,12 @@ async function executeBrowserAction(action) {
       targetTab = convTabs.find(function(t) { return t.id === action.tabId; });
     }
     if (!targetTab) throw new Error('Tab not found — index: ' + action.index + ', tabId: ' + action.tabId + ', available: ' + convTabs.length + ' tabs');
-    browserSwitchTab(targetTab.id);
+    browserSwitchTab(targetTab.id, convId);
     return { ok: true, tabId: targetTab.id, title: targetTab.title, url: targetTab.url };
 
   } else if (action.action === 'close-tab') {
     // AI closes a tab by index or tabId
-    var ct = _getConvTabs();
+    var ct = _getConvTabs(convId);
     var toClose;
     if (typeof action.index === 'number') {
       toClose = ct[action.index];
@@ -1650,16 +1660,16 @@ async function executeBrowserAction(action) {
       toClose = ct.find(function(t) { return t.id === action.tabId; });
     } else {
       // Close active tab
-      toClose = ct.find(function(t) { return t.id === _getConvActiveTabId(); });
+      toClose = ct.find(function(t) { return t.id === _getConvActiveTabId(convId); });
     }
     if (!toClose) throw new Error('Tab not found to close');
-    browserCloseTab(toClose.id);
-    return { ok: true, closed: toClose.id, remainingTabs: _getConvTabs().length };
+    browserCloseTab(toClose.id, convId);
+    return { ok: true, closed: toClose.id, remainingTabs: _getConvTabs(convId).length };
 
   } else if (action.action === 'list-tabs') {
     // AI lists all open tabs for the current conversation
-    var lt = _getConvTabs();
-    var activeId = _getConvActiveTabId();
+    var lt = _getConvTabs(convId);
+    var activeId = _getConvActiveTabId(convId);
     var tabList = lt.map(function(t, i) {
       return { index: i, tabId: t.id, title: t.title || 'New Tab', url: t.url || 'about:blank', active: t.id === activeId };
     });
@@ -1667,7 +1677,7 @@ async function executeBrowserAction(action) {
 
   } else if (action.action === 'extract-all') {
     // AI extracts content from ALL tabs in the current conversation
-    var allTabs = _getConvTabs();
+    var allTabs = _getConvTabs(convId);
     var extractResults = [];
     for (var eti = 0; eti < allTabs.length; eti++) {
       var et = allTabs[eti];
@@ -1685,8 +1695,8 @@ async function executeBrowserAction(action) {
 
   } else if (action.action === 'console-logs') {
     // AI reads console output (errors, warnings, logs) from the active tab
-    var clTabs = _getConvTabs();
-    var clActiveId = _getConvActiveTabId();
+    var clTabs = _getConvTabs(convId);
+    var clActiveId = _getConvActiveTabId(convId);
     var clTab;
     if (typeof action.index === 'number') {
       clTab = clTabs[action.index];
@@ -1711,8 +1721,8 @@ async function executeBrowserAction(action) {
 
   } else if (action.action === 'clear-console') {
     // Clear console logs for the active tab
-    var ccTabs = _getConvTabs();
-    var ccTab = ccTabs.find(function(t) { return t.id === _getConvActiveTabId(); });
+    var ccTabs = _getConvTabs(convId);
+    var ccTab = ccTabs.find(function(t) { return t.id === _getConvActiveTabId(convId); });
     if (ccTab) ccTab.consoleLogs = [];
     return { ok: true, cleared: true };
 
@@ -1730,11 +1740,11 @@ async function executeBrowserAction(action) {
 
   } else if (action.action === 'crawl') {
     if (!wv) {
-      openBrowserPane();
-      wv = getActiveWebview();
+      openBrowserPane(null, convId);
+      wv = getActiveWebview(convId);
       if (!wv) throw new Error('Browser pane not available — could not open for crawl');
     }
-    return await _crawlSite(wv, action);
+    return await _crawlSite(wv, action, convId);
   }
 
   throw new Error('Unknown action: ' + action.action);
@@ -1761,7 +1771,7 @@ function _observeJourneyDrop(selector, timeout) {
   });
 }
 
-async function _verifyBrowserJourney(action) {
+async function _verifyBrowserJourney(action, convId) {
   var evidence = { ok: false, kind: 'browser-journey', source: 'internal',
     navigated: false, consoleChecked: false, consoleErrors: [], steps: [], checks: [] };
   if (_browserJourneyBusy) return Object.assign(evidence, { error: 'Another browser journey is running; retry when it finishes.' });
@@ -1790,10 +1800,10 @@ async function _verifyBrowserJourney(action) {
       }
     });
     if (!hasOutcome) throw new Error('A DOM assertion after a click/type interaction is required');
-    openBrowserPane();
-    var wv = getActiveWebview();
+    openBrowserPane(null, convId);
+    var wv = getActiveWebview(convId);
     if (!wv) throw new Error('In-app browser unavailable');
-    var tab = _getConvTabs().find(function(t) { return t.wv === wv; });
+    var tab = _getConvTabs(convId).find(function(t) { return t.wv === wv; });
     if (!tab) throw new Error('In-app console capture unavailable');
     evidence.tabId = tab.id;
     var previousUrl = wv.getURL();
@@ -1801,14 +1811,14 @@ async function _verifyBrowserJourney(action) {
     tab.consoleLogs = [];
     var started = Date.now();
     var nav = await executeBrowserAction({ action: 'navigate', url: action.url, forceInternal: true,
-      _journeyToken: _browserJourneyToken });
+      _journeyToken: _browserJourneyToken }, convId);
     if (!nav.ok) throw new Error(nav.error || 'Navigation cancelled');
     evidence.navigated = true;
     evidence.startUrl = wv.getURL();
     evidence.wasCurrentPage = previousUrl === evidence.startUrl;
     for (var step of action.steps) {
       if (Date.now() - started > 45000) throw new Error('Browser journey timed out');
-      if (getActiveWebview() !== wv) throw new Error('Browser target changed during verification');
+      if (getActiveWebview(convId) !== wv) throw new Error('Browser target changed during verification');
       if (step.action !== 'assert') {
         if (step.action !== 'press') {
           var usable = await wvExec(wv, '(function(){var el=document.querySelector(' + JSON.stringify(step.selector) +
@@ -1828,7 +1838,7 @@ async function _verifyBrowserJourney(action) {
           continue;
         }
         var result = await executeBrowserAction(Object.assign({}, step, { forceInternal: true,
-          _journeyToken: _browserJourneyToken }));
+          _journeyToken: _browserJourneyToken }), convId);
         evidence.steps.push({ action: step.action, selector: step.selector, ok: result.ok === true });
         if (!result.ok) throw new Error(result.error || 'Interaction failed');
       } else {
@@ -1857,8 +1867,8 @@ async function _verifyBrowserJourney(action) {
       }
     }
     await new Promise(function(r) { setTimeout(r, 200); });
-    if (getActiveWebview() !== wv) throw new Error('Browser target changed during verification');
-    var conv = typeof getConv === 'function' ? getConv() : null;
+    if (getActiveWebview(convId) !== wv) throw new Error('Browser target changed during verification');
+    var conv = typeof getConv === 'function' ? getConv(convId) : null;
     if (conv && conv._cancelled) throw new Error('Browser verification cancelled');
     evidence.url = wv.getURL();
     evidence.consoleErrors = (tab.consoleLogs || []).filter(function(l) { return l.level === 'error'; }).map(function(l) { return l.text; });
@@ -1870,7 +1880,7 @@ async function _verifyBrowserJourney(action) {
     evidence.ok = true;
   } catch (error) {
     evidence.error = error.message;
-    if (evidence.navigated && tab && getActiveWebview() === wv) {
+    if (evidence.navigated && tab && getActiveWebview(convId) === wv) {
       evidence.url = wv.getURL();
       evidence.consoleErrors = (tab.consoleLogs || []).filter(function(l) { return l.level === 'error'; }).map(function(l) { return l.text; });
       evidence.consoleChecked = true;
@@ -1885,7 +1895,7 @@ if (typeof window !== 'undefined' && window.faunaApp?.onBrowserTool) {
   window.faunaApp.onBrowserTool(function(ev) {
     // Headless tasks use the same visible native panel, never an external
     // Playwright session. Refuse rather than steal a user's active chat.
-    var conv = typeof getConv === 'function' ? getConv() : null;
+    var conv = typeof getConv === 'function' ? getConv(state.currentId) : null;
     var result = conv && (conv._streaming || (ev.conversationId && conv.id !== ev.conversationId))
       ? Promise.resolve({ ok: false, error: 'In-app browser busy or attached to a different conversation' })
       : ev.args && ev.args.target === 'extension'
@@ -1907,7 +1917,7 @@ if (typeof window !== 'undefined' && window.faunaApp?.onBrowserTool) {
 // extraction, visits each page, captures console errors/warnings + titles,
 // and returns a structured report the AI can summarise or act on.
 
-async function _crawlSite(wv, opts) {
+async function _crawlSite(wv, opts, convId) {
   var startUrl = opts.url;
   if (!startUrl) return { ok: false, error: 'url required for crawl' };
 
@@ -1942,14 +1952,14 @@ async function _crawlSite(wv, opts) {
     if (statusEl) statusEl.textContent = 'Crawling ' + (results.length + 1) + '/' + maxPages + '\u2026';
 
     // Clear tab console buffer so we only capture logs for this page
-    var convTabs = _getConvTabs();
-    var tab = convTabs.find(function(t) { return t.id === _getConvActiveTabId(); });
+    var convTabs = _getConvTabs(convId);
+    var tab = convTabs.find(function(t) { return t.wv === wv; });
     if (tab) tab.consoleLogs = [];
 
     // Navigate + wait for load
     var navOk = false;
     try {
-      browserNavigateTo(current);
+      browserNavigateTo(current, convId);
       await new Promise(function(resolve) {
         var deadline = setTimeout(resolve, 12000);
         wv.addEventListener('did-stop-loading', function onDone() {
@@ -2040,6 +2050,7 @@ async function _crawlSite(wv, opts) {
 // ── browser-action rendering (like shell-exec but for webview) ─────────────
 
 function extractAndRenderBrowserActions(html, messageEl, isHistoryLoad, convId, deferRun) {
+  convId = convId || state.currentId;
   var container = messageEl.querySelector('.prose') || messageEl;
   var codeBlocks = container.querySelectorAll('code.language-browser-action, code.language-browser_action');
   if (!codeBlocks.length) return;
@@ -2158,7 +2169,7 @@ function extractAndRenderBrowserActions(html, messageEl, isHistoryLoad, convId, 
   var hasNav = actions.some(function(a) { return a.action === 'navigate' || a.action === 'new-tab'; });
   if (hasNav) {
     if (!(typeof state !== 'undefined' && state.playwrightMCPEnabled)) {
-      try { openBrowserPane(); } catch(e) { dbg('openBrowserPane: ' + e.message, 'err'); }
+      try { openBrowserPane(null, convId); } catch(e) { dbg('openBrowserPane: ' + e.message, 'err'); }
     }
   }
 
@@ -2239,7 +2250,8 @@ function _collapseCompletedChainActionMessage(widgets) {
 }
 
 async function _runBrowserActionSequence(widgets, convId, initialBrowserTabIds) {
-  var conv = getConv(convId || state.currentId);
+  convId = convId || state.currentId;
+  var conv = getConv(convId);
   var initialTabIds = Array.isArray(initialBrowserTabIds)
     ? initialBrowserTabIds.slice()
     : _getConvTabs(convId).map(function(t) { return t.id; });
@@ -2256,7 +2268,7 @@ async function _runBrowserActionSequence(widgets, convId, initialBrowserTabIds) 
     if (blockEl)  { blockEl.classList.add('running'); }
 
     try {
-      var result = await executeBrowserAction(w.action);
+      var result = await executeBrowserAction(w.action, convId);
       if (statusEl) {
         if (result.manual) {
           statusEl.className = 'ba-status manual';
@@ -2274,7 +2286,7 @@ async function _runBrowserActionSequence(widgets, convId, initialBrowserTabIds) 
         var hasFollowingExtract = widgets.slice(i + 1).some(function(fw) { return fw.action.action === 'extract'; });
         if (!hasFollowingExtract) {
           try {
-            var navExtract = await executeBrowserAction({ action: 'extract', target: w.action.target });
+            var navExtract = await executeBrowserAction({ action: 'extract', target: w.action.target }, convId);
 
             // Bot-block detection — pause and let the user decide before feeding AI
             var navBotChoice = await _handleBotBlockIfNeeded(navExtract, w.action.url, convId);
@@ -2388,7 +2400,7 @@ async function _runBrowserActionSequence(widgets, convId, initialBrowserTabIds) 
         var hasLaterExtract = widgets.slice(i + 1).some(function(fw) { return fw.action.action === 'extract'; });
         if (!hasLaterExtract) {
           try {
-            var clickExtract = await executeBrowserAction({ action: 'extract', target: w.action.target });
+            var clickExtract = await executeBrowserAction({ action: 'extract', target: w.action.target }, convId);
             var clickSrc  = clickExtract && clickExtract._browserActionSource;
             var clickFrom = clickSrc === 'playwright' ? 'Playwright MCP' : 'browser panel';
             var clickFeed = (clickExtract.text
@@ -2401,7 +2413,7 @@ async function _runBrowserActionSequence(widgets, convId, initialBrowserTabIds) 
       // new-tab with URL — auto-extract the loaded page
       if (w.action.action === 'new-tab' && w.action.url) {
         try {
-          var ntExtract = await executeBrowserAction({ action: 'extract', target: w.action.target });
+          var ntExtract = await executeBrowserAction({ action: 'extract', target: w.action.target }, convId);
           var ntFeed = 'Opened new tab and extracted page:\n\n**Title:** ' + (ntExtract.title||'') + '\n**URL:** ' + (ntExtract.url||'') + '\n\n' + (ntExtract.text||'').slice(0, 10000)
 ;
           await browserFeedAI(ntFeed, convId);
@@ -2410,7 +2422,7 @@ async function _runBrowserActionSequence(widgets, convId, initialBrowserTabIds) 
       // switch-tab — tell AI which tab is now active + auto-extract
       if (w.action.action === 'switch-tab') {
         try {
-          var stExtract = await executeBrowserAction({ action: 'extract', target: w.action.target });
+          var stExtract = await executeBrowserAction({ action: 'extract', target: w.action.target }, convId);
           var stFeed = 'Switched to tab: **' + (result.title||'') + '** (' + (result.url||'') + ')\n\n' + (stExtract.text||'').slice(0, 10000)
 ;
           await browserFeedAI(stFeed, convId);
@@ -2454,7 +2466,7 @@ async function _runBrowserActionSequence(widgets, convId, initialBrowserTabIds) 
       dbg('browser-action error: ' + e.message, 'err');
       // For all action types: auto-extract the current page and feed the error back
       // to the AI so it can recover (correct selectors, try a different approach, etc.)
-      var wvErr = getActiveWebview();
+      var wvErr = getActiveWebview(convId);
       if (wvErr) {
         try {
           var errJson = await wvErr.executeJavaScript('JSON.stringify({title:document.title,url:location.href,text:(document.body||{}).innerText||""})' );
@@ -2651,12 +2663,12 @@ async function browserFeedAI(content, convId) {
  * @param {object} action - the parsed action object from the code block
  * @returns {object} result from extension
  */
-async function executeExtAction(action) {
+async function executeExtAction(action, convId) {
   if (!action || typeof action.action !== 'string' || !action.action.trim()) {
     throw new Error('Invalid browser action payload');
   }
   action = _mapBrowserActionToExtAction(action) || action;
-  var target = _getLastBrowserExtTarget();
+  var target = _getLastBrowserExtTarget(convId);
   var tabId = action.tabId || target.tabId || null;
   var clientId = action.clientId || target.clientId || null;
   var browser = action.browser || target.browser || null;
@@ -2690,8 +2702,8 @@ async function executeExtAction(action) {
   return d;
 }
 
-function _getLastBrowserExtTarget() {
-  var conv = typeof getConv === 'function' ? getConv(state.currentId) : null;
+function _getLastBrowserExtTarget(convId) {
+  var conv = typeof getConv === 'function' ? getConv(convId || state.currentId) : null;
   if (!conv || !Array.isArray(conv.messages)) return {};
   for (var i = conv.messages.length - 1; i >= 0; i--) {
     var atts = conv.messages[i] && conv.messages[i].attachments;
@@ -2923,7 +2935,8 @@ function _hasDefinitiveFollowUp(widgets, i) {
 }
 
 async function _runExtActionSequence(widgets, convId) {
-  var conv = getConv(convId || state.currentId);
+  convId = convId || state.currentId;
+  var conv = getConv(convId);
   var i = 0;
   for (; i < widgets.length; i++) {
     if (conv && conv._cancelled) { _markRemainingCancelled(widgets, i); return; }
@@ -2935,7 +2948,7 @@ async function _runExtActionSequence(widgets, convId) {
     if (blockEl)  { blockEl.classList.add('running'); }
 
     try {
-      var result = await executeExtAction(w.action);
+      var result = await executeExtAction(w.action, convId);
 
       if (statusEl) { statusEl.className = 'ba-status ok'; statusEl.textContent = 'Done'; }
       if (blockEl)  { blockEl.classList.remove('running'); }
@@ -2968,7 +2981,7 @@ async function _runExtActionSequence(widgets, convId) {
         var hasFollowExt = _hasDefinitiveFollowUp(widgets, i);
         if (!hasFollowExt) {
           try {
-            var navRes = await executeExtAction({ action: 'extract' });
+            var navRes = await executeExtAction({ action: 'extract' }, convId);
             var navFeed = 'Navigated (ext) and extracted page:\n\n**Title:** ' + (navRes.title||'') +
               '\n**URL:** ' + (navRes.url||'') + '\n\n' + (navRes.text||'').slice(0, 12000) +
               '';
@@ -2984,7 +2997,7 @@ async function _runExtActionSequence(widgets, convId) {
             // Wait for the page to settle before checking — SPA routes and full-page
             // navigations both need time; 1000 ms covers most cases.
             await new Promise(function(r) { setTimeout(r, 1000); });
-            var clkRes = await executeExtAction({ action: 'extract' });
+            var clkRes = await executeExtAction({ action: 'extract' }, convId);
             var clkFeed = 'After click (ext) — page state (waited 1 s for navigation/SPA update):\n\n' +
               '**Title:** ' + (clkRes.title||'') + '\n**URL:** ' + (clkRes.url||'') +
               '\n\n' + (clkRes.text||'').slice(0, 12000) +
@@ -3002,7 +3015,7 @@ async function _runExtActionSequence(widgets, convId) {
           try {
             var feedDelay = (w.action.action === 'type') ? 1000 : 500;
             await new Promise(function(r) { setTimeout(r, feedDelay); });
-            var scrRes = await executeExtAction({ action: 'extract' });
+            var scrRes = await executeExtAction({ action: 'extract' }, convId);
             var scrFeed = 'After ' + w.action.action + ' (ext) — page state:\n\n' +
               '**Title:** ' + (scrRes.title||'') + '\n**URL:** ' + (scrRes.url||'') +
               '\n\n' + (scrRes.text||'').slice(0, 12000) +
@@ -3022,7 +3035,7 @@ async function _runExtActionSequence(widgets, convId) {
       if (w.action.action === 'snapshot' || w.action.action === 'snapshot-full') {
         if (result.base64) {
           var snapMime = result.mime || 'image/jpeg';
-          var snapTabInfo = await executeExtAction({ action: 'tab:info' }).catch(function() { return {}; });
+          var snapTabInfo = await executeExtAction({ action: 'tab:info' }, convId).catch(function() { return {}; });
           var snapUrl = snapTabInfo.url || 'browser';
           var snapLabel = snapUrl.length > 60 ? snapUrl.slice(0, 57) + '…' : snapUrl;
 
@@ -3097,7 +3110,7 @@ async function _runExtActionSequence(widgets, convId) {
         // intermediate feed starts a stream and the later result is dropped.
         if (!_hasDefinitiveFollowUp(widgets, i)) {
           try {
-            var swRes = await executeExtAction({ action: 'extract' });
+            var swRes = await executeExtAction({ action: 'extract' }, convId);
             var swFeed = (w.action.action === 'tab:switch' ? 'Switched to tab (ext)' : 'Opened new tab (ext)') +
               ':\n\n**Title:** ' + (swRes.title||'') + '\n**URL:** ' + (swRes.url||'') + '\n\n' + (swRes.text||'').slice(0, 12000) +
               '';
@@ -3116,7 +3129,7 @@ async function _runExtActionSequence(widgets, convId) {
         var hasFollowWait = _hasDefinitiveFollowUp(widgets, i);
         if (!hasFollowWait) {
           try {
-            var waitRes = await executeExtAction({ action: 'extract' });
+            var waitRes = await executeExtAction({ action: 'extract' }, convId);
             var waitFeed = 'After wait (ext) — page state:\n\n' +
               '**Title:** ' + (waitRes.title||'') + '\n**URL:** ' + (waitRes.url||'') +
               '\n\n' + (waitRes.text||'').slice(0, 12000) +

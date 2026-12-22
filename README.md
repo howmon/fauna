@@ -56,6 +56,8 @@ Long-response disclosures use an explicit keyboard-accessible button and preserv
 
 Hover over your message to see **Copy** and **Retry** above it, even partway through a long message. **Retry** sends the message again with its attachments. Earlier replies and your current draft stay intact.
 
+In-app browser tabs belong to the conversation that opened them. If you switch projects while an agent is browsing, its tabs stay in the background until you return to that conversation.
+
 **Sandbox** — Declared file paths only (`.ssh`/`.aws` always blocked). Shell command filtering. Custom tools run in isolated VM with 300s timeout, 5MB cap, 5 concurrent slots.
 
 **Automation** — Recorded workflows, cron-style heartbeat conversations, background task runner with status pane, Microsoft Teams bridge, Chrome side-panel extension with CDP automation.

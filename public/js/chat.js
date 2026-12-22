@@ -2305,7 +2305,7 @@ async function streamResponse(conv, retryAttachments) {
                 if (ev.name === 'browser' && typeof executeBrowserAction === 'function') {
                   // Browser ownership is explicit and sticky. Internal is the
                   // default; isolated and extension targets must be requested.
-                  executeBrowserAction(Object.assign({ target: 'internal' }, ev.args || {}))
+                  executeBrowserAction(Object.assign({ target: 'internal' }, ev.args || {}), convId)
                     .then(function(r) { reply({ result: r }); })
                     .catch(function(e) { reply({ error: e && e.message ? e.message : String(e) }); });
                 } else {

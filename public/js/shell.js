@@ -1280,6 +1280,7 @@ function reconcileDevServerPills(servers) {
 // pane. If no port is known yet (server still booting) we fall back to the
 // topbar dev-server manager.
 function openDevServerPill(regId) {
+  var convId = state.currentId;
   var openManager = function() {
     openPortsDashboard();
   };
@@ -1287,6 +1288,7 @@ function openDevServerPill(regId) {
   fetch('/api/dev-servers')
     .then(function(r) { return r.json(); })
     .then(function(d) {
+      if (state.currentId !== convId) return;
       var servers = (d && d.servers) || [];
       var entry = null;
       for (var i = 0; i < servers.length; i++) {
