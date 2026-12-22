@@ -101,7 +101,7 @@ import { buildDesignTaskContext } from '../../design-prompts.js';
 import { formatImageAssetContext, persistConversationImageAssets } from '../lib/attachment-assets.js';
 import { projectCapabilities } from '../lib/capability-projection.js';
 import { detectAutoVerifyCommand, resolveBrowserExtensionRoot, resolveVerificationRoot, validationCommandKeys } from '../../lib/verification-command.js';
-import { buildTaskRequirements, isImplementationIntent, TASK_FIDELITY_RULES } from '../lib/task-requirements.js';
+import { ACTION_APPROVALS, buildTaskRequirements, isImplementationIntent, orchestrationApproval, TASK_FIDELITY_RULES } from '../lib/task-requirements.js';
 import { createDefectEvidence } from '../lib/defect-evidence.js';
 import { coverageContext, createTurnRecovery, EDIT_ACTION } from '../lib/turn-recovery.js';
 import { executionRecoveryHint } from '../lib/execution-recovery.js';
@@ -992,14 +992,11 @@ export function registerChatRoute(app, {
       estimatedToolOutputTokens: Math.ceil(efficiency.toolOutputChars / 4),
       elapsedMs: Date.now() - efficiencyStartedAt,
     });
-    const approvalText = (() => {
-      const latest = [...messages].reverse().find(message => message?.role === 'user');
-      return typeof latest?.content === 'string' ? latest.content : '';
-    })();
-    if (/\[Fauna orchestration approval: more\]/i.test(approvalText)) {
+    const approval = !isDelegation && !noTools && !statusOnlyTurn && orchestrationApproval(messages);
+    if (approval === 'more') {
       efficiency.approvals++;
       sessionActionLimiter.allowMore(actionSessionId);
-    } else if (/\[Fauna orchestration approval: session\]/i.test(approvalText)) {
+    } else if (approval === 'session') {
       efficiency.approvals++;
       sessionActionLimiter.allowUnlimited(actionSessionId);
     }
@@ -1089,7 +1086,8 @@ export function registerChatRoute(app, {
     const previousRun = !isDelegation && !bodyHeadlessTask && !noTools && !statusOnlyTurn && req.body?.conversationId && runStore
       ? runStore.list({ conversationId: req.body.conversationId, kind: 'chat' }).find(run =>
         run.id !== requestedRunId && (run.projectId || null) === (projectId || null)) : null;
-    const unfinished = previousRun?.status === 'failed' && previousRun.unfinished?.root === verificationProjectRoot
+    const unfinished = (previousRun?.status === 'failed' || (approval && previousRun?.unfinished?.actionLimit))
+      && previousRun.unfinished?.root === verificationProjectRoot
       ? previousRun.unfinished : null;
     let actionCacheScope = null;
     let statusProcessContext = '';
@@ -3018,6 +3016,7 @@ export function registerChatRoute(app, {
       // Latest user message text — feeds the relevance scorer in
       // compressToolOutput so query-relevant rows survive compression.
       const _lastUserQuery = (() => {
+        if (approval) return taskRequirements.intent;
         for (let i = messages.length - 1; i >= 0; i--) {
           const m = messages[i];
           if (!isUserRequest(m)) continue;
@@ -3232,6 +3231,10 @@ export function registerChatRoute(app, {
       };
       const toolCallsSeen = new Map(); // deduplicate identical calls
       let requiresUserActionThisTurn = null;
+      let resumedActionSucceeded = false;
+      let resumedActionBlocked = false;
+      if (approval) allMessages.push({ role: 'system', content:
+        'Action budget extended. Resume the unfinished task with the next relevant tool now. Do not repeat completed edits. Existing permissions and verification requirements still apply.' });
       if (autonomousMode) {
         console.log('[chat] autonomousMode=on (projectId=' + (projectId || 'none') + ') caps: tools=unlimited continues=' + MAX_CONTINUES + ' halfStop=' + MAX_HALF_STOP_NUDGES);
       }
@@ -3637,7 +3640,7 @@ export function registerChatRoute(app, {
         let reasoningStart = null;
         let emittedTextThisIteration = false;
         // A rejected candidate must never reach SSE, durable replay or the widget renderer.
-        const holdAnswer = !!(autonomousMode || taskCoverage?.hasItems() || coverageRejection
+        const holdAnswer = !!(approval || autonomousMode || taskCoverage?.hasItems() || coverageRejection
           || browserVerificationRequired || codeMutationUsed || continuedText
           || (params.tools?.length && !statusOnlyTurn && !isOrchestratorTurn));
         const sendContent = (text) => {
@@ -4371,6 +4374,10 @@ export function registerChatRoute(app, {
                 });
               }
               if (toolFailed) toolFailureObserved = true;
+              if (approval && !ACTION_BUDGET_EXEMPT_TOOLS.has(toolName)) {
+                if (toolFailed) resumedActionBlocked = true;
+                else resumedActionSucceeded = true;
+              }
               if (actionRecord) turnLedger.settle(actionRecord, toolFailed ? 'failed' : 'completed', { observedEffect });
               clearInterval(toolProgressTimer);
               const elapsedMs = Math.max(0, Date.now() - toolStartedAt);
@@ -4467,12 +4474,12 @@ export function registerChatRoute(app, {
                     {
                       id: 'allow-more',
                       label: `Allow ${limit.max} more`,
-                      response: '[Fauna orchestration approval: more] Continue the unfinished task with another bounded action tranche.',
+                      response: ACTION_APPROVALS.more,
                     },
                     {
                       id: 'allow-session',
                       label: 'Allow for this session',
-                      response: '[Fauna orchestration approval: session] Continue the unfinished task without an action limit for this session.',
+                      response: ACTION_APPROVALS.session,
                     },
                     {
                       id: 'stop',
@@ -4481,6 +4488,15 @@ export function registerChatRoute(app, {
                     },
                   ],
                 };
+                await _flushParallel();
+                if (requiresUserActionThisTurn) {
+                  allMessages.push({ role: 'tool', tool_call_id: tc.id, content: 'Skipped: a previous action needs user input.' });
+                  continue;
+                }
+                if (durableRunId) runStore.update(durableRunId, { unfinished: {
+                  root: verificationProjectRoot, actionLimit: true, browser: browserVerificationRequired,
+                  changed: codeMutationUsed || !!resumedWork?.changed, defect: defect.snapshot(),
+                } });
                 const pause = durableRunId && runStore
                   ? runStore.pause(durableRunId, { type: 'user_action', prompt: action.prompt, payload: action })
                   : null;
@@ -4509,6 +4525,7 @@ export function registerChatRoute(app, {
               if (message) allMessages.push({ role: 'system', content: String(message) });
             }
             if (preHooks.blocked || preHooks.permissionDecision === 'deny') {
+              resumedActionBlocked = true;
               _traceToolDenied(toolName, preHooks.stopReason || 'PreToolUse hook denied');
               allMessages.push({ role: 'tool', tool_call_id: tc.id, content: preHooks.stopReason || `PreToolUse hook denied ${toolName}` });
               continue;
@@ -4516,6 +4533,7 @@ export function registerChatRoute(app, {
             const guardResult = await toolGuard.check(toolName, args);
 
             if (guardResult.action === 'deny') {
+              resumedActionBlocked = true;
               _traceToolDenied(toolName, guardResult.reason);
               allMessages.push({ role: 'tool', tool_call_id: tc.id, content: guardResult.reason });
               continue;
@@ -4673,6 +4691,9 @@ export function registerChatRoute(app, {
           allMessages.push({ role: 'user', content: 'Your previous response was cut off mid-output. Continue EXACTLY where you left off — do NOT repeat anything already written. Do NOT narrate or explain, just output the remaining content.' });
           // keep continueLoop = true
         } else {
+          // The renderer hides these fences. They cannot be the entire answer.
+          const visible = assistantText.replace(/`{3,4}\s*(?:reasoning-summary|suggestions)[ \t]*\r?\n[\s\S]*?(?:`{3,4}|$)/gi, '').trim();
+          if (!visible || /^(?:DONE|BLOCKED|NEEDS-INPUT|TASK_FAILED)\s*:/i.test(visible)) assistantText = visible;
           const retry = (reason, next, details) => {
             if (recovery.reject(reason, next, scrubSecrets(assistantText || '').text, details)) return;
             const error = `No further progress (${reason}). ${next}`;
@@ -4708,10 +4729,9 @@ export function registerChatRoute(app, {
               // keep continueLoop = true
             } else {
               console.log('[chat] empty no-finish stream repeated — surfacing error');
-              send({
-                type: 'error',
-                error: 'The model returned an empty response without a finish reason, so Fauna could not act. Please try again or lower the thinking budget.'
-              });
+              const error = 'The model returned an empty response without a finish reason, so Fauna could not act. Please try again or lower the thinking budget.';
+              send({ type: 'error', error });
+              send({ type: 'task_result', status: 'BLOCKED', content: error });
               send({ type: 'done', finish_reason: 'empty_response', usage: null,
                 reasoning: sawReasoning ? { durationSeconds: reasoningStart ? Math.round((Date.now() - reasoningStart) / 1000) : null } : null
               });
@@ -4742,10 +4762,23 @@ export function registerChatRoute(app, {
           } else if (emptyFinalNudgeFired && !assistantText.trim() && pendingCalls.length === 0 && toolCallCount === 0) {
             const error = 'Fauna could not complete your request. The model returned no answer and took no action, even after a retry.';
             sendContent(error);
-            if (autonomousMode) send({ type: 'task_result', status: 'BLOCKED', content: error });
+            send({ type: 'task_result', status: 'BLOCKED', content: error });
             send({ type: 'done', finish_reason: 'empty_response', usage: streamUsage || null,
               reasoning: sawReasoning ? { durationSeconds: reasoningStart ? Math.round((Date.now() - reasoningStart) / 1000) : null } : null });
             continueLoop = false;
+          } else if (approval && !resumedActionSucceeded && !isOrchestratorTurn
+            && !(resumedActionBlocked && /^BLOCKED\s*:/i.test(visible) && hasBlockedEvidence(visible))) {
+            if (params.tools?.length && !recovery.count('RESUME')) {
+              retry('RESUME', 'Use a tool to advance the pending task. Only report BLOCKED: with an observed failure.');
+            } else {
+              const error = params.tools?.length
+                ? 'The action limit was lifted, but no task action succeeded. The task remains unfinished.'
+                : 'The action limit was lifted, but no tools are available to resume the task.';
+              sendContent(error);
+              send({ type: 'task_result', status: 'BLOCKED', content: error });
+              send({ type: 'done', finish_reason: 'resume_incomplete' });
+              continueLoop = false;
+            }
           // If this was an implementation request, read/search/audit tools are
           // not enough to terminate the turn. VS Code's agent loop keeps the
           // host in control until an edit/command mutation lands or the model
@@ -4971,13 +5004,16 @@ export function registerChatRoute(app, {
               send({ type: 'done', finish_reason: 'implementation_incomplete' });
               continueLoop = false;
             }
-          // If tools were called but no text was produced, prompt a summary so the user sees something
-          } else if (toolCallCount > 0 && !assistantText.trim() && continueCount < MAX_CONTINUES) {
-            continueCount++;
-            console.log('[chat] tool calls completed but no text output — prompting summary');
-            allMessages.push({ role: 'assistant', content: '' });
-            allMessages.push({ role: 'user', content: '[System: Your tool calls completed but you produced no visible response. Briefly summarize what you did for the user.]' });
-            // keep continueLoop = true
+          } else if (!visible) {
+            if (!recovery.count('NO_ANSWER')) {
+              retry('NO_ANSWER', 'No visible answer. Continue pending work or report the observed result.');
+            } else {
+              const error = 'The model returned no visible answer after a retry. The task remains unfinished.';
+              sendContent(error);
+              send({ type: 'task_result', status: 'BLOCKED', content: error });
+              send({ type: 'done', finish_reason: 'empty_response' });
+              continueLoop = false;
+            }
           } else if (toolCallCount > 0 && assistantText.trim() && halfStopNudgeCount < MAX_HALF_STOP_NUDGES && HALF_STOP_RE.test(assistantText) && !/^\s*(?:BLOCKED|NEEDS-INPUT)\s*:/i.test(assistantText)) {
             // Codex-style persistence: the model used tools and then ended its turn by
             // asking the user whether to continue. Inject a synthetic nudge and re-loop

@@ -48,8 +48,8 @@ describe('chat.js result-guarantee guards', () => {
   it('requires host admission for substantive tools and explicit approval after exhaustion', () => {
     expect(chatSource).toContain('sessionActionLimiter.reserve(actionSessionId)');
     expect(chatSource).toContain("kind: 'orchestration-limit'");
-    expect(chatSource).toContain('[Fauna orchestration approval: more]');
-    expect(chatSource).toContain('[Fauna orchestration approval: session]');
+    expect(chatSource).toContain('response: ACTION_APPROVALS.more');
+    expect(chatSource).toContain('response: ACTION_APPROVALS.session');
     expect(chatSource).toContain('Do not retry until the user responds.');
   });
 

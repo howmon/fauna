@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { buildStatusProcessContext, isStatusOnlyTurn, registerChatRoute, isInlineMediaRequest } from '../server/routes/chat.js';
 import { createRunStore } from '../server/lib/run-store.js';
+import { SessionActionLimiter } from '../server/lib/session-action-limiter.js';
 import { createConversationStore } from '../server/lib/conversation-store.js';
 import * as shellRunner from '../server/lib/shell-runner.js';
 import * as projectManager from '../project-manager.js';
@@ -165,6 +166,103 @@ describe('POST /api/chat lifecycle hooks', () => {
   afterEach(() => {
     vi.restoreAllMocks();
     fs.rmSync(workspaceRoot, { recursive: true, force: true });
+  });
+
+  const summaryOnly = '```reasoning-summary\n- Resume the interrupted tenant upload verification\n```';
+
+  it('resumes the paused checklist after session approval even when the first reply is only a summary', async () => {
+    llm.supportsTools = true;
+    const runStore = createRunStore({ configDir: workspaceRoot });
+    const actionLimiter = new SessionActionLimiter({ maxActions: 1 });
+    registerChatRoute(app, { ...makeDeps(workspaceRoot), runStore, actionLimiter });
+    const body = { conversationId: 'tenant', taskCwd: workspaceRoot, isolatedContext: true };
+    const goal = 'Check the tenant upload result in upload.log';
+    const file = path.join(workspaceRoot, 'upload.log');
+    write(file, 'Tenant document stored.');
+    const item = { id: 1, title: 'Verify the tenant upload', status: 'in-progress' };
+    actionLimiter.reserve('tenant').reservation.record();
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_plan', { items: [item] }, 'plan'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_read_file', { path: file }, 'paused-read'))
+      .mockResolvedValueOnce(mockStopStream('Waiting for approval.'));
+    const paused = await app.invoke('POST', '/api/chat', { body: { ...body, runId: 'pause-upload',
+      messages: [{ role: 'user', content: goal }] } });
+    const action = parseSse(paused.chunks).find(event => event.type === 'requires_user_action').action;
+    const response = action.options.find(option => option.id === 'allow-session').response;
+    runStore.resolvePause('pause-upload', action.pauseId, { decision: 'responded', response });
+    runStore.setStatus('pause-upload', 'completed', { resumedBy: 'user' });
+    llm.create.mockClear();
+    llm.create.mockResolvedValueOnce(mockStopStream(summaryOnly))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_read_file', { path: file }, 'real-read'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_plan', { items: [{ ...item, status: 'completed' }] }, 'finish'))
+      .mockResolvedValueOnce(mockStopStream('The log confirms the document was stored.'));
+    const resumed = await app.invoke('POST', '/api/chat', { body: { ...body, runId: 'resume-upload',
+      messages: [{ role: 'user', content: response + '\n\n[Remaining todos from the active plan:\n1. Verify the tenant upload\nContinue working through these unless the user asks for something different.]\n\n[Current date and time: Monday]' }] } });
+    const events = parseSse(resumed.chunks);
+    expect(events.some(event => event.type === 'tool_activity_result' && event.callId === 'real-read')).toBe(true);
+    expect(runStore.get('resume-upload').taskContext).toMatchObject({ continuation: true, goal, requirements: [goal] });
+    expect(JSON.stringify(llm.create.mock.calls[0][0].messages)).toContain(item.title);
+    expect(events.filter(event => event.type === 'content').map(event => event.content).join('')).toBe('The log confirms the document was stored.');
+    expect(runStore.get('resume-upload').status).toBe('completed');
+  });
+
+  it('fails visibly instead of saving a blank success after repeated metadata-only replies', async () => {
+    llm.supportsTools = true;
+    const runStore = createRunStore({ configDir: workspaceRoot });
+    registerChatRoute(app, { ...makeDeps(workspaceRoot), runStore });
+    llm.create.mockImplementation(() => mockStopStream(summaryOnly + '\n```suggestions\n["Resume"]\n```'));
+    const res = await app.invoke('POST', '/api/chat', { body: { runId: 'blank', conversationId: 'blank',
+      messages: [{ role: 'user', content: 'Check my mail' }] } });
+    expect(llm.create).toHaveBeenCalledTimes(2);
+    expect(parseSse(res.chunks)).toContainEqual(expect.objectContaining({ type: 'task_result', status: 'BLOCKED' }));
+    expect(runStore.get('blank').status).toBe('failed');
+  });
+
+  it('rejects a text-only success claim after a bounded action grant', async () => {
+    llm.supportsTools = true;
+    llm.create.mockImplementation(() => mockStopStream('Everything is verified.'));
+    const res = await app.invoke('POST', '/api/chat', { body: { messages: [
+      { role: 'user', content: 'Check the tenant upload log' },
+      { role: 'user', content: '[Fauna orchestration approval: more] Continue the unfinished task with another bounded action tranche.' },
+    ] } });
+    const events = parseSse(res.chunks);
+    expect(events).toContainEqual(expect.objectContaining({ type: 'task_result', status: 'BLOCKED' }));
+    expect(JSON.stringify(events)).not.toContain('Everything is verified.');
+  });
+
+  it('keeps the browser obligation across an action pause even after a successful resumed read', async () => {
+    llm.supportsTools = true;
+    const runStore = createRunStore({ configDir: workspaceRoot });
+    const actionLimiter = new SessionActionLimiter({ maxActions: 1 });
+    registerChatRoute(app, { ...makeDeps(workspaceRoot), runStore, actionLimiter });
+    const file = path.join(workspaceRoot, 'tenant.log');
+    write(file, 'Saved');
+    const body = { conversationId: 'browser-grant', taskCwd: workspaceRoot };
+    actionLimiter.reserve(body.conversationId).reservation.record();
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_read_file', { path: file }))
+      .mockResolvedValueOnce(mockStopStream('Waiting for approval.'));
+    const paused = await app.invoke('POST', '/api/chat', { body: { ...body, requireBrowserVerification: true,
+      messages: [{ role: 'user', content: 'Check the tenant form' }] } });
+    const action = parseSse(paused.chunks).find(event => event.type === 'requires_user_action').action;
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_read_file', { path: file }, 'resumed-read'))
+      .mockImplementation(() => mockStopStream('Everything passed.'));
+    const resumed = await app.invoke('POST', '/api/chat', { body: { ...body, browserEnabled: false,
+      messages: [{ role: 'user', content: action.options.find(option => option.id === 'allow-more').response }] } });
+    const events = parseSse(resumed.chunks);
+    expect(events.some(event => event.type === 'tool_activity_result' && event.callId === 'resumed-read')).toBe(true);
+    expect(events).toContainEqual(expect.objectContaining({ type: 'done', finish_reason: 'browser_verification_failed' }));
+    expect(events.some(event => event.type === 'content' && event.content.includes('Everything passed'))).toBe(false);
+  });
+
+  it('does not accept a hidden summary as the final answer after a tool result', async () => {
+    llm.supportsTools = true;
+    const file = path.join(workspaceRoot, 'tenant.log');
+    write(file, 'Saved');
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_read_file', { path: file }))
+      .mockImplementation(() => mockStopStream(summaryOnly));
+    const res = await app.invoke('POST', '/api/chat', { body: {
+      messages: [{ role: 'user', content: 'Check tenant.log' }] } });
+    expect(llm.create).toHaveBeenCalledTimes(3);
+    expect(parseSse(res.chunks)).toContainEqual(expect.objectContaining({ type: 'task_result', status: 'BLOCKED' }));
   });
 
   it('reports an incomplete mail check after two reasoning-only responses', async () => {

@@ -424,6 +424,9 @@ describe('Factory project sidebar', () => {
     for (const name of ['renderProjectSwitcher', 'renderProjectSidebarList', 'renderProjectContextBar',
       'updateProjectIndicator', '_projSpRenderConvs', '_projSpLoadTree']) c[name] = vi.fn();
     c._projSpRenderProjectSection = vi.fn();
+    vm.runInContext(projectsSource.slice(projectsSource.indexOf('var _projectVisits ='),
+      projectsSource.indexOf('function _projectActivityTime(')), c);
+    c.fetch.mockResolvedValue({ ok: true });
     vm.runInContext(projectsSource.slice(projectsSource.indexOf('async function setActiveProject('),
       projectsSource.indexOf('function clearActiveProject(')), c);
     await c.setActiveProject('other', { navigate: false });

@@ -20,6 +20,20 @@ function textOf(message) {
     .replace(/\n\n\[Remaining todos from the active plan:\n[\s\S]*?\nContinue working through these unless the user asks for something different\.\]\s*$/, '').trim();
 }
 
+export const ACTION_APPROVALS = Object.freeze({
+  more: '[Fauna orchestration approval: more] Continue the unfinished task with another bounded action tranche.',
+  session: '[Fauna orchestration approval: session] Continue the unfinished task without an action limit for this session.',
+});
+
+function approvalKind(text) {
+  if (text === ACTION_APPROVALS.more) return 'more';
+  if (text === ACTION_APPROVALS.session) return 'session';
+}
+
+export function orchestrationApproval(messages) {
+  return approvalKind(textOf(messages.findLast(message => message?.role === 'user')));
+}
+
 export const TASK_FIDELITY_RULES =
   '\n## Task fidelity\n' +
   'Preserve the user\'s explicitly chosen architecture, authentication method, dependencies, and exclusions. ' +
@@ -50,7 +64,7 @@ export function buildTaskRequirements(messages = [], stored = null, pendingTask 
   for (const history of histories) {
     for (const message of history) {
       const raw = textOf(message);
-      if (!raw || CONTINUATION.test(raw)) continue;
+      if (!raw || CONTINUATION.test(raw) || approvalKind(raw)) continue;
       const text = raw.length <= MAX_REQUEST_CHARS ? raw
         : raw.slice(0, 480) + '\n[request middle omitted]\n' + raw.slice(-480);
       requests.delete(text);
@@ -59,9 +73,10 @@ export function buildTaskRequirements(messages = [], stored = null, pendingTask 
   }
   const retained = [...requests.values()];
   const latest = messages.slice().reverse().map(textOf).find(Boolean) || '';
+  const approval = approvalKind(latest);
   let retry = false;
   let historyOnly = false;
-  if (pendingTask?.requirements?.length && (isRetry(latest) || /^(?:continue|keep going|proceed)[.! ]*$/i.test(latest))) {
+  if (pendingTask?.requirements?.length && (approval || isRetry(latest) || /^(?:continue|keep going|proceed)[.! ]*$/i.test(latest))) {
     retained.splice(0, retained.length, ...pendingTask.requirements);
     retry = true;
     historyOnly = !!pendingTask.historyOnly;
@@ -82,9 +97,10 @@ export function buildTaskRequirements(messages = [], stored = null, pendingTask 
     : [activeRequests[0], ...activeRequests.slice(-(MAX_REQUESTS - 1))];
   const bounded = retained.length <= MAX_REQUESTS ? retained
     : activeBounded;
-  const continuation = retry || !latest || CONTINUATION.test(latest);
+  const continuation = !!approval || retry || !latest || CONTINUATION.test(latest);
   const refinement = TASK_REFINEMENT.test(latest);
-  const intent = continuation || refinement ? activeBounded.join('\n') : latest;
+  const intent = approval && pendingTask?.intent ? pendingTask.intent
+    : continuation || refinement ? activeBounded.join('\n') : latest;
   const truncated = retained.some(text => text.includes('[request middle omitted]'))
     || activeRequests.length > MAX_REQUESTS;
   return {
@@ -95,7 +111,7 @@ export function buildTaskRequirements(messages = [], stored = null, pendingTask 
       source: 'user-messages',
       goal: activeBounded[0] || latest.slice(0, MAX_REQUEST_CHARS),
       requirements: activeBounded,
-      currentRequest: latest.slice(0, MAX_REQUEST_CHARS),
+      currentRequest: approval ? pendingTask?.currentRequest || activeBounded.at(-1) || '' : latest.slice(0, MAX_REQUEST_CHARS),
       continuation,
       ...(retry ? { retry, historyOnly } : {}),
       refinement,
