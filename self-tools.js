@@ -2357,11 +2357,11 @@ export const SELF_TOOL_DEFS = [
           promptText: { type: 'string', description: 'Optional prompt response for handle-dialog.' },
           steps: {
             type: 'array',
-            description: 'For verify: ordered internal-browser journey (max 20), including click/type/select/hover/press and an assert AFTER an interaction. Assert DOM content, computed CSS (style), an attribute, or measured geometry (rect). Use style/rect to catch absent theme providers or incorrect spacing. No arbitrary JS or screenshots as assertions.',
+            description: 'For verify: ordered internal-browser journey (max 20), including click/type/select/hover/press or wait-for-drop (wait up to 30 seconds for the user to drop one test file on the selector), and an assert AFTER an interaction. Assert DOM content, computed CSS (style), an attribute, or measured geometry (rect). Use style/rect to catch absent theme providers or incorrect spacing. No arbitrary JS or screenshots as assertions.',
             items: {
               type: 'object',
               properties: {
-                action: { type: 'string', enum: ['click', 'type', 'select', 'hover', 'press', 'assert'] },
+                action: { type: 'string', enum: ['click', 'type', 'select', 'hover', 'press', 'wait-for-drop', 'assert'] },
                 selector: { type: 'string' },
                 text: { type: 'string' },
                 value: { type: 'string' },

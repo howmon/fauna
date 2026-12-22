@@ -215,7 +215,8 @@ describe('chat.js result-guarantee guards', () => {
     expect(forwardIdx).toBeGreaterThan(-1);
     // Search 1200 chars BEFORE the log for the else-if condition + gate.
     const forwardWindow = chatSource.slice(Math.max(0, forwardIdx - 1200), forwardIdx);
-    expect(forwardWindow).toMatch(/endsWithForwardPromise\([^)]*\)[\s\S]{0,300}DECLARED_WORK_RE\.test/);
+    expect(chatSource).toMatch(/const needsAction = [^;]*endsWithForwardPromise\(assistantText\)/);
+    expect(forwardWindow).toMatch(/needsAction[\s\S]{0,300}DECLARED_WORK_RE\.test/);
   });
 
   it('declared-work nudge coaches the generator-script + shell-exec chunking pattern', () => {

@@ -522,7 +522,7 @@ describe('POST /api/chat lifecycle hooks', () => {
       conversationId: 'coverage-roundtrip', runId: 'coverage-first', taskCwd: workspaceRoot,
       messages: [{ role: 'user', content: goal }] } });
     const events = parseSse(res.chunks);
-    expect(events).toContainEqual(expect.objectContaining({ type: 'task_result', status: 'DONE',
+    expect(events).toContainEqual(expect.objectContaining({ type: 'task_result', status: 'DONE', checkStatus: 'coverage',
       verification: expect.objectContaining({ coverage: expect.objectContaining({ complete: true,
         items: [expect.objectContaining({ id: 'value', checksCurrent: true })] }) }) }));
     expect(runStore.get('coverage-first').taskCoverage.items[0].status).toBe('verified');
@@ -803,6 +803,156 @@ describe('POST /api/chat lifecycle hooks', () => {
       coverage: expect.objectContaining({ complete: false, constraintViolations: [
         expect.objectContaining({ id: 'value' }),
       ] }) }));
+  });
+
+  it('withholds rejected verification claims and restores the failed task on short follow-ups', async () => {
+    llm.supportsTools = true;
+    const runStore = createRunStore({ configDir: path.join(workspaceRoot, 'state') });
+    registerChatRoute(app, { ...makeDeps(workspaceRoot), runStore });
+    write(path.join(workspaceRoot, 'upload.js'), 'export const ready = false;');
+    const items = [{ id: 1, title: 'Check upload', status: 'completed' }];
+    const item = { id: 'upload', title: 'PDF drops without an error', files: ['upload.js'] };
+    const goal = 'Check the PDF upload error.';
+    const body = { conversationId: 'pdf', runId: 'pdf-first', taskCwd: workspaceRoot,
+      messages: [{ role: 'user', content: goal }] };
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_plan', { items, workItems: [{ ...item, status: 'pending' }] }, 'register'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_plan', { items, workItems: [
+        { ...item, status: 'verified', evidenceIds: ['missing'] },
+      ] }, 'reject'))
+      .mockImplementation(() => mockStopStream('PDF drag fixed.\n```gen-ui\n{"type":"Badge","props":{"label":"Verified","variant":"success"}}\n```'));
+    const events = parseSse((await app.invoke('POST', '/api/chat', { body })).chunks);
+    expect(events).toContainEqual(expect.objectContaining({ type: 'error', code: 'task_coverage_incomplete' }));
+    expect(events.some(event => event.type === 'content' || event.checkStatus)).toBe(false);
+    expect(runStore.get('pdf-first').status).toBe('failed');
+    expect(runStore.events('pdf-first').some(event => event.type === 'content')).toBe(false);
+
+    llm.create.mockReset().mockResolvedValueOnce(mockStopStream('I’m patching that handler and checking the running page.'))
+      .mockResolvedValueOnce(mockStopStream('BLOCKED: The test environment is offline.'));
+    const retry = await app.invoke('POST', '/api/chat', { body: { ...body, runId: 'pdf-retry',
+      messages: [{ role: 'user', content: 'bro\n\n[Current date and time: Monday, December 21, 2026 at 16:49]' }] } });
+    expect(runStore.get('pdf-retry').taskContext).toMatchObject({ goal, retry: true });
+    expect(runStore.get('pdf-retry').taskCoverage.items[0].id).toBe('upload');
+    expect(parseSse(retry.chunks).filter(e => e.type === 'content').map(e => e.content))
+      .toEqual(['BLOCKED: The test environment is offline.']);
+  });
+
+  it('blocks repeated zero-tool promises even for a diagnostic question', async () => {
+    llm.supportsTools = true;
+    llm.create.mockResolvedValueOnce(mockStopStream('I’m checking the upload now. Then I’ll repair the failing layer.'))
+      .mockImplementation(() => mockStopStream('Fixed.'));
+    const res = await app.invoke('POST', '/api/chat', { body: {
+      messages: [{ role: 'user', content: 'Is it a symlink issue? It still persists.' }],
+    } });
+    const events = parseSse(res.chunks);
+    expect(llm.create).toHaveBeenCalledTimes(3);
+    expect(events.some(event => event.type === 'content')).toBe(false);
+    expect(events).toContainEqual(expect.objectContaining({ type: 'task_result', status: 'BLOCKED' }));
+  });
+
+  it('rejects a fabricated final answer for a normal implementation turn with no actions', async () => {
+    llm.supportsTools = true;
+    llm.create.mockImplementation(() => mockStopStream('The PDF handler is fixed. All four tests passed.'));
+    const events = parseSse((await app.invoke('POST', '/api/chat', { body: {
+      messages: [{ role: 'user', content: 'Fix the PDF handler.' }],
+    } })).chunks);
+    expect(events.some(event => event.type === 'content' || event.checkStatus)).toBe(false);
+    expect(events).toContainEqual(expect.objectContaining({ type: 'done', finish_reason: 'implementation_incomplete' }));
+  });
+
+  it('does not accept evidence invented in an autonomous DONE marker', async () => {
+    llm.supportsTools = true;
+    llm.create.mockImplementation(() => mockStopStream('DONE: I ran the tests, all checks passed.'));
+    const events = parseSse((await app.invoke('POST', '/api/chat', { body: {
+      autonomousMode: true, taskCwd: workspaceRoot,
+      messages: [{ role: 'user', content: 'Check the upload handler.' }],
+    } })).chunks);
+    expect(events.filter(event => event.type === 'content').map(event => event.content))
+      .toEqual([expect.stringMatching(/^BLOCKED:/)]);
+    expect(events).toContainEqual(expect.objectContaining({ type: 'task_result', status: 'BLOCKED' }));
+  });
+
+  it('does not clear a failed behavioral check with a different successful command', async () => {
+    llm.supportsTools = true;
+    write(path.join(workspaceRoot, 'upload.test.cjs'), "throw Error('Drop failed');");
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_shell_exec', {
+      command: 'node --test upload.test.cjs', cwd: workspaceRoot,
+    }, 'behavior'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_shell_exec', {
+        command: 'node --check upload.test.cjs', cwd: workspaceRoot,
+      }, 'syntax'))
+      .mockImplementation(() => mockStopStream('The upload is verified.'));
+    const events = parseSse((await app.invoke('POST', '/api/chat', { body: {
+      messages: [{ role: 'user', content: 'Check the upload.' }], taskCwd: workspaceRoot,
+    } })).chunks);
+    expect(events.some(event => event.type === 'content' || event.checkStatus)).toBe(false);
+    expect(events).toContainEqual(expect.objectContaining({ type: 'task_result', status: 'BLOCKED',
+      content: expect.stringContaining('node --test upload.test.cjs') }));
+  });
+
+  it.each([false, true])('requires the original failing regression test after an edit (weakened: %s)', async weakened => {
+    llm.supportsTools = true;
+    const source = path.join(workspaceRoot, 'upload.cjs');
+    const test = path.join(workspaceRoot, 'upload.test.cjs');
+    write(source, 'module.exports = false;');
+    write(test, "require('node:assert').equal(require('./upload.cjs'), true, 'Upload error');");
+    const args = { command: 'node --test upload.test.cjs', cwd: workspaceRoot };
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_shell_exec', args, 'red'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_write_file', { path: source, content: 'module.exports = true;' }, 'fix'));
+    if (weakened) llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_write_file', {
+      path: test, content: "require('node:assert').ok(true);",
+    }, 'weaken'));
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_shell_exec', args, 'green'))
+      .mockImplementation(() => mockStopStream('Fixed the upload error.'));
+    const res = await app.invoke('POST', '/api/chat', { body: { taskCwd: workspaceRoot,
+      messages: [{ role: 'user', content: 'Fix the "Upload error" bug.' }] } });
+    const events = parseSse(res.chunks);
+    expect(events.find(e => e.type === 'tool_activity_result' && e.callId === 'red')?.status).toBe('failed');
+    expect(events.find(e => e.type === 'tool_activity_result' && e.callId === 'green')?.status).not.toBe('failed');
+    expect(events.find(e => e.type === 'task_result')?.status).toBe(weakened ? 'BLOCKED' : 'DONE');
+    expect(events.some(e => e.type === 'content' && e.content.includes('Fixed'))).toBe(!weakened);
+  });
+
+  it('rejects an unsupported diagnosis and redirects a premature diagnostic handoff', async () => {
+    llm.supportsTools = true;
+    llm.create.mockResolvedValueOnce(mockStopStream('The failure is in the queued preview path.'))
+      .mockResolvedValueOnce(mockStopStream('NEEDS-INPUT: Please paste the test output.'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_shell_exec', { command: 'node --test missing.test.cjs', cwd: workspaceRoot }))
+      .mockResolvedValueOnce(mockStopStream('BLOCKED: The test file is missing.'));
+    const events = parseSse((await app.invoke('POST', '/api/chat', { body: { taskCwd: workspaceRoot,
+      messages: [{ role: 'user', content: 'Debug the PDF upload error in this code.' }],
+    } })).chunks);
+    expect(events.some(event => event.type === 'requires_user_action')).toBe(false);
+    expect(events.filter(event => event.type === 'content').map(e => e.content)).toEqual(['BLOCKED: The test file is missing.']);
+    expect(events.some(event => event.type === 'tool_call' && event.name === 'fauna_shell_exec')).toBe(true);
+  });
+
+  it.each([false, true])('does not write before reproduction or on a history-only retry (retry: %s)', async retry => {
+    llm.supportsTools = true;
+    const target = path.join(workspaceRoot, 'upload.js');
+    write(target, 'original');
+    const messages = [{ role: 'user', content: 'Fix the upload error.' }];
+    if (retry) messages.push({ role: 'assistant', content: 'I will fix this.' }, { role: 'user', content: 'Still broken.' });
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_write_file', { path: target, content: 'changed' }, 'premature'))
+      .mockResolvedValueOnce(mockStopStream('BLOCKED: No failing fixture was available.'));
+    const events = parseSse((await app.invoke('POST', '/api/chat', { body: { messages, taskCwd: workspaceRoot } })).chunks);
+    expect(fs.readFileSync(target, 'utf8')).toBe('original');
+    expect(events).toContainEqual(expect.objectContaining({ type: 'tool_activity_result', callId: 'premature', status: 'failed' }));
+    expect(events).toContainEqual(expect.objectContaining({ type: 'task_result', status: 'BLOCKED' }));
+  });
+
+  it('requires a post-edit browser journey for a Blade view even after a passing shell check', async () => {
+    llm.supportsTools = true;
+    const view = path.join(workspaceRoot, 'edit.blade.php');
+    write(view, '<form></form>');
+    write(path.join(workspaceRoot, 'upload.test.cjs'), "require('node:assert').match(require('node:fs').readFileSync('edit.blade.php','utf8'), /input/);");
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_write_file', { path: view, content: '<input type="file">' }, 'edit'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_shell_exec', { command: 'node --test upload.test.cjs', cwd: workspaceRoot }, 'test'))
+      .mockImplementation(() => mockStopStream('PDF drag fixed. Zero renderer errors.'));
+    const events = parseSse((await app.invoke('POST', '/api/chat', { body: {
+      messages: [{ role: 'user', content: 'Check the upload.' }], taskCwd: workspaceRoot, browserEnabled: false,
+    } })).chunks);
+    expect(events).toContainEqual(expect.objectContaining({ type: 'done', finish_reason: 'browser_verification_failed' }));
+    expect(events.some(event => event.type === 'content' || event.checkStatus)).toBe(false);
   });
 
   it('blocks completion when a green syntax smoke check is used as behavioral requirement proof', async () => {
@@ -1561,6 +1711,7 @@ describe('POST /api/chat lifecycle hooks', () => {
 
   it('does not silently stop when a seed request only narrates resuming', async () => {
     llm.supportsTools = true;
+    write(path.join(workspaceRoot, 'seed.test.cjs'), "require('node:assert').equal(require('node:fs').readFileSync('seed-result.txt', 'utf8'), 'seeded');");
     llm.create
       .mockResolvedValueOnce(mockStopStream('I am resuming the property and tenant seeding now.'))
       .mockResolvedValueOnce(mockToolCallStream('fauna_shell_exec', {
@@ -1568,11 +1719,9 @@ describe('POST /api/chat lifecycle hooks', () => {
         cwd: workspaceRoot,
       }, 'seed-data'))
       .mockResolvedValueOnce(mockToolCallStream('fauna_shell_exec', {
-        command: 'test -f seed-result.txt',
+        command: 'node --test seed.test.cjs',
         cwd: workspaceRoot,
       }, 'verify-seed-data'))
-      .mockResolvedValueOnce(mockStopStream('The requested records are seeded; focused validation passed.'))
-      .mockResolvedValueOnce(mockStopStream('The requested records are seeded; project validation passed.'))
       .mockResolvedValueOnce(mockStopStream('Seeded and verified the requested records.'));
 
     const res = await app.invoke('POST', '/api/chat', {
@@ -1583,7 +1732,7 @@ describe('POST /api/chat lifecycle hooks', () => {
       toolChoice: call[0].tool_choice,
       lastMessage: call[0].messages.at(-1)?.content,
     }));
-    expect(llm.create.mock.calls.length, JSON.stringify({ events: parseSse(res.chunks), callTrace })).toBe(6);
+    expect(llm.create.mock.calls.length, JSON.stringify({ events: parseSse(res.chunks), callTrace })).toBe(4);
     const retryMessages = llm.create.mock.calls[1][0].messages;
     expect(retryMessages.some(message => message.role === 'user' && /only narrated resuming/.test(message.content))).toBe(true);
     expect(fs.readFileSync(path.join(workspaceRoot, 'seed-result.txt'), 'utf8')).toBe('seeded');
@@ -1644,7 +1793,8 @@ describe('POST /api/chat lifecycle hooks', () => {
     expect(messages.some(m => typeof m.content === 'string' && m.content.includes('smallest safe edit NOW'))).toBe(false);
     const content = parseSse(res.chunks).filter(e => e.type === 'content').map(e => e.content).join('');
     expect(content).not.toContain('BLOCKED:');
-    expect(content).toContain('I will render the audio now.\n\n```gen-ui');
+    expect(content).not.toContain('I will render the audio now.');
+    expect(content).toContain('```gen-ui');
   });
 
   it.each([
@@ -2489,7 +2639,10 @@ describe('POST /api/chat lifecycle hooks', () => {
     expect(llm.create).toHaveBeenCalledTimes(6);
     expect(parseSse(res.chunks).some(event =>
       event.type === 'content' && /52 unique component cards/.test(event.content)
-    )).toBe(true);
+    )).toBe(false);
+    expect(parseSse(res.chunks)).toContainEqual(expect.objectContaining({
+      type: 'content', content: 'BLOCKED: native browser verification is unavailable.',
+    }));
     expect(llm.create.mock.calls.some(call => call[0].messages.some(message =>
       message.role === 'user' && /UI changes REQUIRE live ad-hoc/.test(message.content)
     ))).toBe(true);

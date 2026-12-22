@@ -1333,6 +1333,22 @@ function applyActivityStepLimit(body, completed) {
   body.appendChild(showMore);
 }
 
+function appendTaskOutcome(meta, outcome) {
+  var label = outcome && outcome.status === 'DONE' && (
+    outcome.checkStatus === 'browser' ? 'Browser check passed' :
+    outcome.checkStatus === 'coverage' ? 'Registered checks passed' :
+    outcome.checkStatus === 'command' ? 'Command passed' : '');
+  if (!label) {
+    meta.textContent += outcome && outcome.status === 'BLOCKED' ? ' · blocked'
+      : outcome && outcome.status === 'NEEDS-INPUT' ? ' · waiting for input' : ' · complete';
+    return;
+  }
+  var badge = document.createElement('span');
+  badge.className = 'gui-badge gui-badge-success';
+  badge.textContent = label;
+  meta.appendChild(badge);
+}
+
 function formatActivityElapsedSeconds(value) {
   var seconds = Math.max(0, Math.floor(Number(value) || 0));
   if (seconds < 60) return seconds + 's';
@@ -1418,9 +1434,10 @@ function appendMessageDOM(role, content, attachments, animate, agentInfo, isHTML
       '<button class="tool-activity-toggle" type="button" aria-expanded="false">' +
         '<span class="tool-activity-icon">›</span>' +
         '<span class="tool-activity-label">Activity</span>' +
-        '<span class="tool-activity-meta">' + activityCount + ' step' + (activityCount === 1 ? '' : 's') + processDurationMeta + ' · complete</span>' +
+        '<span class="tool-activity-meta">' + activityCount + ' step' + (activityCount === 1 ? '' : 's') + processDurationMeta + '</span>' +
       '</button>' +
       '<div class="tool-activity-body"></div>';
+    appendTaskOutcome(activityPanel.querySelector('.tool-activity-meta'), savedMessage && savedMessage.taskOutcome);
     var activityBody = activityPanel.querySelector('.tool-activity-body');
     if (reasoning) {
       var reasoningLabel = reasoning.durationSeconds != null ? 'Thought for ' + reasoning.durationSeconds + 's' : 'Thought briefly';

@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
 import { isUiChange, passedBrowserVerification } from '../lib/browser-verification.js';
+import { createDefectEvidence } from '../server/lib/defect-evidence.js';
 import { resolveBrowserExtensionRoot } from '../lib/verification-command.js';
 
 const source = fs.readFileSync(path.join(process.cwd(), 'public/js/browser.js'), 'utf8');
@@ -17,6 +18,8 @@ it('does not turn explicitly excluded UI work into mandatory browser verificatio
   expect(isUiChange('Implement a non-UI controller without a frontend. Do not modify the layout.', ['controller.js'])).toBe(false);
   expect(isUiChange('Fix the controller, no UI changes.', ['public/components/player.tsx'])).toBe(true);
   expect(isUiChange('No UI libraries; implement a dashboard.', ['controller.js'])).toBe(true);
+  expect(isUiChange('', ['resources/views/tenant/edit.blade.php'])).toBe(true);
+  expect(isUiChange('', ['app/Http/Controllers/TenantController.php'])).toBe(false);
 });
 
 it('scopes extension verification from real manifests without exempting web or mixed-package changes', () => {
@@ -135,12 +138,13 @@ describe('browser backend routing', () => {
   });
 
   describe('executed in-app browser journeys', () => {
-    function journeyHarness({ consoleError = false, missing = false, noWebview = false, themed = true } = {}) {
+    function journeyHarness({ consoleError = false, missing = false, noWebview = false, themed = true, drop = null } = {}) {
       const outcome = { innerText: 'Before', textContent: 'Before', getClientRects: () => [1],
         getAttribute: name => name === 'role' ? 'status' : null,
         getBoundingClientRect: () => ({ width: 32.25, height: 32 }) };
       const button = {
         tagName: 'BUTTON', scrollIntoView() {}, focus() {}, getClientRects: () => [1], getAttribute: () => null,
+        contains: target => target === button,
         click() { outcome.innerText = 'After'; if (consoleError) tab.consoleLogs.push({ level: 'error', text: 'UI crashed' }); },
       };
       const select = {
@@ -155,9 +159,18 @@ describe('browser backend routing', () => {
       };
       const domContext = vm.createContext({
         document: {
+          addEventListener(type, listener) {
+            if (type !== 'drop' || !drop) return;
+            button.click();
+            listener({ isTrusted: drop.trusted, target: button, dataTransfer: { files: [{
+              size: drop.size, type: 'application/pdf', lastModified: 10, name: 'private.pdf',
+            }] } });
+          },
+          removeEventListener() {},
           querySelector: selector => selector === '#submit' && !missing ? button : selector === '#status' ? select : null,
           querySelectorAll: selector => selector === '#outcome' ? [outcome] : [],
         },
+        setTimeout: fn => { queueMicrotask(fn); return 1; }, clearTimeout() {},
         Event: class { constructor(type) { this.type = type; } },
         getComputedStyle: () => ({ visibility: 'visible',
           getPropertyValue: name => themed && ['padding-left', '--spacing'].includes(name) ? '6px' : '0px' }),
@@ -169,7 +182,7 @@ describe('browser backend routing', () => {
         addEventListener: (name, fn) => listeners.set(name, fn),
         removeEventListener: name => listeners.delete(name),
       };
-      const tab = { wv, consoleLogs: [] };
+      const tab = { id: 'affected', wv, consoleLogs: [] };
       const context = vm.createContext({
         _normalizeBrowserAction: action => ({ target: 'internal', ...action }),
         getActiveWebview: () => noWebview ? null : wv,
@@ -181,7 +194,7 @@ describe('browser backend routing', () => {
         _executeBrowserActionViaPlaywright: () => { throw new Error('External browser must not run'); },
         setTimeout: fn => { queueMicrotask(fn); return 1; },
         clearTimeout() {}, setInterval: () => 1, clearInterval() {},
-        Date, console,
+        Date, console, URL, _showToast: vi.fn(),
       });
       const start = source.indexOf('async function executeBrowserAction(action)');
       const end = source.indexOf("\nif (typeof window !== 'undefined' && window.faunaApp?.onBrowserTool)", start);
@@ -204,12 +217,65 @@ describe('browser backend routing', () => {
       expect(passedBrowserVerification(evidence)).toBe(true);
     });
 
+    it('binds the failure and replay to the reported page, tab, symptom and unchanged steps', async () => {
+      const failure = await journeyHarness({ consoleError: true })(journey);
+      const success = await journeyHarness()(journey);
+      const options = { intent: 'Fix the "UI crashed" error at http://localhost:3000', root: process.cwd() };
+      const defect = createDefectEvidence(options);
+      const review = state => state.review('Fixed.', { completing: true, ui: true });
+      const observe = (state, result, args = journey) => state.observe('fauna_browser', args, result, !result.ok);
+      observe(defect, { ...failure, startUrl: 'http://localhost:4000' }, { ...journey, url: 'http://localhost:4000' });
+      observe(defect, { ...failure, consoleErrors: ['Other error'] });
+      expect(defect.beforeEdit(['view.blade.php'])).toBeTruthy();
+      observe(defect, failure);
+      expect(defect.beforeEdit(['view.blade.php'])).toBeNull();
+      const diagnosis = 'The root cause is in view.blade.php.';
+      expect(defect.review(diagnosis, { completing: true })).toBeTruthy();
+      defect.observe('fauna_read_file', { path: 'view.blade.php' }, { ok: true }, false);
+      expect(defect.review(diagnosis, { completing: true })).toBeNull();
+      expect(defect.handoff('Please paste the console logs.', { browser: true })).toContain('already collected');
+      defect.edit(['view.blade.php']);
+      const resumed = createDefectEvidence({ ...options, previous: defect.snapshot() });
+      observe(resumed, { ...success, tabId: 'different' });
+      observe(resumed, success, { ...journey, steps: [journey.steps[0], { ...journey.steps[1], expected: 'Before' }] });
+      expect(review(resumed)).toBeTruthy();
+      observe(resumed, success);
+      expect(review(resumed)).toBeNull();
+      resumed.edit(['view.blade.php']);
+      expect(review(resumed)).toBeTruthy();
+      const shared = createDefectEvidence({ ...options, sharedTab: true });
+      observe(shared, failure);
+      shared.edit(['view.blade.php']);
+      observe(shared, success);
+      expect(review(shared)).toContain('attached browser tab');
+    });
+
     it('selects form values inside the internal browser journey', async () => {
       const evidence = await journeyHarness()({ ...journey, steps: [
         { action: 'select', selector: '#status', value: 'Closed' },
         { action: 'assert', selector: '#outcome', property: 'text', expected: 'Closed' },
       ] });
       expect(evidence).toMatchObject({ ok: true, checks: [{ actual: 'Closed', ok: true }] });
+    });
+
+    it('requires a trusted drop and the same file metadata, not a click or synthetic drag', async () => {
+      const action = { ...journey, steps: [{ action: 'wait-for-drop', selector: '#submit' }, journey.steps[1]] };
+      const drop = { trusted: true, size: 217838 };
+      const fake = await journeyHarness({ drop: { ...drop, trusted: false } })(action);
+      expect(fake.ok).toBe(false);
+      const failure = await journeyHarness({ drop, consoleError: true })(action);
+      const success = await journeyHarness({ drop })(action);
+      expect(passedBrowserVerification(success)).toBe(true);
+      expect(JSON.stringify(success)).not.toContain('private.pdf');
+      const defect = createDefectEvidence({ intent: 'Fix the PDF drop error', root: process.cwd() });
+      defect.observe('fauna_browser', journey, await journeyHarness({ consoleError: true })(journey), true);
+      expect(defect.beforeEdit(['view.blade.php'])).toBeTruthy();
+      defect.observe('fauna_browser', action, failure, true);
+      defect.edit(['view.blade.php']);
+      defect.observe('fauna_browser', action, await journeyHarness({ drop: { ...drop, size: 42 } })(action), false);
+      expect(defect.review('Fixed.', { completing: true, ui: true })).toBeTruthy();
+      defect.observe('fauna_browser', action, success, false);
+      expect(defect.review('Fixed.', { completing: true, ui: true })).toBeNull();
     });
 
     it('rejects navigation-only, failed interactions, wrong DOM outcomes and console errors', async () => {

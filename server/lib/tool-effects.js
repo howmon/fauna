@@ -1,8 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
-
-const UI_EXTENSIONS = new Set(['.html', '.htm', '.css', '.scss', '.sass', '.less', '.jsx', '.tsx', '.vue', '.svelte']);
+import { isUiChange } from '../../lib/browser-verification.js';
 
 async function walk(root, relative, output, maxEntries) {
   if (output.size >= maxEntries) return false;
@@ -50,7 +49,7 @@ export function observeWorkspaceEffect(before, after) {
 
 export function deriveValidationRequirements({ observedEffect, explicitBrowser = false } = {}) {
   const files = observedEffect?.changedFiles || [];
-  const uiFiles = files.filter(file => UI_EXTENSIONS.has(path.extname(file).toLowerCase()));
+  const uiFiles = files.filter(file => isUiChange('', [file]));
   const executableFiles = files.filter(file => !/\.(?:md|txt|rst|adoc)$/i.test(file));
   return {
     qa: executableFiles.length ? { kind: 'qa', status: 'required', affectedFiles: executableFiles, reason: 'executable_workspace_changed' } : { kind: 'qa', status: 'not_applicable', affectedFiles: files, reason: files.length ? 'documentation_only' : 'no_workspace_change' },

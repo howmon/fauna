@@ -5,6 +5,27 @@ describe('task requirements', () => {
   const goal = 'Implement scenario generation without requiring Span.';
   const choice = 'Use GitHub Copilot CLI authentication, including a native companion if needed.';
 
+  it('recovers a diagnostic goal from conversation history alone without replaying external actions', () => {
+    const prior = { role: 'user', content: 'Fix the PDF upload error.' };
+    const feedback = [{ role: 'user', content: "why haven't you fixed it but just talking in circles" },
+      { role: 'assistant', content: 'I will delete the tenant.' }, { role: 'user', content: 'bro' }];
+    const result = buildTaskRequirements(feedback, { archivedMessages: [prior] });
+    expect(result.intent).toBe(prior.content);
+    expect(result.readOnly).toBe(true);
+    expect(result.state.historyOnly).toBe(true);
+    expect(buildTaskRequirements([prior, { role: 'user', content: 'Stop' }, ...feedback]).state.retry).toBeUndefined();
+  });
+
+  it('keeps short feedback scoped to pending work without treating stops or topic changes as retries', () => {
+    const pending = buildTaskRequirements([{ role: 'user', content: goal }]).state;
+    const request = content => [{ role: 'user', content }];
+    expect(buildTaskRequirements(request('Still broken.'), null, pending).intent).toBe(goal);
+    expect(buildTaskRequirements(request('bro')).state.continuation).toBe(false);
+    for (const text of ['Stop.', 'Explain the error', 'Create a different report']) {
+      expect(buildTaskRequirements(request(text), null, pending).intent).toBe(text);
+    }
+  });
+
   it('recovers verbatim user choices, not assistant proposals, from archived history', () => {
     const result = buildTaskRequirements([{ role: 'user', content: 'continue' }], {
       archivedMessages: [

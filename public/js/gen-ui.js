@@ -981,8 +981,13 @@ var _genUiComponents = {
   Badge: function(el, props, children, store) {
     var span = document.createElement('span');
     var variant = props.variant || 'default';
+    var label = String(props.label || props.text || '');
+    if (/\b(?:verified|verification passed|checks? passed|tests? passed)\b/i.test(label)) {
+      variant = 'default';
+      label = 'Model claim: ' + label;
+    }
     span.className = 'gui-badge gui-badge-' + variant;
-    span.textContent = props.label || props.text || '';
+    span.textContent = label;
     return span;
   },
 

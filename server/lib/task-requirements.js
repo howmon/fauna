@@ -13,10 +13,11 @@ export function isImplementationIntent(text) {
 
 function textOf(message) {
   if (!isUserRequest(message)) return '';
-  if (typeof message.content === 'string') return message.content.trim();
-  if (!Array.isArray(message.content)) return '';
-  return message.content.filter(part => part?.type === 'text' && typeof part.text === 'string')
-    .map(part => part.text || '').join('\n').trim();
+  const text = typeof message.content === 'string' ? message.content
+    : Array.isArray(message.content) ? message.content.filter(part => part?.type === 'text' && typeof part.text === 'string')
+      .map(part => part.text).join('\n') : '';
+  return text.replace(/\n\n\[Current date and time:[^\]]*\]\s*$/i, '')
+    .replace(/\n\n\[Remaining todos from the active plan:\n[\s\S]*?\nContinue working through these unless the user asks for something different\.\]\s*$/, '').trim();
 }
 
 export const TASK_FIDELITY_RULES =
@@ -32,7 +33,13 @@ export const TASK_FIDELITY_RULES =
   'Before declaring completion, check the implementation against those choices as well as the tests. ' +
   'If the requested architecture is infeasible, explain the specific blocker and obtain approval before substituting another application, service, or dependency.';
 
-export function buildTaskRequirements(messages = [], stored = null) {
+const RETRY_FEEDBACK = /^(?:bro|seriously|again|try again|same (?:issue|error|problem)|(?:(?:it|this|the (?:error|issue|bug)) )?still (?:persists|fails|broken|failing|not working|doesn['’]t work)|(?:why )?(?:you )?(?:didn['’]t|haven['’]t) (?:you )?fix(?:ed)? (?:it|this)|you lied(?:[ ,]+you didn['’]t do \w+)?)[.!? ]*$/i;
+
+function isRetry(text) {
+  return RETRY_FEEDBACK.test(text) || /^why haven['’]t you fixed (?:it|this) but [^.!?]{1,60}[.!? ]*$/i.test(text);
+}
+
+export function buildTaskRequirements(messages = [], stored = null, pendingTask = null) {
   const requests = new Map();
   const histories = [];
   for (const field of ['archivedMessages', 'messages']) {
@@ -52,6 +59,20 @@ export function buildTaskRequirements(messages = [], stored = null) {
   }
   const retained = [...requests.values()];
   const latest = messages.slice().reverse().map(textOf).find(Boolean) || '';
+  let retry = false;
+  let historyOnly = false;
+  if (pendingTask?.requirements?.length && (isRetry(latest) || /^(?:continue|keep going|proceed)[.! ]*$/i.test(latest))) {
+    retained.splice(0, retained.length, ...pendingTask.requirements);
+    retry = true;
+    historyOnly = !!pendingTask.historyOnly;
+  } else if (isRetry(latest)) {
+    const prior = retained.filter(text => !isRetry(text));
+    // History restores a diagnostic target, not permission to repeat side effects.
+    if (/\b(?:bug|error|crash|broken|fails?|failing|persists?|debug|fix|regression)\b/i.test(prior.at(-1) || '')) {
+      retained.splice(0, retained.length, ...prior);
+      retry = historyOnly = true;
+    }
+  }
   let taskStart = 0;
   for (let index = 0; index < retained.length; index++) {
     if (!TASK_REFINEMENT.test(retained[index]) && (TASK_START.test(retained[index]) || READ_ONLY_FOLLOWUP.test(retained[index]))) taskStart = index;
@@ -61,14 +82,14 @@ export function buildTaskRequirements(messages = [], stored = null) {
     : [activeRequests[0], ...activeRequests.slice(-(MAX_REQUESTS - 1))];
   const bounded = retained.length <= MAX_REQUESTS ? retained
     : activeBounded;
-  const continuation = !latest || CONTINUATION.test(latest);
+  const continuation = retry || !latest || CONTINUATION.test(latest);
   const refinement = TASK_REFINEMENT.test(latest);
   const intent = continuation || refinement ? activeBounded.join('\n') : latest;
   const truncated = retained.some(text => text.includes('[request middle omitted]'))
     || activeRequests.length > MAX_REQUESTS;
   return {
     intent,
-    readOnly: READ_ONLY_FOLLOWUP.test(intent),
+    readOnly: historyOnly || READ_ONLY_FOLLOWUP.test(intent),
     state: {
       schemaVersion: 1,
       source: 'user-messages',
@@ -76,6 +97,7 @@ export function buildTaskRequirements(messages = [], stored = null) {
       requirements: activeBounded,
       currentRequest: latest.slice(0, MAX_REQUEST_CHARS),
       continuation,
+      ...(retry ? { retry, historyOnly } : {}),
       refinement,
       ambiguousFollowUp: /^\s*(?:resolve|fix)[.! ]*$/i.test(latest),
       intent,

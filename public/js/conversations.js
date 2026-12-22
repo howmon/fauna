@@ -1506,6 +1506,7 @@ function _buildConversationExport(conv) {
     if (m.agentInfo) entry.agentInfo = m.agentInfo;
     if (m.reasoning) entry.reasoning = m.reasoning;
     if (m.activity) entry.activity = m.activity;
+    if (m.taskOutcome) entry.taskOutcome = m.taskOutcome;
     if (m.processDurationSeconds != null) entry.processDurationSeconds = m.processDurationSeconds;
     if (m.widgets) entry.widgets = m.widgets;
     if (m.plan) entry.plan = m.plan;

@@ -13,6 +13,16 @@ const stylesSource = fs.readFileSync(path.join(root, 'public/css/styles.css'), '
 const markdownSource = fs.readFileSync(path.join(root, 'public/js/markdown.js'), 'utf8');
 
 describe('assistant activity timeline', () => {
+  it('labels only the kind of check the host passed and never gives blocked runs a success badge', () => {
+    const context = { document: { createElement: () => ({}) } };
+    vm.runInNewContext(uiSource.slice(uiSource.indexOf('function appendTaskOutcome'), uiSource.indexOf('function formatActivityElapsedSeconds')), context);
+    const meta = { textContent: '', appendChild(child) { this.badge = child; } };
+    context.appendTaskOutcome(meta, { status: 'BLOCKED', checkStatus: 'browser' });
+    expect(meta.badge).toBeUndefined();
+    expect(meta.textContent).toContain('blocked');
+    context.appendTaskOutcome(meta, { status: 'DONE', checkStatus: 'command' });
+    expect(meta.badge.textContent).toBe('Command passed');
+  });
   it('places the live activity panel before streamed assistant prose', () => {
     expect(chatSource).toContain("msgEl.insertBefore(_liveToolOutputEl, bodyEl)");
     expect(chatSource).toContain("_liveToolOutputEl.setAttribute('data-open', '1')");

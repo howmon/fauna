@@ -27,6 +27,13 @@ function runtime() {
   return context;
 }
 
+it('does not style assistant verification claims as host check results', () => {
+  const ctx = runtime();
+  const badge = ctx._genUiComponents.Badge(null, { label: 'Verified', variant: 'success' });
+  expect(badge.className).not.toContain('gui-badge-success');
+  expect(badge.textContent).toBe('Model claim: Verified');
+});
+
 describe('GenUI audio playback', () => {
   it('rejects a Suno HTML song page and offers retrieval instead of inventing an audio URL', () => {
     const ctx = runtime();

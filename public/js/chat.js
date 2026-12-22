@@ -1463,6 +1463,7 @@ async function streamResponse(conv) {
   var _reasoningTickTimer = null; // ticks the "Thinking… Ns" counter live until content/done
   var _activityTickTimer = null;
   var _processDurationSeconds = null;
+  var _taskOutcome = null;
   if (typeof resetDesignArtifactState === 'function') resetDesignArtifactState();
 
   function _clearStreamWatchdog() {
@@ -1510,7 +1511,9 @@ async function streamResponse(conv) {
       var elapsedSeconds = _processDurationSeconds != null
         ? _processDurationSeconds
         : Math.max(0, Math.floor((Date.now() - _streamStartedAt) / 1000));
-      _liveToolOutputMeta.textContent = steps + ' step' + (steps === 1 ? '' : 's') + ' · ' + _formatElapsed(elapsedSeconds * 1000) + (completed ? ' · complete' : ' · running');
+      _liveToolOutputMeta.textContent = steps + ' step' + (steps === 1 ? '' : 's') + ' · ' + _formatElapsed(elapsedSeconds * 1000);
+      if (completed) appendTaskOutcome(_liveToolOutputMeta, _taskOutcome);
+      else _liveToolOutputMeta.textContent += ' · running';
     }
     if (completed && _liveToolOutputBody) {
       Array.from(_liveToolOutputBody.querySelectorAll('.tool-activity-pre')).forEach(function(pre) {
@@ -2492,6 +2495,7 @@ async function streamResponse(conv) {
             if (typeof saveConversations === 'function') saveConversations();
             dbg('conversation waiting for user action: ' + (conv._waitingForUserAction.kind || 'interactive'), 'info');
           }
+          if (evt.type === 'task_result') _taskOutcome = { status: evt.status, checkStatus: evt.checkStatus };
           if (evt.type === 'file_edits_summary' && Array.isArray(evt.files) && evt.files.length > 0) {
             // Show the Keep / Undo / View all edits bar above the composer
             if (typeof showFileEditsBar === 'function') showFileEditsBar(evt.files, convId);
@@ -2550,6 +2554,7 @@ async function streamResponse(conv) {
               lastRunEventId = Math.max(lastRunEventId, Number(envelope.id) || 0);
               var recoveredEvent = envelope.data || {};
               if (recoveredEvent.type === 'content') buffer += recoveredEvent.content || '';
+              if (recoveredEvent.type === 'task_result') _taskOutcome = { status: recoveredEvent.status, checkStatus: recoveredEvent.checkStatus };
               if (recoveredEvent.type === 'error') buffer += (buffer ? '\n\n' : '') + (recoveredEvent.code === 'verification_failed' ? '> **Check incomplete:** ' : 'Error: ') + (recoveredEvent.error || 'Run failed');
               if (recoveredEvent.type === 'requires_user_action') conv._waitingForUserAction = recoveredEvent.action || { kind: 'interactive' };
               if (recoveredEvent.type === 'done') recovered = true;
@@ -2624,6 +2629,7 @@ async function streamResponse(conv) {
     // Always save the AI message regardless of which conv is active
     var aiMsg = { role: 'assistant', content: buffer, timestamp: Date.now(), turnId: conv._activeTurnId || null };
     aiMsg.processDurationSeconds = _processDurationSeconds;
+    if (_taskOutcome) aiMsg.taskOutcome = _taskOutcome;
     if (_currentAgentInfo) aiMsg.agentInfo = _currentAgentInfo;
     if (_reasoning) aiMsg.reasoning = {
       durationSeconds: _reasoning.durationSeconds != null ? _reasoning.durationSeconds : (_reasoning.startedAt ? Math.round((Date.now() - _reasoning.startedAt) / 1000) : null),
@@ -2830,6 +2836,7 @@ async function streamResponse(conv) {
           var _stallRe = /\b(say|just say|reply with|type)\s+["“']?continue["”']?|continue (?:in )?(?:next|the next) message|continue next message|let me know (?:if|when) (?:you|to)|shall I (?:proceed|continue)|want me to continue|ready for the next/i;
           var _stalled = _stallRe.test(buffer || '');
           var _shouldContinue = !conv._cancelled
+            && (!_taskOutcome || _taskOutcome.status === 'DONE')
             && !conv._streaming
             && !conv._waitingForUserAction
             && !writeFailed

@@ -100,7 +100,8 @@ import { buildDesignTaskContext } from '../../design-prompts.js';
 import { formatImageAssetContext, persistConversationImageAssets } from '../lib/attachment-assets.js';
 import { projectCapabilities } from '../lib/capability-projection.js';
 import { detectAutoVerifyCommand, resolveBrowserExtensionRoot, resolveVerificationRoot, validationCommandKeys } from '../../lib/verification-command.js';
-import { buildTaskRequirements, TASK_FIDELITY_RULES } from '../lib/task-requirements.js';
+import { buildTaskRequirements, isImplementationIntent, TASK_FIDELITY_RULES } from '../lib/task-requirements.js';
+import { createDefectEvidence } from '../lib/defect-evidence.js';
 import { executionRecoveryHint } from '../lib/execution-recovery.js';
 import { isUiChange, passedBrowserVerification } from '../../lib/browser-verification.js';
 import { browserWebEvidence } from '../../lib/web-evidence.js';
@@ -965,7 +966,7 @@ export function registerChatRoute(app, {
         selectedFigmaFileKeys = [], runId: requestedRunId = null } = req.body;
     const actionSessionId = String(req.body?.conversationId || requestedRunId || crypto.randomUUID());
     const smartAgentV2 = smartAgentArchitectureEnabled();
-    const requestProfile = profileRequest({ messages, noTools });
+    let requestProfile = profileRequest({ messages, noTools });
     const statusOnlyTurn = isStatusOnlyTurn(messages);
     const efficiencyStartedAt = Date.now();
     const efficiency = {
@@ -1077,6 +1078,11 @@ export function registerChatRoute(app, {
       return;
     }
     const verificationProjectRoot = taskScope.root;
+    const previousRun = !isDelegation && !bodyHeadlessTask && !noTools && !statusOnlyTurn && req.body?.conversationId && runStore
+      ? runStore.list({ conversationId: req.body.conversationId, kind: 'chat' }).find(run =>
+        run.id !== requestedRunId && (run.projectId || null) === (projectId || null)) : null;
+    const unfinished = previousRun?.status === 'failed' && previousRun.unfinished?.root === verificationProjectRoot
+      ? previousRun.unfinished : null;
     let actionCacheScope = null;
     let statusProcessContext = '';
     if (statusOnlyTurn) {
@@ -1095,6 +1101,8 @@ export function registerChatRoute(app, {
     const timedOutValidations = new Map();
     const successfulValidations = new Map();
     let taskCoverage = null;
+    let coverageRejection = '';
+    let blockedResult = null;
 
     // Deploy gate (Codex-style publish hook). Runs ONLY when autonomous,
     // a command is configured, AND the client passed deployApproved:true on
@@ -1241,6 +1249,15 @@ export function registerChatRoute(app, {
             content: 'Completion blocked: unresolved work-item verification or user constraints: ' + coverage.unresolved.join(', ') };
         }
         if (durableRunId) runStore.update(durableRunId, { taskCoverage: taskCoverage.snapshot() });
+      }
+      if (obj?.type === 'task_result') {
+        if (obj.status === 'BLOCKED') blockedResult = obj;
+        const proof = obj.verification;
+        if (obj.status === 'DONE' && proof?.ok !== false) {
+          if (passedBrowserVerification(proof?.browser)) obj.checkStatus = 'browser';
+          else if (proof?.coverage?.complete && proof.coverage.items.some(item => item.checksCurrent)) obj.checkStatus = 'coverage';
+          else if (proof?.ok && proof.command && proof.exitCode === 0) obj.checkStatus = 'command';
+        }
       }
       if (obj && obj.type === 'done' && _turnEdits.length > 0 && _reqConvId) {
         const files = _turnEdits.map(e => {
@@ -1437,7 +1454,13 @@ export function registerChatRoute(app, {
         }
         return true;
       };
-      const taskRequirements = buildTaskRequirements(messages, storedConversation);
+      const taskRequirements = buildTaskRequirements(messages, storedConversation, unfinished ? previousRun.taskContext : null);
+      const resumedWork = taskRequirements.state.continuation && previousRun?.taskContext?.goal === taskRequirements.state.goal
+        ? unfinished : null;
+      if (smartAgentV2 && resumedWork && previousRun.requestProfile && requestProfile.toolsAllowed) {
+        requestProfile = profileRequest({ messages: [{ role: 'user', content: 'continue' }], previousTask: previousRun.requestProfile });
+        if (durableRunId) runStore.update(durableRunId, { requestProfile });
+      }
       const taskRequirementsMessage = !isDelegation && !(isolateContext && noTools) ? taskRequirements.message : null;
       const intentMessages = taskRequirementsMessage && taskRequirements.intent
         ? [...messages, { role: 'user', content: taskRequirements.intent }] : messages;
@@ -2319,6 +2342,7 @@ export function registerChatRoute(app, {
           taskCoverage ||= createTaskCoverage({ root: verificationProjectRoot,
             currentRequest: taskRequirements.state.currentRequest });
           const result = taskCoverage.update(items);
+          coverageRejection = result.ok ? '' : result.error;
           if (result.ok) persistTaskCoverage();
           return result;
         },
@@ -2801,6 +2825,8 @@ export function registerChatRoute(app, {
 
 
       let halfStopNudgeCount = 0; // Codex-style: re-prompt model if it asks the user to continue mid-task
+      let continuedText = '';
+      let promisedAt = null;
       let prevPreamble = '';       // narration emitted on the previous tool-call iteration
       let emittedContentThisRequest = false; // separate model rounds in the persisted assistant turn
       let narrationRepeats = 0;    // consecutive iterations with near-identical preamble
@@ -2931,6 +2957,11 @@ export function registerChatRoute(app, {
       let qaRan = false;
       let qaResultSummary = null;
       let codeMutationUsed = false;
+      const failedValidations = new Map();
+      const validationKey = (command, cwd) => {
+        const keys = validationCommandKeys(command, cwd);
+        return keys.length === 1 ? keys[0] : path.resolve(cwd) + '\n' + command.trim();
+      };
       const validationState = new ValidationState();
       let managementToolUsed = false;
       let managementMutationUsed = false;
@@ -2978,20 +3009,30 @@ export function registerChatRoute(app, {
         return !isolateContext && !isDelegation ? taskRequirements.intent : '';
       })();
       const _hasSharedBrowserTabContext = /\[(?:Resolved live browser tab context|Same browser tab\(s\) as the previous turn|Browser-extension tab attached)/i.test(_lastUserQuery);
+      const defect = createDefectEvidence({ intent: taskRequirements.intent, root: verificationProjectRoot,
+        sharedTab: _hasSharedBrowserTabContext, previous: resumedWork?.defect });
+      let defectRetries = 0;
+      if (taskRequirements.state.historyOnly) allMessages.push({ role: 'system', content:
+        'The user is following up on an earlier problem. Recover its context and inspect the current state. History is not fresh permission to repeat writes or external actions.' });
+      if (defect.incident && !noTools && !statusOnlyTurn) allMessages.push({ role: 'system', content:
+        'Before editing production code, reproduce the reported failure. For UI use fauna_browser verify on the affected URL and tab, then replay identical steps and assertions after the fix. For code run a focused direct command such as node --test upload.test.cjs or pytest test_upload.py. Keep the failing test unchanged and repeat it in the same directory. Inspect and cite the relevant source before diagnosing a cause. Retrieve available diagnostics yourself. If the reported environment or failure cannot be reproduced, say BLOCKED: with the limitation; do not claim resolution.' });
       // Write-intent detection. Includes rewrite/rebuild/regenerate/generate/scaffold/produce/draft
       // so the inspection-only and declared-work-without-mutation guards catch build-artifact
       // requests like "rewrite as a 30-page docx" that used to slip past the original verb list
       // (transcript: fauna-30-Page-Strategy-Report-Rewrite).
       const _inlineMediaTurn = isInlineMediaRequest(_lastUserQuery);
       // Isolated tool-free requests classify text; implementation words in their input are data.
-      const _writeIntentTurn = !(isolateContext && noTools) && !taskRequirements.readOnly && !_inlineMediaTurn && /\b(?:fix|fixes|fixed|implement|(?:finish|complete)\s+(?:[\w-]+\s+){0,8}implementation|resolve|repair|patch|update|change|modify|edit|write|create|add|remove|delete|hide|replace|refactor|migrate|install|extract|port|integrate|copy|move|bring|seed|seeding|populate|insert|build\s+out|make\s+(?:all|the|this)|proceed|resume(?:\s+(?:the|this))?\s+(?:implementation|seeding|migration|update|work)|rewrite|rebuild|regenerate|generate|scaffold|produce|draft|assemble|compose|render(?:\s+out)?)\b/i.test(
+      const _writeIntentTurn = !resumedWork?.changed && !(isolateContext && noTools) && !taskRequirements.readOnly && !_inlineMediaTurn && /\b(?:fix|fixes|fixed|implement|(?:finish|complete)\s+(?:[\w-]+\s+){0,8}implementation|resolve|repair|patch|update|change|modify|edit|write|create|add|remove|delete|hide|replace|refactor|migrate|install|extract|port|integrate|copy|move|bring|seed|seeding|populate|insert|build\s+out|make\s+(?:all|the|this)|proceed|resume(?:\s+(?:the|this))?\s+(?:implementation|seeding|migration|update|work)|rewrite|rebuild|regenerate|generate|scaffold|produce|draft|assemble|compose|render(?:\s+out)?)\b/i.test(
         (!isDelegation ? taskRequirements.intent : _lastUserQuery) || '',
       );
       const _mustExecuteZeroToolIntent = /\b(?:seed|seeding|populate|insert)\b|\bresume(?:\s+(?:the|this))?\s+(?:implementation|seeding|migration|update|work)\b/i.test(
         (!isDelegation ? taskRequirements.intent : _lastUserQuery) || '',
       );
+      const requiresImplementation = _writeIntentTurn && !statusOnlyTurn && !isOrchestratorTurn && !isDelegation
+        && (_mustExecuteZeroToolIntent || (isImplementationIntent(taskRequirements.intent) && requestProfile.taskKind === 'engineering'));
       let uiChangeDetected = !smartAgentV2 && (_writeIntentTurn || autonomousMode) && isUiChange(_lastUserQuery);
       let browserVerificationForced = req.body?.requireBrowserVerification === true
+        || resumedWork?.browser === true
         || /\b(?:e2e|end.to.end|live (?:browser|extension|ui)|in.app browser)\b/i.test(_lastUserQuery);
       let extensionRoot = null;
       let browserVerificationRequired = false;
@@ -3011,6 +3052,12 @@ export function registerChatRoute(app, {
             ? { ...browserVerification, runId: requestedRunId || runId, ts: Date.now() } : null);
         }
       };
+      const diagnosticOptions = tools => ({
+        ui: browserVerificationRequired || uiChangeDetected,
+        browser: browserEnabled && !projectBrowserDenied && !_hasSharedBrowserTabContext
+          && tools?.some(tool => tool.function?.name === 'fauna_browser'),
+        shell: !taskRequirements.state.historyOnly && shellEnabled && tools?.some(tool => tool.function?.name === 'fauna_shell_exec'),
+      });
       persistBrowserVerification();
       const MUTATING_TOOLS = new Set([
         // File / patch mutations
@@ -3067,7 +3114,8 @@ export function registerChatRoute(app, {
         'fauna_read_file', 'fauna_file_search', 'fauna_grep',
         'fauna_workspace_search', 'fauna_semantic_search', 'fauna_shell_exec',
       ]);
-      const invalidateVerification = () => {
+      const invalidateVerification = (files = []) => {
+        defect.edit(files);
         for (const key of toolCallsSeen.keys()) {
           if (FILE_OBSERVATION_TOOLS.has(key.split('|')[0])) toolCallsSeen.delete(key);
         }
@@ -3096,7 +3144,7 @@ export function registerChatRoute(app, {
         if (/(?:^|\s)(?:>|>>|1>|2>|&>)\s*[^\s]+/.test(text)) return false;
         return true;
       };
-      const _isValidationShellCommand = (command) => /\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:test|lint|typecheck|check|build)\b|\b(?:node\s+--(?:test|check)|tsc|eslint|vitest|jest|pytest|cargo\s+test|go\s+test|mvn\s+test|gradle\s+test)\b/i.test(String(command || ''));
+      const _isValidationShellCommand = (command) => /(?:^|&&)\s*(?:\.\/node_modules\/\.bin\/|npx\s+)?(?:(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:test|lint|typecheck|check|build)|node\s+--(?:test|check)|tsc|eslint|vitest|jest|pytest|python\d*\s+-m\s+(?:pytest|unittest)|php\s+artisan\s+test|cargo\s+test|go\s+test|mvn\s+test|gradle\s+test)\b/i.test(String(command || ''));
       const _isRuntimeVerificationTool = (toolName, args) => {
         if (toolName === 'fauna_browser') {
           return /^(?:extract|evaluate|eval|screenshot)$/i.test(String(args?.action || ''));
@@ -3208,12 +3256,15 @@ export function registerChatRoute(app, {
       // hit forward-promise instead of declared-work.
       const DECLARED_WORK_RE = /(?:\bi(?:'?ll|\s+will|\s+am\s+going\s+to|'?m\s+going\s+to)\s+(?:build|write|create|generate|produce|rewrite|rebuild|regenerate|scaffold|draft|assemble|compose|render|add|save|export|output)\b|\b(?:building|writing|creating|generating|producing|rewriting|rebuilding|regenerating|scaffolding|drafting|assembling|composing|rendering)\s+(?:it|this|that|the|a|an|now)\b|\bthe\s+(?:specific\s+)?next\s+(?:action|step|move)\s+is\s+to\s+(?:build|write|create|generate|produce|rewrite|rebuild|regenerate|scaffold|draft|save|export|output)\b|\bbuilding\s+it\s+now\b|\bwriting\s+it\s+now\b|\bcreating\s+it\s+now\b|\bgenerating\s+it\s+now\b|\brewriting\s+it\s+now\b)/i;
       const endsWithForwardPromise = (text) => {
-        const trimmed = String(text || '').trim();
+        if (_inlineMediaTurn && /```gen-ui\b[\s\S]*?```/i.test(text)) return false;
+        const trimmed = String(text || '').replace(/```(?:reasoning-summary|suggestions|gen-ui)[\s\S]*?```/gi, '')
+          .replaceAll('’', "'").trim();
         if (!trimmed) return false;
         // Last non-empty sentence.
         const parts = trimmed.split(/(?<=[.!?\n])\s+/).map(s => s.trim()).filter(Boolean);
         const last = parts[parts.length - 1] || trimmed;
-        if (FORWARD_PROMISE_RE.test(last)) return true;
+        if (/^i(?:'m| am) (?:patching|checking|testing|fixing|investigating|reproducing|running|inspecting|verifying|editing|debugging)\b/i.test(last)) return true;
+        if (FORWARD_PROMISE_RE.test(last.replace(/^then[,\s]+/i, ''))) return true;
         if (FORWARD_PROMISE_GERUND_RE.test(last)) return true;
         // Deferred-action phrasings can appear anywhere in the last 2 sentences —
         // the model often writes a long summary and tacks "the next action is …"
@@ -3258,11 +3309,9 @@ export function registerChatRoute(app, {
           ],
         };
       };
-      const hasDoneEvidence = (text) => {
-        if (qaRan || deployRan || toolCallCount > 0) return true;
-        return /\b(verified|validated|ran|passed|checked|tested|built|linted|typechecked|compiled|opened|inspected)\b/i.test(String(text || ''))
-          && /\b(test|build|lint|typecheck|compile|command|tool|output|file|diff|screenshot|log|diagnostic|error)\b/i.test(String(text || ''));
-      };
+      const hasDoneEvidence = () => qaRan || deployResultSummary?.ok || validationToolUsed
+        || passedBrowserVerification(browserVerification) || (toolCallCount > 0 && !toolFailureObserved)
+        || (taskCoverage?.hasItems() && taskCoverage.report().complete);
       const hasBlockedEvidence = (text) => {
         const body = String(text || '').replace(MARKER_RE, '').trim();
         if (body.length < 24) return false;
@@ -3556,6 +3605,10 @@ export function registerChatRoute(app, {
         let sawReasoning = false;
         let reasoningStart = null;
         let emittedTextThisIteration = false;
+        // A rejected candidate must never reach SSE, durable replay or the widget renderer.
+        const holdAnswer = !!(autonomousMode || taskCoverage?.hasItems() || coverageRejection
+          || browserVerificationRequired || codeMutationUsed || continuedText
+          || (params.tools?.length && !statusOnlyTurn && !isOrchestratorTurn));
         const sendContent = (text) => {
           if (!text) return;
           if (!emittedTextThisIteration && emittedContentThisRequest) {
@@ -3600,12 +3653,17 @@ export function registerChatRoute(app, {
         // drained.  A setImmediate break every 50 iterations re-enters the
         // libuv poll phase and keeps the server responsive.
         let _chunkCount = 0;
+        let lastDraftProgress = Date.now();
         const streamIterator = stream[Symbol.asyncIterator]();
         activeModelIterator = streamIterator;
         if (interruptRequested) await streamIterator.return?.();
         for await (const chunk of { [Symbol.asyncIterator]: () => streamIterator }) {
           if (++_chunkCount % 50 === 0) await new Promise(r => setImmediate(r));
           if (res.writableEnded) { continueLoop = false; break; }
+          if (holdAnswer && Date.now() - lastDraftProgress > 15000) {
+            send({ type: 'response_progress' });
+            lastDraftProgress = Date.now();
+          }
           if (chunk.usage) streamUsage = chunk.usage;
           const delta = chunk.choices?.[0]?.delta;
           finishReason = chunk.choices?.[0]?.finish_reason || finishReason;
@@ -3622,7 +3680,7 @@ export function registerChatRoute(app, {
                 }
               } else if (block.type === 'text' && block.text) {
                 assistantText += block.text;
-                sendContent(block.text);
+                if (!holdAnswer) sendContent(block.text);
               }
             }
           }
@@ -3630,7 +3688,7 @@ export function registerChatRoute(app, {
           // ── Standard text delta ────────────────────────────────────────────
           if (typeof delta.content === 'string' && delta.content) {
             assistantText += delta.content;
-            sendContent(delta.content);
+            if (!holdAnswer) sendContent(delta.content);
           }
 
           // ── o-series reasoning summary delta ──────────────────────────────
@@ -3700,11 +3758,16 @@ export function registerChatRoute(app, {
         // ── Trace: model response received ──────────────────────────────
         _traceModelResponse(turnUsage.iterations, finishReason, streamUsage);
 
+        if (continuedText) {
+          assistantText = continuedText + assistantText;
+          continuedText = '';
+        }
         if (toolsLockedForFinalResponse) {
           const error = finalResponseStopReason || 'Execution stopped after repeated tool calls without progress.';
+          if (holdAnswer) sendContent(error);
           qaResultSummary = { ...(qaResultSummary || {}), ok: false, error };
           send({ type: 'task_result', status: requiresUserActionThisTurn ? 'NEEDS-INPUT' : 'BLOCKED',
-            content: assistantText.trim() || error, verification: qaResultSummary });
+            content: error, verification: qaResultSummary });
           send({ type: 'done', finish_reason: requiresUserActionThisTurn ? 'awaiting_user_action' : 'loop_stopped' });
           continueLoop = false;
         } else if (finishReason === 'tool_calls' && pendingCalls.length > 0) {
@@ -3716,6 +3779,10 @@ export function registerChatRoute(app, {
           // same explanation ("the built-in browser is getting blocked, let me
           // try X instead") every loop without making progress.
           const preambleForCtx = (typeof assistantText === 'string' ? assistantText : '').trim();
+          if (holdAnswer && !codeMutationUsed && !taskCoverage?.hasItems() && !coverageRejection
+            && /^I(?: am|['’]m) [^.!?\n`]{1,160}\.?$/i.test(preambleForCtx) && endsWithForwardPromise(preambleForCtx)) {
+            sendContent(preambleForCtx);
+          }
           allMessages.push({ role: 'assistant', content: preambleForCtx || null, tool_calls: calls });
 
           // Narration-repetition guard: if the preamble is very similar to the
@@ -3822,8 +3889,20 @@ export function registerChatRoute(app, {
               }
               let result;
 
-              // Route to widget RPC bridge first (ephemeral, per-conversation tools).
-              if (isWidgetTool(toolName)) {
+              const files = (activity.files || []).map(file => typeof file === 'string' ? file : file.path || '');
+              let preflight = null;
+              if (toolName === 'fauna_ask_user_decision') {
+                preflight = defect.handoff([args.title, args.prompt].join(' '), diagnosticOptions(params.tools));
+              } else if (taskRequirements.state.historyOnly && !PARALLEL_SAFE_TOOLS.has(toolName)
+                && toolName !== 'fauna_tool_search' && !(toolName === 'fauna_browser'
+                  && ['console-logs', 'extract', 'screenshot', 'list-tabs'].includes(args.action))) {
+                preflight = 'Historical context only: inspect the reported problem with read-only tools. A new action requires explicit authorization.';
+              } else if (FILE_MUTATION_TOOLS.has(toolName) && requiresImplementation) {
+                preflight = defect.beforeEdit(files);
+              }
+              if (preflight) {
+                result = JSON.stringify({ ok: false, error: preflight });
+              } else if (isWidgetTool(toolName)) {
                 const parsed = parseWidgetToolName(toolName);
                 const reg = parsed && Array.from(liveWidgets.values()).find(r =>
                   r.widgetId.replace(/[^a-z0-9]/gi, '').slice(0, 24) === parsed.widgetIdSlug
@@ -4092,10 +4171,6 @@ export function registerChatRoute(app, {
                 managementMutationUsed = true;
                 mutatingToolUsed = true;
               }
-              if (toolFailed && toolName === 'fauna_shell_exec' && _isValidationShellCommand(args?.command)) {
-                validationToolUsed = false;
-                qaRan = false;
-              }
               if (!toolFailed) {
                 if (MUTATING_TOOLS.has(toolName)) {
                   mutatingToolUsed = true;
@@ -4118,7 +4193,7 @@ export function registerChatRoute(app, {
                     }
                     verificationCwd = resolveVerificationRoot(verificationProjectRoot, [...changedVerificationFiles]);
                     updateBrowserRequirement();
-                    invalidateVerification();
+                    invalidateVerification(files.map(file => typeof file === 'string' ? file : file.path || ''));
                   }
                 }
                 if (VALIDATION_TOOLS.has(toolName)) validationToolUsed = true;
@@ -4139,7 +4214,7 @@ export function registerChatRoute(app, {
                     updateBrowserRequirement();
                     invalidateVerification();
                   }
-                  if (_isValidationShellCommand(args?.command)) validationToolUsed = true;
+                  if (_isValidationShellCommand(args?.command) && !/[;|`]|(?:^|\s)#|\$\(/.test(args.command)) validationToolUsed = true;
                 }
                 if (_isMutatingBrowserAction(toolName, args)) {
                   mutatingToolUsed = true;
@@ -4161,16 +4236,19 @@ export function registerChatRoute(app, {
                 }
                 persistBrowserVerification();
               }
-              if (coverageFiles) {
+              if (coverageFiles || toolName === 'fauna_shell_exec' || toolName === 'fauna_browser' || toolName === 'fauna_read_file') {
                 let observed;
                 try { observed = JSON.parse(originalToolContent); }
                 catch { observed = { ok: false, error: 'No structured execution result.' }; }
-                const evidence = taskCoverage.recordCheck({ id: tc.id, command: args.command || '',
-                  cwd: commandWorkingDirectory(args.command, args.cwd || verificationProjectRoot),
-                  result: toolFailed ? { ok: false } : observed,
-                  browser: toolName === 'fauna_browser', files: coverageFiles });
-                toolContent += '\n\n[Host work-item evidence] ' + JSON.stringify(evidence);
-                persistTaskCoverage();
+                defect.observe(toolName, args, observed, toolFailed);
+                if (coverageFiles) {
+                  const evidence = taskCoverage.recordCheck({ id: tc.id, command: args.command || '',
+                    cwd: commandWorkingDirectory(args.command, args.cwd || verificationProjectRoot),
+                    result: toolFailed ? { ok: false } : observed,
+                    browser: toolName === 'fauna_browser', files: coverageFiles });
+                  toolContent += '\n\n[Host work-item evidence] ' + JSON.stringify(evidence);
+                  persistTaskCoverage();
+                }
               }
               send({ type: 'tool_activity_result', callId: tc.id, name: toolName, ...activityResult });
               allMessages.push({ role: 'tool', tool_call_id: tc.id, content: toolContent });
@@ -4238,6 +4316,19 @@ export function registerChatRoute(app, {
               allMessages.push({ role: 'tool', tool_call_id: tc.id, content: `Error: ${e.message}` });
               figma.log('✗ ' + toolName + ': ' + e.message, 'err');
             } finally {
+              if (toolName === 'fauna_shell_exec' && _isValidationShellCommand(args?.command)) {
+                const key = validationKey(args.command, args.cwd || verificationProjectRoot);
+                if (toolFailed) {
+                  failedValidations.set(key, scrubSecrets(String(args.command)).text.slice(0, 300));
+                  validationToolUsed = false;
+                  qaRan = false;
+                } else failedValidations.delete(key);
+              }
+              if (toolName === 'fauna_browser' && args?.action === 'verify' && (toolFailed || !passedBrowserVerification(browserVerification))) {
+                browserVerificationRequired = true;
+                browserVerificationForced = true;
+                browserVerification = { ...browserVerification, ok: false };
+              }
               if (toolName === 'fauna_manage' && toolFailed) managementFailed = true;
               if (smartAgentV2 && shouldObserveWorkspace) {
                 const workspaceAfter = await snapshotWorkspace(taskScope.root).catch(() => null);
@@ -4247,17 +4338,17 @@ export function registerChatRoute(app, {
                   mutatingToolUsed = true;
                   runtimeVerificationUsed = false;
                   verificationCwd = resolveVerificationRoot(verificationProjectRoot, [...changedVerificationFiles]);
-                  invalidateVerification();
+                  invalidateVerification(observedEffect.changedFiles);
                   const requirements = deriveValidationRequirements({ observedEffect, explicitBrowser: browserVerificationForced });
                   validationState.require(requirements.qa);
                   validationState.require(requirements.browser);
-                  uiChangeDetected = requirements.browser.status === 'required';
+                  uiChangeDetected ||= requirements.browser.status === 'required';
                   browserVerification = null;
                   updateBrowserRequirement();
                   persistBrowserVerification();
                 } else if (observedEffect.effect === 'unknown') {
                   validationState.require({ kind: 'qa', status: 'required', reason: observedEffect.reason || 'unknown_effect', affectedFiles: [] });
-                  codeMutationUsed = true;
+                  invalidateVerification();
                 }
               } else if (smartAgentV2 && !toolFailed && ['external_write', 'ui_interaction'].includes(observedEffect.effect)) {
                 mutatingToolUsed = true;
@@ -4313,7 +4404,7 @@ export function registerChatRoute(app, {
             const args = scopeSelfToolArgs(toolName,
               normalizeInteractiveAuthCommand(toolName, JSON.parse(tc.function.arguments || '{}')),
               scaffoldIntentCwd || verificationProjectRoot);
-            if (taskCoverage?.hasItems() && toolName === 'fauna_shell_exec' && _isValidationShellCommand(args?.command)) {
+            if ((defect.incident || taskCoverage?.hasItems()) && toolName === 'fauna_shell_exec' && _isValidationShellCommand(args?.command)) {
               args.structured = true;
             }
             const callKey = toolName + '|' + JSON.stringify(args);
@@ -4566,6 +4657,7 @@ export function registerChatRoute(app, {
           if (continueLoop) { /* loop continues to get next AI response */ }
           else { send({ type: 'done', finish_reason: 'tool_limit' }); }
         } else if (finishReason === 'length' && continueCount < MAX_CONTINUES) {
+          if (holdAnswer) continuedText = assistantText;
           // Model hit token limit mid-output — auto-continue so the response finishes seamlessly
           continueCount++;
           console.log('[chat] finish_reason=length — auto-continuing (' + assistantText.length + ' chars so far, attempt ' + continueCount + '/' + MAX_CONTINUES + ')');
@@ -4575,6 +4667,13 @@ export function registerChatRoute(app, {
         } else {
           const completionRequested = !/^\s*(?:TASK_FAILED|BLOCKED|NEEDS-INPUT)\s*:/i.test(assistantText || '')
             && !requiredInputActionFromText(assistantText);
+          const needsAction = promisedAt === toolCallCount || (taskRequirements.state.retry && !toolCallCount)
+            || endsWithForwardPromise(assistantText);
+          const failedValidation = failedValidations.values().next().value;
+          const needsValidation = codeMutationUsed || resumedWork?.changed || failedValidation;
+          const defectIssue = holdAnswer && !requiresUserActionThisTurn && !statusOnlyTurn && !noTools
+            && defect.review(assistantText, { completing: completionRequested, implementing: requiresImplementation,
+              ...diagnosticOptions(params.tools) });
           if (codeMutationUsed && _claimsVerifiedBrowserOutcome(assistantText)) {
             browserVerificationForced = true;
             browserVerificationRequired = true;
@@ -4634,6 +4733,16 @@ export function registerChatRoute(app, {
           // host in control until an edit/command mutation lands or the model
           // gives a real blocker; do the same here instead of accepting an
           // investigation-only final answer.
+          } else if (defectIssue && !(completionRequested && (coverageRejection || promisedAt === toolCallCount))) {
+            if (defectRetries++ < 2) {
+              allMessages.push({ role: 'assistant', content: assistantText });
+              allMessages.push({ role: 'user', content: '[System: ' + defectIssue + ' Use the available tools now. Do not undo user changes. If unavailable, report BLOCKED: with the exact limitation.]' });
+            } else {
+              send({ type: 'error', code: 'defect_unverified', error: defectIssue });
+              send({ type: 'task_result', status: 'BLOCKED', content: defectIssue });
+              send({ type: 'done', finish_reason: 'defect_unverified' });
+              continueLoop = false;
+            }
           } else if (managementFailed && !codeMutationUsed) {
             send({ type: 'error', code: 'telegram_management_failed', error: managementFailureMessage || 'A Fauna management action failed. Check resource permissions and desktop sign-in.' });
             send({ type: 'done', finish_reason: 'management_failed' });
@@ -4693,7 +4802,7 @@ export function registerChatRoute(app, {
             allMessages.push({ role: 'assistant', content: assistantText || '' });
             allMessages.push({ role: 'user', content: '[System: The user asked for implementation/fixes, but this turn only inspected/read/audited files and made no concrete mutation. Do NOT summarize or ask to continue. Make the smallest safe edit NOW using `fauna_apply_patch`, `fauna_replace_string`, `fauna_write_file`, or another real mutation tool. After the first edit, run a focused validation. If no edit is possible, respond with BLOCKED: and the exact blocker.]' });
             // keep continueLoop = true
-          } else if (completionRequested && autonomousMode && mutatingToolUsed
+          } else if (completionRequested && (autonomousMode || mutatingToolUsed || resumedWork)
             && taskPlan?.items.some(item => !['completed', 'cancelled'].includes(item.status))
             && !/^\s*(?:BLOCKED|NEEDS-INPUT)\s*:/i.test(assistantText || '')) {
             const pending = taskPlan.items.filter(item => !['completed', 'cancelled'].includes(item.status));
@@ -4709,16 +4818,15 @@ export function registerChatRoute(app, {
               send({ type: 'done', finish_reason: 'task_plan_incomplete' });
               continueLoop = false;
             }
-          } else if (completionRequested && (autonomousMode || _writeIntentTurn)
-            && taskCoverage?.hasItems() && !taskCoverage.report().complete) {
+          } else if (completionRequested && (coverageRejection || (taskCoverage?.hasItems() && !taskCoverage.report().complete))) {
             const coverage = taskCoverage.report();
             if (incompleteCoverageNudges++ < 2) {
               allMessages.push({ role: 'assistant', content: assistantText || '' });
               allMessages.push({ role: 'user', content: '[System: Registered requirements are not verified: ' +
-                JSON.stringify(coverage) + '. Finish the required work, run current checks, and update workItems using host evidence IDs. ' +
+                JSON.stringify(coverage) + ' ' + coverageRejection + '. Finish the required work, run current checks, and update workItems using host evidence IDs. ' +
                 'Smoke tests do not prove behavior. Do not weaken classifications/targets or drop requirements. Report BLOCKED: for genuine blockers.]' });
             } else {
-              const error = 'Completion blocked: unresolved work-item verification or user constraints: ' + coverage.unresolved.join(', ');
+              const error = 'Completion blocked: unresolved work-item verification or user constraints: ' + (coverageRejection || coverage.unresolved.join(', '));
               send({ type: 'error', code: 'task_coverage_incomplete', error });
               send({ type: 'task_result', status: 'BLOCKED', content: error });
               send({ type: 'done', finish_reason: 'task_coverage_incomplete' });
@@ -4778,6 +4886,7 @@ export function registerChatRoute(app, {
               });
             }
             validationToolUsed = qaRan;
+            if (qaRan) failedValidations.delete(validationKey(verificationCommand, checkCwd));
             allMessages.push({ role: 'assistant', content: assistantText || '' });
             if (qaRan) {
               allMessages.push({ role: 'user', content: '[System: Completion verification PASSED. Command: `' + verificationCommand + '`. Output:\n' + result.slice(0, 8000) + '\nNow give your final summary citing this actual result. If you edit again, verification must run again.]' });
@@ -4798,14 +4907,19 @@ export function registerChatRoute(app, {
                 allMessages.push({ role: 'user', content: '[System: Completion verification FAILED. Command: `' + verificationCommand + '`. Output:\n' + result.slice(0, 8000) + '\nFix the failure and retry. Do not claim DONE: or TASK_COMPLETE until the check passes. If this is an environmental blocker, respond BLOCKED: with the actual error.]' });
               }
             }
-          } else if (_writeIntentTurn && (!managementMutationUsed || codeMutationUsed) && mutatingToolUsed && !validationToolUsed && validationRequiredNudges < MAX_VALIDATION_REQUIRED_NUDGES && !/^\s*(?:BLOCKED|NEEDS-INPUT)\s*:/i.test(assistantText || '')) {
+          } else if (completionRequested && (failedValidation || (!validationToolUsed
+            && (needsValidation || (_writeIntentTurn && !managementMutationUsed && mutatingToolUsed))))
+            && validationRequiredNudges < MAX_VALIDATION_REQUIRED_NUDGES) {
             validationRequiredNudges++;
             console.log('[chat] write-intent mutation without validation detected — forcing focused validation (' + validationRequiredNudges + '/' + MAX_VALIDATION_REQUIRED_NUDGES + ')');
             allMessages.push({ role: 'assistant', content: assistantText || '' });
-            allMessages.push({ role: 'user', content: '[System: You made a concrete change, but you have not validated it. Run the cheapest relevant validation NOW (for example `npm run build`, a focused test, lint/typecheck, or another project-specific check). Do not give the final summary until validation has run. If validation cannot run, respond with BLOCKED: and the exact reason.]' });
+            allMessages.push({ role: 'user', content: failedValidation
+              ? '[System: The check failed: ' + failedValidation + '. Address the failure and rerun the check, or respond BLOCKED: with the observed cause.]'
+              : '[System: You made a concrete change, but you have not validated it. Run the cheapest relevant validation NOW (for example `npm run build`, a focused test, lint/typecheck, or another project-specific check). Do not give the final summary until validation has run. If validation cannot run, respond with BLOCKED: and the exact reason.]' });
             // keep continueLoop = true
-          } else if (completionRequested && codeMutationUsed && !validationToolUsed && validationRequiredNudges >= MAX_VALIDATION_REQUIRED_NUDGES) {
-            const error = 'Completion blocked: code changed but no successful post-edit validation was run. Configure a verification command or run the relevant project checks.';
+          } else if (completionRequested && needsValidation && (failedValidation || !validationToolUsed) && validationRequiredNudges >= MAX_VALIDATION_REQUIRED_NUDGES) {
+            const error = failedValidation ? 'Completion blocked: check failed: ' + failedValidation
+              : 'Completion blocked: code changed but no successful post-edit validation was run. Configure a verification command or run the relevant project checks.';
             qaResultSummary = { ok: false, error };
             send({ type: 'error', error });
             send({ type: 'task_result', status: 'BLOCKED', content: error });
@@ -4835,7 +4949,8 @@ export function registerChatRoute(app, {
               allMessages.push({ role: 'assistant', content: assistantText || '' });
               allMessages.push({ role: 'user', content: '[System: UI changes REQUIRE live ad-hoc end-to-end verification in the IN-APP browser before completion. Call fauna_browser action:"verify" with the affected URL and relevant ordered steps: click/type, then assert the real DOM count/text/value/visible expected outcome. For spacing, theme tokens, or layout, also assert computed style or rect with its name and expected value. Check that the actual theme/provider is mounted; passing a fixture without its real styles is not proof. It navigates and checks console errors itself. Exercise the changed user journeys, not unrelated buttons. A screenshot, unit test, arbitrary evaluate return value, or claimed success is insufficient. Fix failed outcomes and retry; every code edit invalidates evidence. If permissions or the native renderer are unavailable, respond BLOCKED: with that precise reason.]' });
             }
-          } else if (completionRequested && autonomousMode && _writeIntentTurn
+          } else if (completionRequested && (autonomousMode || (params.tools?.length && (requiresImplementation || inspectionOnlyNudges > 0)))
+            && _writeIntentTurn
             && (!managementToolUsed || codeMutationUsed) && !mutatingToolUsed) {
             if (inspectionOnlyNudges < MAX_INSPECTION_ONLY_NUDGES) {
               inspectionOnlyNudges++;
@@ -4875,7 +4990,15 @@ export function registerChatRoute(app, {
             allMessages.push({ role: 'assistant', content: assistantText });
             allMessages.push({ role: 'user', content: '[System: Do not offer and wait. Execute the action you just described now using the appropriate tools.]' });
             // keep continueLoop = true
-          } else if (toolCallCount > 0 && assistantText.trim() && halfStopNudgeCount < MAX_HALF_STOP_NUDGES && endsWithForwardPromise(assistantText) && !(!mutatingToolUsed && !_inlineMediaTurn && DECLARED_WORK_RE.test(assistantText)) && !/^\s*(?:BLOCKED|NEEDS-INPUT)\s*:/i.test(assistantText)) {
+          } else if (completionRequested && holdAnswer && !requiresUserActionThisTurn
+            && needsAction
+            && halfStopNudgeCount >= MAX_HALF_STOP_NUDGES) {
+            const error = 'Execution blocked: the assistant stopped without performing the promised action.';
+            send({ type: 'error', code: 'action_incomplete', error });
+            send({ type: 'task_result', status: 'BLOCKED', content: error });
+            send({ type: 'done', finish_reason: 'action_incomplete' });
+            continueLoop = false;
+          } else if (holdAnswer && completionRequested && !requiresUserActionThisTurn && assistantText.trim() && halfStopNudgeCount < MAX_HALF_STOP_NUDGES && needsAction && !(!mutatingToolUsed && !_inlineMediaTurn && !declaredWorkNudgeFired && DECLARED_WORK_RE.test(assistantText)) && !/^\s*(?:BLOCKED|NEEDS-INPUT)\s*:/i.test(assistantText)) {
             // Forward-promise stop: model said "I'll do X" / "Let me try Y" but never
             // actually called the tool. Nudge it to execute that promised step now.
             // Skip when the text is a mutation-artifact declaration AND no mutation
@@ -4883,6 +5006,7 @@ export function registerChatRoute(app, {
             // a tool-choice pin, so we don't burn a soft-nudge slot on the same stall.
             // Also skip on BLOCKED / NEEDS-INPUT — model has declared a terminal state.
             halfStopNudgeCount++;
+            if (!_inlineMediaTurn) promisedAt = toolCallCount;
             console.log('[chat] forward-promise stop detected — injecting execute nudge (' + halfStopNudgeCount + '/' + MAX_HALF_STOP_NUDGES + ')');
             allMessages.push({ role: 'assistant', content: assistantText });
             allMessages.push({ role: 'user', content: '[System: You just stated an intended next action ("I\'ll …" / "Let me …") but did not execute it. Do that step NOW with the appropriate tool call. Do not narrate intent without acting on it.]' });
@@ -5171,11 +5295,17 @@ export function registerChatRoute(app, {
               allMessages.push({ role: 'assistant', content: assistantText });
               allMessages.push({ role: 'user', content: '[System: Autonomous mode requires your FINAL message to begin with one of `DONE:`, `BLOCKED:`, or `NEEDS-INPUT:` on its own line. Re-emit your final summary with the correct marker. If the work is verifiably complete (including any acceptance criteria), use DONE:.]' });
               // keep continueLoop = true
-            } else if (autonomousMode && finalMarker === 'DONE' && !verificationNudgeFired && !hasDoneEvidence(assistantText)) {
+            } else if (autonomousMode && finalMarker === 'DONE' && !verificationNudgeFired && !hasDoneEvidence()) {
               verificationNudgeFired = true;
               console.log('[chat] autonomous: DONE without verification evidence — nudging once');
               allMessages.push({ role: 'assistant', content: assistantText });
-              allMessages.push({ role: 'user', content: '[System: You emitted DONE: without citing verification evidence from a command, file, diagnostic, tool output, screenshot, or log. Do not mark autonomous work complete from assertion alone. Perform or cite concrete verification, then re-emit DONE: with the evidence. If verification is impossible, use BLOCKED: with the precise reason.]' });
+              allMessages.push({ role: 'user', content: '[System: No successful host action supports DONE:. Run the relevant check now. If verification is impossible, use BLOCKED: with the precise reason.]' });
+            } else if (autonomousMode && finalMarker === 'DONE' && !hasDoneEvidence()) {
+              assistantText = 'BLOCKED: No successful host check or tool action supports completion.';
+              sendContent(assistantText);
+              send({ type: 'task_result', status: 'BLOCKED', content: assistantText });
+              send({ type: 'done', finish_reason: 'verification_missing' });
+              break;
             } else if (autonomousMode && finalMarker === 'BLOCKED' && !blockedEvidenceNudgeFired && !hasBlockedEvidence(assistantText)) {
               blockedEvidenceNudgeFired = true;
               console.log('[chat] autonomous: BLOCKED without blocker evidence — nudging once');
@@ -5194,14 +5324,15 @@ export function registerChatRoute(app, {
             } else if (autonomousMode && finalMarker === 'DONE' && await tryStopHookGate()) {
               // keep continueLoop = true
             } else {
-              if (!autonomousMode && (browserVerificationRequired || (extensionRoot && uiChangeDetected))) {
+              if (!autonomousMode && holdAnswer) sendContent(assistantText);
+              if (!autonomousMode && (browserVerificationRequired || (extensionRoot && uiChangeDetected)
+                || taskCoverage?.hasItems() || coverageRejection || detectedFinalMarker === 'BLOCKED' || codeMutationUsed)) {
                 send({ type: 'task_result',
-                  status: completionRequested && (browserVerificationRequired
-                    ? passedBrowserVerification(browserVerification) : validationToolUsed) ? 'DONE' : 'BLOCKED',
+                  status: requiresUserActionThisTurn ? 'NEEDS-INPUT' : completionRequested ? 'DONE' : 'BLOCKED',
                   content: assistantText,
                   verification: { ...(qaResultSummary || {}),
                     ...(browserVerificationRequired ? { browser: browserVerification }
-                      : { runtime: { kind: 'browser-extension', verified: false } }) },
+                      : extensionRoot && uiChangeDetected ? { runtime: { kind: 'browser-extension', verified: false } } : {}) },
                 });
               }
               if (!autonomousMode) send({ type: 'done',
@@ -5216,6 +5347,7 @@ export function registerChatRoute(app, {
             // 0-3 short lessons into long-term memory. Failures here must not
             // affect the user-visible response.
             if (autonomousMode && !continueLoop) {
+              if (holdAnswer) sendContent(assistantText);
               const finalStatus = finalMarker || 'UNMARKED';
               send({ type: 'task_result', status: finalStatus, content: assistantText,
                 verification: browserVerificationRequired ? { ...(qaResultSummary || {}), browser: browserVerification } : qaResultSummary });
@@ -5391,7 +5523,7 @@ export function registerChatRoute(app, {
         }
       }
       // ── Trace: loop completed normally ───────────────────────────────
-      if (!toolsLockedForFinalResponse && browserVerificationRequired && !passedBrowserVerification(browserVerification) && !upstreamAbort.signal.aborted) {
+      if (!blockedResult && !requiresUserActionThisTurn && !toolsLockedForFinalResponse && browserVerificationRequired && !passedBrowserVerification(browserVerification) && !upstreamAbort.signal.aborted) {
         const error = browserVerification?.error || qaResultSummary?.browser?.error
           || 'Mandatory post-edit in-app browser journey is unverified';
         send({ type: 'task_result', status: 'BLOCKED', content: error,
@@ -5406,7 +5538,9 @@ export function registerChatRoute(app, {
           ? { ...(qaResultSummary || {}), browser: browserVerification,
             ok: qaResultSummary?.ok !== false && passedBrowserVerification(browserVerification) }
           : qaResultSummary;
-        runStore.setStatus(durableRunId, upstreamAbort.signal.aborted ? 'cancelled' : verification?.ok === false ? 'failed' : 'completed',
+        if (blockedResult) runStore.update(durableRunId, { unfinished: { root: verificationProjectRoot,
+          browser: browserVerificationRequired, changed: codeMutationUsed || !!resumedWork?.changed, defect: defect.snapshot() } });
+        runStore.setStatus(durableRunId, upstreamAbort.signal.aborted ? 'cancelled' : blockedResult || verification?.ok === false ? 'failed' : 'completed',
           { totalTurns: turnUsage.iterations, totalTools: toolCallCount, verification, efficiency: efficiencySummary });
       }
     } catch (err) {

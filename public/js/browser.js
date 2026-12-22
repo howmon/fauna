@@ -956,9 +956,9 @@ function _waitForDomReady(wv) {
   });
 }
 
-async function wvExec(wv, js, retries) {
+async function wvExec(wv, js, retries, timeoutMs) {
   retries = retries === undefined ? 3 : retries;
-  var TIMEOUT_MS = 8000;
+  var TIMEOUT_MS = timeoutMs || 8000;
   for (var attempt = 0; attempt <= retries; attempt++) {
     try {
       var result = await Promise.race([
@@ -1742,6 +1742,25 @@ async function executeBrowserAction(action) {
 
 var _browserJourneyBusy = false;
 var _browserJourneyToken = {};
+// Executed inside the webview. Observe the user's drop without reading file contents or changing the page's handling.
+function _observeJourneyDrop(selector, timeout) {
+  return new Promise(function(resolve) {
+    var target = document.querySelector(selector);
+    function finish(value) {
+      clearTimeout(timer);
+      document.removeEventListener('drop', observe, true);
+      resolve(value);
+    }
+    function observe(event) {
+      if (!event.isTrusted || !target.contains(event.target) || event.dataTransfer.files.length !== 1) return;
+      var file = event.dataTransfer.files[0];
+      finish({ size: file.size, modified: file.lastModified, type: file.type });
+    }
+    var timer = setTimeout(function() { finish(null); }, timeout);
+    document.addEventListener('drop', observe, true);
+  });
+}
+
 async function _verifyBrowserJourney(action) {
   var evidence = { ok: false, kind: 'browser-journey', source: 'internal',
     navigated: false, consoleChecked: false, consoleErrors: [], steps: [], checks: [] };
@@ -1753,7 +1772,7 @@ async function _verifyBrowserJourney(action) {
     var interacted = false;
     var hasOutcome = false;
     action.steps.forEach(function(step) {
-      if (!step || !/^(?:click|type|select|hover|press|assert)$/.test(step.action) || (step.action !== 'press' && !step.selector)) throw new Error('Invalid journey step');
+      if (!step || !/^(?:click|type|select|hover|press|wait-for-drop|assert)$/.test(step.action) || (step.action !== 'press' && !step.selector)) throw new Error('Invalid journey step');
       if (step.action !== 'assert') interacted = true;
       else {
         var type = { count: 'number', text: 'string', value: 'string', visible: 'boolean',
@@ -1776,6 +1795,8 @@ async function _verifyBrowserJourney(action) {
     if (!wv) throw new Error('In-app browser unavailable');
     var tab = _getConvTabs().find(function(t) { return t.wv === wv; });
     if (!tab) throw new Error('In-app console capture unavailable');
+    evidence.tabId = tab.id;
+    var previousUrl = wv.getURL();
     var errorsBefore = tab.consoleErrorCount || 0;
     tab.consoleLogs = [];
     var started = Date.now();
@@ -1783,6 +1804,8 @@ async function _verifyBrowserJourney(action) {
       _journeyToken: _browserJourneyToken });
     if (!nav.ok) throw new Error(nav.error || 'Navigation cancelled');
     evidence.navigated = true;
+    evidence.startUrl = wv.getURL();
+    evidence.wasCurrentPage = previousUrl === evidence.startUrl;
     for (var step of action.steps) {
       if (Date.now() - started > 45000) throw new Error('Browser journey timed out');
       if (getActiveWebview() !== wv) throw new Error('Browser target changed during verification');
@@ -1793,6 +1816,16 @@ async function _verifyBrowserJourney(action) {
             '!el.disabled&&el.getAttribute("aria-disabled")!=="true"&&' +
             '(' + JSON.stringify(step.action) + '!=="type"||!el.readOnly));})()');
           if (!usable) throw new Error('Interaction target is missing, hidden, disabled, or read-only: ' + step.selector);
+        }
+        if (step.action === 'wait-for-drop') {
+          var timeout = Math.min(30000, started + 45000 - Date.now());
+          if (timeout <= 0 || typeof _showToast !== 'function') throw new Error('File drop prompt unavailable');
+          _showToast('To test the drop, drag one test file onto the target in ' + new URL(wv.getURL()).origin + '. The site may upload it.');
+          var dropped = await wvExec(wv, '(' + _observeJourneyDrop.toString() + ')(' +
+            JSON.stringify(step.selector) + ',' + timeout + ')', 0, timeout + 1000);
+          if (!dropped) throw new Error('No user file drop was observed on the target');
+          evidence.steps.push({ action: step.action, selector: step.selector, ok: true, file: dropped });
+          continue;
         }
         var result = await executeBrowserAction(Object.assign({}, step, { forceInternal: true,
           _journeyToken: _browserJourneyToken }));
@@ -1837,6 +1870,11 @@ async function _verifyBrowserJourney(action) {
     evidence.ok = true;
   } catch (error) {
     evidence.error = error.message;
+    if (evidence.navigated && tab && getActiveWebview() === wv) {
+      evidence.url = wv.getURL();
+      evidence.consoleErrors = (tab.consoleLogs || []).filter(function(l) { return l.level === 'error'; }).map(function(l) { return l.text; });
+      evidence.consoleChecked = true;
+    }
   } finally {
     _browserJourneyBusy = false;
   }
