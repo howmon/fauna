@@ -54,6 +54,8 @@ Long-response disclosures use an explicit keyboard-accessible button and preserv
 
 **Multi-agent** — Parallel `@a + @b [parallel] msg`, sequential `@a + @b msg`, or orchestrator `[DELEGATE:name]` blocks.
 
+Hover over your message and select **Retry** next to **Copy** to send it again with its attachments. Earlier replies and your current draft stay intact.
+
 **Sandbox** — Declared file paths only (`.ssh`/`.aws` always blocked). Shell command filtering. Custom tools run in isolated VM with 300s timeout, 5MB cap, 5 concurrent slots.
 
 **Automation** — Recorded workflows, cron-style heartbeat conversations, background task runner with status pane, Microsoft Teams bridge, Chrome side-panel extension with CDP automation.
@@ -160,7 +162,7 @@ Reports separate host completion/syntax evidence from independent functional acc
 
 Auto-detection uses the nearest package containing the changed files, or the card's `fileScope`, rather than unrelated parent-repository tests. Changes across packages use their common package root. Explicit project QA still runs at the project root. Matching successful post-edit checks are reused within the run. A timed-out check blocks automatic completion immediately and cannot be retried unchanged in the same turn/run; change the code, narrow the check, or report the blocker instead.
 
-**Mandatory UI journeys** — UI changes in chat and Kanban also require live, ad-hoc end-to-end checks in Fauna's **in-app browser** after the latest code edit. Native `fauna_browser` with `action:"verify"` navigates the affected URL, executes relevant `click`/`type` steps, polls exact DOM assertions (`count`, `text`, `value`, `visible`), and rejects console errors. Supply the journey appropriate to the changed experience, not a generic smoke click:
+**Mandatory UI journeys** — UI changes in chat and Kanban also require live, ad-hoc end-to-end checks in Fauna's **in-app browser** after the latest code edit. Fauna keeps the native browser tool available when reopening conversations with recorded browser activity and when UI edits require verification, subject to current permissions. Native `fauna_browser` with `action:"verify"` navigates the affected URL, executes relevant `click`/`type` steps, polls exact DOM assertions (`count`, `text`, `value`, `visible`), and rejects console errors. Supply the journey appropriate to the changed experience, not a generic smoke click:
 
 ```json
 {"action":"verify","url":"http://localhost:3000","steps":[

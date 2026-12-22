@@ -851,8 +851,10 @@ async function sendMessage(opts) {
     }
   }
   var input = document.getElementById('msg-input');
-  var text  = input.value.trim();
-  if (!text && !state.pendingAttachments.length) { dbg('sendMessage: empty input', 'warn'); return; }
+  var retry = opts.retry;
+  var text = retry ? retry.text : input.value.trim();
+  var attachments = retry ? retry.attachments : state.pendingAttachments;
+  if (!text && !attachments.length) { dbg('sendMessage: empty input', 'warn'); return; }
   if (!opts.fromAutoFeed) {
     var pendingUserAction = conv._waitingForUserAction;
     if (pendingUserAction && pendingUserAction.pauseId && conv.lastRunId) {
@@ -871,7 +873,7 @@ async function sendMessage(opts) {
   // ── Slash commands ───────────────────────────────────────────────────
   // `/compact` — force-summarize this conversation now, regardless of size.
   // Mirrors Codex's `/compact` and the server's auto-compaction path.
-  if (text === '/compact' || text === '/compact ') {
+  if (!retry && (text === '/compact' || text === '/compact ')) {
     input.value = '';
     resizeTextarea(input);
     dbg('/compact requested — forcing summarization', 'cmd');
@@ -880,7 +882,7 @@ async function sendMessage(opts) {
   }
 
   // Handle multi-agent composition: @agent1 + @agent2 [parallel] message
-  var compParsed = typeof parseCompositionMention === 'function' ? parseCompositionMention(text) : null;
+  var compParsed = !retry && typeof parseCompositionMention === 'function' ? parseCompositionMention(text) : null;
   if (compParsed) {
     input.value = '';
     resizeTextarea(input);
@@ -894,7 +896,7 @@ async function sendMessage(opts) {
   }
 
   // Multi-chip sequential composition: when 2+ agent chips are active, run them sequentially
-  if (typeof _agentChips !== 'undefined' && _agentChips.length > 1 && text) {
+  if (!retry && typeof _agentChips !== 'undefined' && _agentChips.length > 1 && text) {
     input.value = '';
     resizeTextarea(input);
     hideAgentAutocomplete();
@@ -903,8 +905,8 @@ async function sendMessage(opts) {
   }
 
   // Handle @agent mentions
-  var agentParsed = parseAgentMention(text);
-  if (agentParsed.agent) {
+  var agentParsed = !retry && parseAgentMention(text);
+  if (agentParsed && agentParsed.agent) {
     if (agentParsed.agent === 'default') {
       deactivateAgent(conv);
       text = agentParsed.text;
@@ -922,13 +924,13 @@ async function sendMessage(opts) {
       return;
     }
   }
-  hideAgentAutocomplete();
+  if (!retry) hideAgentAutocomplete();
 
   var turnIntent = classifyTurnIntent(text);
   conv._activeTurnIntent = turnIntent;
 
   // ── Slash command interception (smart features) ─────────────────────────
-  if (typeof handleSlashCommand === 'function' && handleSlashCommand(text)) {
+  if (!retry && typeof handleSlashCommand === 'function' && handleSlashCommand(text)) {
     input.value = '';
     resizeTextarea(input);
     return;
@@ -937,8 +939,8 @@ async function sendMessage(opts) {
   // Build user message content (text + file/url attachments + auto-gathered system context)
   var content = text;
   var pendingImages = [];
-  if (state.pendingAttachments.length) {
-    state.pendingAttachments.forEach(att => {
+  if (attachments.length) {
+    attachments.forEach(att => {
       if (att.type === 'image') {
         pendingImages.push({
           base64: att.base64,
@@ -979,11 +981,15 @@ async function sendMessage(opts) {
 
   var displayContent = content;
   // Resolve browser tab references to live context at send-time (keeps visible message compact)
-  var liveBrowserCtx = await _buildLiveBrowserAttachmentContext(state.pendingAttachments, { conv: conv });
+  var liveBrowserCtx = await _buildLiveBrowserAttachmentContext(attachments, { conv: conv });
   if (liveBrowserCtx) content += liveBrowserCtx;
 
   // Inject live system context when the message is about system tasks
   var sysContext = await gatherSystemContext(text);
+  if (retry && (state.currentId !== conv.id || conv._streaming)) {
+    showToast('Could not retry because the conversation changed.');
+    return;
+  }
   var apiContent = sysContext ? content + sysContext : content;
 
   // Inject uncompleted todos so the AI can continue where it left off
@@ -1005,7 +1011,7 @@ async function sendMessage(opts) {
     turnIntent: turnIntent,
     _displayText: displayContent,
     images: pendingImages.length ? pendingImages : undefined,
-    attachments: state.pendingAttachments.map(function(a) {
+    attachments: attachments.map(function(a) {
       return {
         type: a.type,
         name: a.name,
@@ -1043,14 +1049,15 @@ async function sendMessage(opts) {
   saveConversations();
   appendMessageDOM('user', displayContent, userMsg.attachments, true);
   showMessages();
-  clearAttachments({ preservePersistent: true });
-
-  input.value = '';
-  if (typeof aiAutocompleteClear === 'function') aiAutocompleteClear();
-  resizeTextarea(input);
+  if (!retry) {
+    clearAttachments({ preservePersistent: true });
+    input.value = '';
+    if (typeof aiAutocompleteClear === 'function') aiAutocompleteClear();
+    resizeTextarea(input);
+  }
   forceScrollBottom();
 
-  await streamResponse(conv);
+  await streamResponse(conv, retry ? attachments : undefined);
 }
 
 // ── Multi-chip composition ────────────────────────────────────────────────
@@ -1332,7 +1339,7 @@ async function runMultiChipComposition(agentNames, userMessage, conv, attachment
   if (typeof renderAgentChips === 'function') renderAgentChips();
 }
 
-async function streamResponse(conv) {
+async function streamResponse(conv, retryAttachments) {
   var convId = conv.id;
   function isActive() { return state.currentId === convId; }
 
@@ -2021,11 +2028,12 @@ async function streamResponse(conv) {
     // is off — otherwise the model is told a file is selected but has no
     // figma_execute / Dev Mode tools available, which is the confusing
     // "where are my figma tools?" failure mode.
-    var _selectedFigmaKeys = _getSelectedFigmaFileKeysFromAttachments(state.pendingAttachments);
-    var _hasFigmaAttachment = (state.pendingAttachments || []).some(function(a) {
+    var turnAttachments = retryAttachments || state.pendingAttachments || [];
+    var _selectedFigmaKeys = _getSelectedFigmaFileKeysFromAttachments(turnAttachments);
+    var _hasFigmaAttachment = turnAttachments.some(function(a) {
       return a && (a.type === 'figma_file' || a.extSource === 'figma');
     });
-    var _hasBrowserAttachment = (state.pendingAttachments || []).some(function(a) {
+    var _hasBrowserAttachment = turnAttachments.some(function(a) {
       return _isBrowserTabReferenceAttachment(a);
     });
     // Agents with figma permission ALWAYS need useFigmaMCP — otherwise the

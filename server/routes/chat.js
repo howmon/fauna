@@ -1832,6 +1832,7 @@ export function registerChatRoute(app, {
       // threshold. Body messages must fit inside `bodyTokenLimit`.
       const systemTokens   = estimateTokens(fullSystem) + (taskRequirementsMessage ? estimateTokens(taskRequirementsMessage) : 0);
       const _budgetToolFlags = computeToolFlags({ messages: intentMessages, systemPrompt, isDelegation, isCLI, noTools, requestProfile: smartAgentV2 ? requestProfile : null });
+      if (!browserEnabled || projectBrowserDenied) _budgetToolFlags.browser = false;
       if (enableDynamicWidgets) _budgetToolFlags.widget = true;
       const _anticipatedSelfTools = (!isCLI && !noTools && !isProjectSearch)
         ? filterToolSchemas([
@@ -2731,14 +2732,7 @@ export function registerChatRoute(app, {
         try {
           const _beforeCount = mcpTools.length;
           const _beforeBytes = JSON.stringify(mcpTools).length;
-          const _toolFlags = computeToolFlags({ messages: intentMessages, systemPrompt, isDelegation, isCLI, noTools, requestProfile: smartAgentV2 ? requestProfile : null });
-          // When the user explicitly enabled Dynamic Widgets in Settings,
-          // keep the widget cluster (fauna_emit_widget + companions) live
-          // for the whole conversation regardless of per-turn keyword
-          // matches — otherwise we add the tools at line 956 only to strip
-          // them right back out here, leaving the model with no way to
-          // render the widget the user just turned the feature on for.
-          if (enableDynamicWidgets) _toolFlags.widget = true;
+          const _toolFlags = _budgetToolFlags;
           mcpTools = filterToolSchemas(mcpTools, _toolFlags);
           const _afterBytes = JSON.stringify(mcpTools).length;
           if (_afterBytes < _beforeBytes) {
@@ -3057,6 +3051,11 @@ export function registerChatRoute(app, {
         const previousRoot = extensionRoot;
         extensionRoot = resolveBrowserExtensionRoot(verificationProjectRoot, [...changedVerificationFiles]);
         browserVerificationRequired = browserVerificationForced || (uiChangeDetected && !extensionRoot);
+        if (browserVerificationRequired && !extensionRoot && browserEnabled && !projectBrowserDenied
+          && !noTools && !isCLI && !isOrchestratorTurn && !isProjectSearch
+          && registeredToolNames.has('fauna_browser') && !mcpTools?.some(tool => tool.function?.name === 'fauna_browser')) {
+          activateCatalogTools('browser', 1, name => name === 'fauna_browser');
+        }
         if (extensionRoot && extensionRoot !== previousRoot && uiChangeDetected) {
           allMessages.push({ role: 'system', content: '[Verification scope: browser extension] The affected package has a Chrome/Firefox extension manifest. Its privileged extension UI is not a normal in-app browser URL. Implement the change and run the relevant extension tests and build. Live extension E2E remains unverified unless an extension-capable integration test actually exercises it. State that limitation in the final answer; never describe passing unit tests/builds as live UI proof. Explicitly requested live browser verification is still required.' });
         }

@@ -206,6 +206,11 @@ function stickyToolFlags(messages) {
   for (let i = 0; i < messages.length; i++) {
     const m = messages[i];
     if (!m) continue;
+    // Restored desktop turns retain native calls as activity, not provider tool_calls.
+    if (!out.browser && m.role === 'assistant' && Array.isArray(m.activity)
+      && m.activity.some(entry => entry?.activity?.toolName === 'fauna_browser')) {
+      out.browser = true;
+    }
     if (Array.isArray(m.tool_calls)) {
       for (const tc of m.tool_calls) {
         const name = tc?.function?.name || tc?.name;

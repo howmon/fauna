@@ -95,6 +95,50 @@ describe('conversation viewport lifecycle', () => {
   });
   afterAll(async () => { if (browser) await browser.close(); });
 
+  it('retries an earlier user message with its own attachments without replacing history or the draft', async () => {
+    const { page, errors } = await fixture({ count: 4 });
+    try {
+      const chat = read('public/js/chat.js');
+      await page.addScriptTag({ content: `
+        ${ui.slice(ui.indexOf('function _hasActiveConversationWork('), ui.indexOf('function setBusy('))}
+        ${chat.slice(0, chat.indexOf('async function gatherSystemContext('))}
+        ${chat.slice(chat.indexOf('async function sendMessage('), chat.indexOf('async function runMultiChipComposition('))}
+        async function gatherSystemContext() { return ''; }
+        function saveConversations() {}
+        function bumpConvToTop() {}
+        function streamResponse(conv) { window.sent = conv.messages.at(-1); }
+      ` });
+      await page.evaluate(() => {
+        document.body.insertAdjacentHTML('beforeend', '<textarea id="msg-input">Unsent draft</textarea>');
+        state.pendingAttachments = [{ type: 'file', name: 'draft.txt' }];
+        const original = getConv('one').messages[0];
+        original._displayText = 'Check this\nplease\n\n```\n// File: a.txt\nhello\n```';
+        original.content = original._displayText + '\n\n[Current date and time: yesterday]';
+        original.attachments = [{ type: 'file', name: 'a.txt', content: 'hello' }];
+        loadConversation('two');
+        loadConversation('one');
+      });
+      const first = page.locator('.msg.user').first();
+      await first.hover();
+      await first.getByRole('button', { name: 'Retry' }).click();
+      await page.waitForFunction(() => window.sent, null, { timeout: 2000 });
+      const result = await page.evaluate(() => ({
+        sent: window.sent, pending: state.pendingAttachments, history: getConv('one').messages.map(m => m.role),
+      }));
+      expect(result.history).toEqual(['user', 'assistant', 'user', 'assistant', 'user']);
+      expect(result.sent.content).toMatch(/^Check this\nplease\n\n```\n\/\/ File: a.txt/);
+      expect(result.sent.content.match(/\/\/ File:/g)).toHaveLength(1);
+      expect(result.sent.content).not.toContain('yesterday');
+      expect(result.sent.attachments.map(a => a.name)).toEqual(['a.txt']);
+      expect(result.pending.map(a => a.name)).toEqual(['draft.txt']);
+      expect(await page.inputValue('#msg-input')).toBe('Unsent draft');
+      expect(await page.locator('.msg.ai').getByText('Retry').count()).toBe(0);
+      expect(errors).toEqual([]);
+    } finally {
+      await page.close();
+    }
+  });
+
   it.each(['chromium', ...(process.platform === 'darwin' ? ['electron'] : [])])(
     'keeps the project file menu usable during streaming chat scrolls (%s)', async engine => {
     const application = engine === 'electron' ? await _electron.launch({

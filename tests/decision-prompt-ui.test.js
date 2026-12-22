@@ -235,6 +235,7 @@ describe('decision prompt composer replacement', () => {
     it.each(['gemini-4-neon', 'chosen-local'])('routes and snapshots the final %s choice after agent and picker overrides', model => {
       const context = {
         state: { model: 'picker-local', pendingAttachments: [] },
+        retryAttachments: undefined,
         conv: { messages: [{ role: 'user', _modelPolicy: { source: 'user', model } }] },
         messages: [{ role: 'user', content: 'Continue the previous request.' }],
         systemPrompt: 'System instructions',

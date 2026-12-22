@@ -1583,6 +1583,27 @@ describe('POST /api/chat lifecycle hooks', () => {
     expect(parseSse(res.chunks).find(event => event.type === 'done').finish_reason).toBe('stop');
   });
 
+  it.each(['restored', 'fresh', 'disabled'])('offers native browser verification on a thumbnail follow-up (%s)', async mode => {
+    llm.supportsTools = true;
+    const messages = mode === 'fresh' ? [] : [{
+      role: 'assistant', content: 'Error: Completion blocked: the task checklist still contains unresolved work.',
+      activity: [{ activity: { kind: 'tool', toolName: 'fauna_browser' }, output: 'Completed' }],
+    }];
+    messages.push({ role: 'user', content: 'Fix list thumbnail sizing' });
+    llm.create
+      .mockResolvedValueOnce(mockToolCallStream('fauna_write_file', {
+        path: path.join(workspaceRoot, 'index.html'), content: '<img width="72" height="72">',
+      }))
+      .mockResolvedValue(mockStopStream('BLOCKED: Test stopped before live validation.'));
+    await app.invoke('POST', '/api/chat', {
+      body: { messages, browserEnabled: mode !== 'disabled', usePlaywrightMCP: false, taskCwd: workspaceRoot, clientContext: 'test' },
+    });
+    const browserCount = index => llm.create.mock.calls[index][0].tools.filter(t => t.function.name === 'fauna_browser').length;
+    expect(fs.existsSync(path.join(workspaceRoot, 'index.html'))).toBe(true);
+    expect(browserCount(0)).toBe(mode === 'restored' ? 1 : 0);
+    expect(browserCount(1)).toBe(mode === 'disabled' ? 0 : 1);
+  });
+
   it('accepts native executed evidence but requires a fresh journey after a later code edit', async () => {
     llm.supportsTools = true;
     write(path.join(workspaceRoot, 'package.json'), JSON.stringify({ scripts: { test: 'node --check app.js' } }));

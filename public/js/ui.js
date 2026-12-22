@@ -1400,6 +1400,21 @@ function appendMessageDOM(role, content, attachments, animate, agentInfo, isHTML
     // Split off attachment fences for display
     var display = rawForDisplay.split(/\n\n```\n\/\/ (File|URL):/)[0].trim();
     body.innerHTML += (display ? escHtml(display).replace(/\n/g, '<br>') : '');
+    var retryAttachments = attachments || [];
+    var retryText = savedMessage && typeof savedMessage._displayText === 'string' ? savedMessage._displayText : display;
+    if (retryAttachments.length) {
+      retryText = retryText.split(/(?:^|\n\n)```\n\/\/ (?:File|URL|Figma file|Browser page|Browser selection from):? /)[0].trim();
+    }
+    if (retryText || retryAttachments.length) {
+      var retry = document.createElement('button');
+      retry.className = 'msg-action-btn';
+      retry.textContent = 'Retry';
+      retry.onclick = function() {
+        if (_hasActiveConversationWork()) return showToast('Wait for the current response to finish.');
+        return sendMessage({ retry: { text: retryText, attachments: retryAttachments } });
+      };
+      el.querySelector('.msg-actions').appendChild(retry);
+    }
   } else if (isHTML) {
     body.innerHTML += content;
   } else {
