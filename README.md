@@ -106,6 +106,10 @@ Diagnostic shell output discarded to `/dev/null` or forwarded between file descr
 
 Continuations use the most recent explicit task or read-only topic and its subsequent decisions, rather than reviving every older task. The active goal stays pinned when the request limit is reached; shortened or omitted requirements are flagged for retrieval instead of silently treated as complete. A request to explain a fix does not itself require a file edit. Durable runs record this user-sourced task context separately from summaries.
 
+Reports of a display mismatch on a local app URL, such as “I entered 150000 but it shows 0,” start a repair task. Fauna requires a failing browser check and a matching successful replay after the edit. Skill lookups and searches aren't proof of a fix. Repeated searches prompt a change of approach, then stop with a blocker if they continue without progress. Only explicit continuations carry pending checklist text into a new user message.
+
+Retry needs the original screenshot bytes. If a restored chat has only image metadata, reattach the screenshot. Fauna warns when it omits an invalid inline image from a model request.
+
 History isolation suppresses stored summaries and ambient memory, not authorized custom MCP discovery, core execution guidance, routed skills or frontend guidance. It also suppresses automatic reflection, failure learning, memory extraction and proactive summaries, so ephemeral or caller-managed conversations do not populate normal memory. Isolated tool-free classifiers still do not discover/start MCP servers or inherit historical implementation intent. Model and tool policies continue to control execution.
 
 Controller-only requests that explicitly exclude UI work do not require in-app UI verification just because they mention UI. Actual UI file changes still require the existing browser verification.

@@ -7,8 +7,20 @@ const READ_ONLY_FOLLOWUP = /^(?:(?:please|can you|could you|would you)\s+)?(?:sh
 const TASK_START = /^(?:(?:please|can you|could you|would you)\s+)?(?:implement|fix|resolve|repair|build|create|write|rewrite|generate|refactor|migrate|install|remove|delete|add|update|change|modify|edit|extract|integrate|make)\b/i;
 const TASK_REFINEMENT = /^(?:please\s+)?(?:(?:attach|send|save|put|find|locate|redo|regenerate)\s+(?:it|them|that|those|this)(?:\s|[.!?]|$)|do\s+it\s+again\b|use\s+(?:(?:the|my|this|that)\s+)?(?:downloads?|documents|desktop|project)\s+folder\b|(?:fix|resolve|address|finish)\s+(?:the\s+)?remaining\b|(?:update|publish)\s+the\s+(?:pr|pull request|review)\b)/i;
 
+export function isLocalDisplayDefect(text) {
+  const report = String(text || '').split('\n\n[')[0].trim();
+  if (READ_ONLY_FOLLOWUP.test(report) || /^(?:is|are|can|could|would|should|does|did|tell|analy[sz]e|diagnose|investigate)\b/i.test(report)
+    || /\b(?:do not|don['’]t|no (?:edits?|changes?)|read.only|explain only|review only|just explain)\b/i.test(report)) return false;
+  if (!/https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?=[:/?#\s]|$)/i.test(report)) return false;
+  const description = report.replace(/https?:\/\/\S+/gi, '').trim();
+  return !description.includes('?') && (
+    /\b(?:created|entered|saved|selected|set|expected|paid|added|updated|typed)\b.{1,180}\b(?:but|yet|instead|however)\b.{0,60}\b(?:shows?|displays?|renders?|says?|appears?|remains?|returns?|missing|blank|empty|zero|wrong|incorrect|doesn['’]t)\b/is.test(description)
+    || /\b(?:shows?|displays?|renders?|returns?)\b.{1,100}\binstead of\b.{1,100}/is.test(description)
+  );
+}
+
 export function isImplementationIntent(text) {
-  return TASK_START.test(String(text || '')) && !READ_ONLY_FOLLOWUP.test(String(text || ''));
+  return (TASK_START.test(String(text || '')) && !READ_ONLY_FOLLOWUP.test(String(text || ''))) || isLocalDisplayDefect(text);
 }
 
 function textOf(message) {
@@ -90,7 +102,7 @@ export function buildTaskRequirements(messages = [], stored = null, pendingTask 
   }
   let taskStart = 0;
   for (let index = 0; index < retained.length; index++) {
-    if (!TASK_REFINEMENT.test(retained[index]) && (TASK_START.test(retained[index]) || READ_ONLY_FOLLOWUP.test(retained[index]))) taskStart = index;
+    if (!TASK_REFINEMENT.test(retained[index]) && (isImplementationIntent(retained[index]) || READ_ONLY_FOLLOWUP.test(retained[index]))) taskStart = index;
   }
   const activeRequests = retained.slice(taskStart);
   const activeBounded = activeRequests.length <= MAX_REQUESTS ? activeRequests

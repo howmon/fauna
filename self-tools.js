@@ -5742,7 +5742,7 @@ ${cardsHtml}
         coverage = updated.coverage;
       }
       if (context) {
-        context._activePlanState = { items: norm, explanation: args.explanation || '' };
+        context._activePlanState = { items: norm, explanation: args.explanation || '', goal: context.taskGoal };
         const convId2 = context.convId;
         if (convId2) {
           const allDone = norm.every(it => it.status === 'completed' || it.status === 'cancelled');

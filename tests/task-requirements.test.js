@@ -1,9 +1,23 @@
 import { describe, it, expect } from 'vitest';
-import { buildTaskRequirements } from '../server/lib/task-requirements.js';
+import { buildTaskRequirements, isImplementationIntent } from '../server/lib/task-requirements.js';
+import { profileRequest } from '../server/lib/request-profiler.js';
 
 describe('task requirements', () => {
   const goal = 'Implement scenario generation without requiring Span.';
   const choice = 'Use GitHub Copilot CLI authentication, including a native companion if needed.';
+
+  it('starts a fresh repair for a local observed mismatch without treating questions as edits', () => {
+    const report = 'created an invoice of 150k but it shows 0 in the amount http://127.0.0.1:43127/invoice';
+    const user = content => ({ role: 'user', content });
+    const messages = [user('Implement tenant search'), user(report)];
+    expect(profileRequest({ messages })).toMatchObject({ taskKind: 'engineering', mode: 'mutating' });
+    expect(buildTaskRequirements([...messages, user('continue')]).state.requirements).toEqual([report]);
+    expect(isImplementationIntent(report)).toBe(true);
+    for (const text of ['Why is this happening? ' + report, 'Review only: ' + report, report + ' Do not edit.',
+      'I expected 150k but it shows 0 in my bank account', 'Show 0 in the amount column?']) {
+      expect(isImplementationIntent(text)).toBe(false);
+    }
+  });
 
   it('recovers a diagnostic goal from conversation history alone without replaying external actions', () => {
     const prior = { role: 'user', content: 'Fix the PDF upload error.' };

@@ -99,6 +99,7 @@ function restoreTodoBar(conv) {
   var lastPlan = null;
   for (var i = conv.messages.length - 1; i >= 0; i--) {
     var m = conv.messages[i];
+    if (m?.role === 'user' && m.turnIntent && !['continue', 'status'].includes(m.turnIntent) && !m._isAutoFeed) break;
     if (m && m.role === 'assistant' && m.plan && Array.isArray(m.plan.items) && m.plan.items.length) {
       lastPlan = m.plan;
       break;

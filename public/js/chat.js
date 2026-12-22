@@ -856,6 +856,10 @@ async function sendMessage(opts) {
   var originalDraft = input.value;
   var text = retry ? retry.text : input.value.trim();
   var attachments = (retry ? retry.attachments : state.pendingAttachments).slice();
+  if (attachments.some(att => att.type === 'image' && !att.base64)) {
+    showToast('This image is no longer available. Reattach it before sending.');
+    return;
+  }
   if (!text && !attachments.length) { dbg('sendMessage: empty input', 'warn'); return; }
   if (!opts.fromAutoFeed) {
     var pendingUserAction = conv._waitingForUserAction;
@@ -998,7 +1002,7 @@ async function sendMessage(opts) {
   var apiContent = sysContext ? content + sysContext : content;
 
   // Inject uncompleted todos so the AI can continue where it left off
-  if (turnAllowsPlanContinuation(turnIntent) && typeof getUncompletedTodos === 'function') {
+  if (turnIntent === 'continue' && typeof getUncompletedTodos === 'function') {
     var _pendingTodos = getUncompletedTodos();
     if (_pendingTodos.length) {
       apiContent += '\n\n[Remaining todos from the active plan:\n' +
@@ -1047,6 +1051,7 @@ async function sendMessage(opts) {
     delete conv._pendingModelPolicy;
   }
   userMsg.turnId = 'turn-' + Date.now() + '-' + Math.random().toString(36).slice(2, 9);
+  if (turnIntent !== 'continue' && turnIntent !== 'status' && typeof clearTodoBar === 'function') clearTodoBar();
   conv._activeTurnId = userMsg.turnId;
   conv.messages.push(userMsg);
 
@@ -1410,11 +1415,8 @@ async function streamResponse(conv, execution) {
           && (!conv._activeTurnId || !message.turnId || message.turnId === conv._activeTurnId);
       })
     : null;
-  var _latestPlannedMessage = _isChainContinuation
-    ? (conv.messages || []).slice().reverse().find(function(message) {
-        return message && message.role === 'assistant' && message.plan && Array.isArray(message.plan.items);
-      })
-    : null;
+  var _latestPlannedMessage = _chainPreviousMessage?.plan && _chainPreviousMessage.turnId === conv._activeTurnId
+    ? _chainPreviousMessage : null;
   var _currentPlan = _latestPlannedMessage ? _latestPlannedMessage.plan : null;
   function _ensureLiveMessageAttached() {
     if (!conv._streaming) return;
@@ -1895,7 +1897,7 @@ async function streamResponse(conv, execution) {
   try {
     var messages = conv.messages.slice(0, -1).concat([conv.messages[conv.messages.length - 1]])
       .map(m => {
-        if (m.images && m.images.length) {
+        if (m.images && m.images.length && m === conv.messages.at(-1)) {
           var parts = [];
           if (m.content) parts.push({ type: 'text', text: m.content });
           m.images.forEach(img => parts.push({
@@ -1904,7 +1906,7 @@ async function streamResponse(conv, execution) {
           }));
           return { role: m.role, content: parts, activity: m.activity };
         }
-        return { role: m.role, content: m.content, activity: m.activity };
+        return { role: m.role, content: m.images?.length ? (m.content || '') + '\n[image attached earlier — not repeated]' : m.content, activity: m.activity };
       });
 
     // ── Figma-agent inline override ──────────────────────────────────────

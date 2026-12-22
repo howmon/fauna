@@ -1,3 +1,5 @@
+import { isLocalDisplayDefect } from './task-requirements.js';
+
 const STATUS_RE = /^(?:status|progress|where (?:are we|did we get to)|what(?:'s| is) (?:running|left|the status))\??$/i;
 const CANCEL_RE = /^(?:cancel|stop|abort|never mind|nevermind)(?:\s+(?:it|that|the task))?[.!]?$/i;
 const CONTINUE_RE = /^(?:continue|resume|keep going|go on|proceed|finish it|do the rest)[.!]?$/i;
@@ -48,8 +50,9 @@ function classifyTaskKind(text, previousTask, turnIntent) {
 
 export function profileRequest({ messages, previousTask = null, noTools = false } = {}) {
   const text = latestUserText(messages);
-  const turnIntent = classifyTurnIntent(text, previousTask);
-  const taskKind = classifyTaskKind(text, previousTask, turnIntent);
+  const displayDefect = !noTools && isLocalDisplayDefect(text);
+  const turnIntent = displayDefect ? 'execute' : classifyTurnIntent(text, previousTask);
+  const taskKind = displayDefect ? 'engineering' : classifyTaskKind(text, previousTask, turnIntent);
   const mutating = turnIntent === 'execute';
   const freshness = LIVE_RE.test(text) ? 'live'
     : TODAY_RE.test(text) ? 'today'
@@ -57,7 +60,7 @@ export function profileRequest({ messages, previousTask = null, noTools = false 
         : 'static';
   const surface = taskKind === 'research' ? 'web'
     : taskKind === 'browser' ? 'browser_ui'
-      : taskKind === 'engineering' && PRODUCT_UI_RE.test(text) ? 'product_ui'
+      : taskKind === 'engineering' && (displayDefect || PRODUCT_UI_RE.test(text)) ? 'product_ui'
         : EXTERNAL_WRITE_RE.test(text) ? 'external_system'
           : taskKind === 'engineering' ? 'code'
             : 'none';

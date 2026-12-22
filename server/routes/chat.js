@@ -101,7 +101,7 @@ import { buildDesignTaskContext } from '../../design-prompts.js';
 import { formatImageAssetContext, persistConversationImageAssets } from '../lib/attachment-assets.js';
 import { projectCapabilities } from '../lib/capability-projection.js';
 import { detectAutoVerifyCommand, resolveBrowserExtensionRoot, resolveVerificationRoot, validationCommandKeys } from '../../lib/verification-command.js';
-import { ACTION_APPROVALS, buildTaskRequirements, isImplementationIntent, orchestrationApproval, TASK_FIDELITY_RULES } from '../lib/task-requirements.js';
+import { ACTION_APPROVALS, buildTaskRequirements, isImplementationIntent, isLocalDisplayDefect, orchestrationApproval, TASK_FIDELITY_RULES } from '../lib/task-requirements.js';
 import { createDefectEvidence } from '../lib/defect-evidence.js';
 import { coverageContext, createTurnRecovery, EDIT_ACTION } from '../lib/turn-recovery.js';
 import { executionRecoveryHint } from '../lib/execution-recovery.js';
@@ -110,6 +110,13 @@ import { browserWebEvidence } from '../../lib/web-evidence.js';
 import { SessionActionLimiter, formatActionLimit } from '../lib/session-action-limiter.js';
 import { ActionResultCache } from '../lib/action-result-cache.js';
 import { testRunRegistry } from '../lib/test-run-registry.js';
+
+function validInlineImage(url) {
+  const prefix = /^data:image\/[a-z0-9.+-]+;base64,/i.exec(url);
+  if (!prefix) return false;
+  const data = url.slice(prefix[0].length);
+  return data.length > 0 && data.length % 4 === 0 && /^[a-z0-9+/]+={0,2}$/i.test(data);
+}
 
 const ACTION_BUDGET_EXEMPT_TOOLS = new Set(['fauna_plan', 'fauna_substep']);
 const CROSS_TURN_CACHEABLE_TOOLS = new Set([
@@ -1648,7 +1655,8 @@ export function registerChatRoute(app, {
           });
           if (taskPlan && durableRunId) runStore.update(durableRunId, { taskPlan });
         } else {
-          taskPlan = getActivePlanForConv(req.body.conversationId);
+          const savedPlan = getActivePlanForConv(req.body.conversationId);
+          if (savedPlan?.goal === taskRequirements.state.goal) taskPlan = savedPlan;
         }
       }
       if (previousTaskCoverage?.items?.length || hasUserFileDeferral(taskRequirements.state.currentRequest)) {
@@ -1817,7 +1825,7 @@ export function registerChatRoute(app, {
           'Use it instead of guessing checkout paths or searching other repositories. ' +
           'This location does not expand the current task scope or permissions.',
         factsCtx,
-        (!isolateContext && effectiveContextSummary) ? `\n## Task Context (auto-summarized from earlier conversation)\n${effectiveContextSummary}` : '',
+        (!isolateContext && effectiveContextSummary) ? `\n## Task Context (auto-summarized from earlier conversation)\nHistorical only. Earlier next steps are not active instructions; follow the current user request.\n${effectiveContextSummary}` : '',
         activePlanCtx,
         statusProcessContext,
         shellExecReminder,
@@ -2363,6 +2371,7 @@ export function registerChatRoute(app, {
         cwd: scaffoldIntentCwd || verificationProjectRoot,
         runId: runId || null,
         convId: req.body?.conversationId || null,
+        taskGoal: taskRequirements.state.goal,
         _activePlanState: taskPlan,
         updateTaskCoverage: (items) => {
           taskCoverage ||= createTaskCoverage({ root: verificationProjectRoot,
@@ -2853,6 +2862,10 @@ export function registerChatRoute(app, {
       let toolsLockedForFinalResponse = false;
       let finalResponseStopReason = '';
       let mutationRecoveryAttempted = false;
+      let imageWarningSent = false;
+      let searchCount = 0;
+      let redirectedSearch = false;
+      const discoveryTools = new Set(['fauna_grep', 'fauna_workspace_search', 'fauna_file_search', 'fauna_semantic_search']);
       // Template-signature repeat detector — runs alongside narrationRepeats and
       // catches the failure mode where preambles share an obvious canned shape
       // (e.g. "I've now confirmed … The hypothesis I'm testing … The specific
@@ -3020,7 +3033,8 @@ export function registerChatRoute(app, {
         return !isolateContext && !isDelegation ? taskRequirements.intent : '';
       })();
       const _hasSharedBrowserTabContext = /\[(?:Resolved live browser tab context|Same browser tab\(s\) as the previous turn|Browser-extension tab attached)/i.test(_lastUserQuery);
-      const defect = createDefectEvidence({ intent: taskRequirements.intent, root: verificationProjectRoot,
+      const displayDefect = !noTools && !isDelegation && !taskRequirements.readOnly && isLocalDisplayDefect(taskRequirements.intent);
+      const defect = createDefectEvidence({ intent: taskRequirements.intent, root: verificationProjectRoot, displayDefect,
         sharedTab: _hasSharedBrowserTabContext, previous: resumedWork?.defect });
       if (taskRequirements.state.historyOnly) allMessages.push({ role: 'system', content:
         'The user is following up on an earlier problem. Recover its context and inspect the current state. History is not fresh permission to repeat writes or external actions.' });
@@ -3038,9 +3052,10 @@ export function registerChatRoute(app, {
       const _mustExecuteZeroToolIntent = /\b(?:seed|seeding|populate|insert)\b|\bresume(?:\s+(?:the|this))?\s+(?:implementation|seeding|migration|update|work)\b/i.test(
         (!isDelegation ? taskRequirements.intent : _lastUserQuery) || '',
       );
-      const requiresImplementation = _writeIntentTurn && !statusOnlyTurn && !isOrchestratorTurn && !isDelegation
-        && (_mustExecuteZeroToolIntent || (isImplementationIntent(taskRequirements.intent) && requestProfile.taskKind === 'engineering'));
-      let uiChangeDetected = !smartAgentV2 && (_writeIntentTurn || autonomousMode) && isUiChange(_lastUserQuery);
+      const requiresImplementation = !statusOnlyTurn && !isOrchestratorTurn && !isDelegation
+        && (displayDefect || (_writeIntentTurn && (_mustExecuteZeroToolIntent
+          || (isImplementationIntent(taskRequirements.intent) && requestProfile.taskKind === 'engineering'))));
+      let uiChangeDetected = displayDefect || (!smartAgentV2 && (_writeIntentTurn || autonomousMode) && isUiChange(_lastUserQuery));
       let browserVerificationForced = req.body?.requireBrowserVerification === true
         || resumedWork?.browser === true
         || /\b(?:e2e|end.to.end|live (?:browser|extension|ui)|in.app browser)\b/i.test(_lastUserQuery);
@@ -3287,7 +3302,7 @@ export function registerChatRoute(app, {
         // Last non-empty sentence.
         const parts = trimmed.split(/(?<=[.!?\n])\s+/).map(s => s.trim()).filter(Boolean);
         const last = parts[parts.length - 1] || trimmed;
-        if (/^i(?:'m| am) (?:patching|checking|testing|fixing|investigating|reproducing|running|inspecting|verifying|editing|debugging)\b/i.test(last)) return true;
+        if (/^i(?:'m| am) (?:patching|checking|testing|fixing|investigating|reproducing|running|inspecting|verifying|editing|debugging|continuing|resuming|working on|proceeding with)\b/i.test(last)) return true;
         if (FORWARD_PROMISE_RE.test(last.replace(/^then[,\s]+/i, ''))) return true;
         if (FORWARD_PROMISE_GERUND_RE.test(last)) return true;
         // Deferred-action phrasings can appear anywhere in the last 2 sentences —
@@ -3595,7 +3610,22 @@ export function registerChatRoute(app, {
         // input, replace each image_url content part with a short text note so
         // the model at least knows the user attached something but no longer
         // crashes on the unsupported content type.
-        if (!llmSupports.vision) {
+        if (llmSupports.vision) {
+          params.messages = params.messages.map(message => {
+            if (!Array.isArray(message.content)) return message;
+            const content = message.content.map(part => {
+              if (part?.type !== 'image_url') return part;
+              const url = typeof part.image_url === 'string' ? part.image_url : part.image_url?.url;
+              if (typeof url === 'string' && (/^https?:\/\//i.test(url) || validInlineImage(url))) return part;
+              if (!imageWarningSent) {
+                send({ type: 'notice', message: 'An image was unavailable or invalid. Reattach it if needed.' });
+                imageWarningSent = true;
+              }
+              return { type: 'text', text: '[Image unavailable. Do not infer its contents.]' };
+            });
+            return { ...message, content };
+          });
+        } else {
           params.messages = params.messages.map(function(m) {
             if (!m || !Array.isArray(m.content)) return m;
             var stripped = m.content.map(function(part) {
@@ -4282,7 +4312,7 @@ export function registerChatRoute(app, {
                   || (toolName === 'fauna_browser' && passedBrowserVerification(browserVerification));
                 const observation = crypto.createHash('sha256').update(changed ? callKey : toolName);
                 if (!changed) observation.update(originalToolContent);
-                recovery.progress(observation.digest('hex'));
+                if (!requiresImplementation || changed) recovery.progress(observation.digest('hex'));
               }
               // Entity-card artifacts for files created via the write tools —
               // the client-side ```write-file render path never runs for a
@@ -4598,6 +4628,24 @@ export function registerChatRoute(app, {
           }
           // Drain any remaining parallel-safe calls before moving on.
           await _flushParallel();
+          if (requiresImplementation && !requiresUserActionThisTurn && !codeMutationUsed) {
+            for (const call of calls) {
+              const name = call.function.name;
+              if (discoveryTools.has(name)) searchCount++;
+              if (['fauna_read_file', 'fauna_browser', 'fauna_shell_exec'].includes(name)) {
+                searchCount = 0;
+                redirectedSearch = false;
+              }
+            }
+            if (searchCount >= 8 && !redirectedSearch) {
+              redirectedSearch = true;
+              searchCount = 0;
+              allMessages.push({ role: 'system', content: 'Stop broad searches. Read a relevant source hit and reproduce the reported result with a focused check. If blocked, report the specific missing evidence.' });
+            } else if (searchCount >= 8) {
+              toolsLockedForFinalResponse = true;
+              finalResponseStopReason = 'Repeated searches did not advance the repair. No source read, reproduction or fix was recorded after redirection.';
+            }
+          }
           if (requiresUserActionThisTurn) {
             toolsLockedForFinalResponse = true;
             finalResponseStopReason = 'Execution is paused for the user decision.';
@@ -4620,12 +4668,13 @@ export function registerChatRoute(app, {
           } else {
             silentBursts = 0;
           }
-          const recoveryTool = !requiresUserActionThisTurn && _writeIntentTurn && !mutatingToolUsed
+          const recoveryTool = !requiresUserActionThisTurn && !defect.incident && _writeIntentTurn && !mutatingToolUsed
             && !mutationRecoveryAttempted && llmSupports.tools
             && (silentBursts >= 4 || narrationRepeats >= 2 || templateRepeats >= 2)
             ? (managementToolUsed && !codeMutationUsed
               ? (!managementFailed && telegramManagement ? 'fauna_manage' : null)
               : ['fauna_apply_patch', 'fauna_write_file'].find(name => mcpTools?.some(tool => tool.function?.name === name))) : null;
+          if (toolsLockedForFinalResponse) continue;
           if (recoveryTool) {
             mutationRecoveryAttempted = true;
             forceToolChoice = recoveryTool;

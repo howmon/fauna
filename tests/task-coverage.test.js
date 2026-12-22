@@ -21,6 +21,15 @@ describe('host-observed requirement coverage', () => {
   const verify = (ledger, evidenceIds = ['test']) =>
     ledger.update([{ ...requirement, status: 'verified', evidenceIds }]);
 
+  it('accepts direct Laravel tests but not empty, compound or failed runs', () => {
+    const command = 'php artisan test tests/Feature/InvoiceServiceChargeTest.php';
+    expect(observe(coverage, 'empty', command, { ...passed, stdout: 'INFO No tests found.' }).ok).toBe(false);
+    expect(observe(coverage, 'compound', 'git diff --check && ' + command).ok).toBe(false);
+    expect(observe(coverage, 'failed', command, { ok: false, exitCode: 1 }).ok).toBe(false);
+    expect(observe(coverage, 'laravel', command, { ...passed, stdout: 'Tests: 3 passed' }).kind).toBe('behavior');
+    expect(verify(coverage, ['laravel']).ok).toBe(true);
+  });
+
   it('rejects invented evidence and smoke-only behavior claims while accepting a current test reference', () => {
     expect(verify(coverage).ok).toBe(false);
     expect(observe(coverage, 'smoke', 'npm test').kind).toBe('static');

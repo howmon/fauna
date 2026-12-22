@@ -29,8 +29,8 @@ function canonicalUrl(value) {
   catch { return null; }
 }
 
-export function createDefectEvidence({ intent, root, previous, sharedTab = false }) {
-  const incident = symptom.test(intent) || /\b(?:root cause|diagnose|debug|reproduce)\b/i.test(intent) || !!previous?.baseline;
+export function createDefectEvidence({ intent, root, previous, sharedTab = false, displayDefect = false }) {
+  const incident = displayDefect || symptom.test(intent) || /\b(?:root cause|diagnose|debug|reproduce)\b/i.test(intent) || !!previous?.baseline;
   const browserSymptom = /\b(?:browser|renderer|uncaught|web page|dropzone|drag.and.drop)\b/i.test(intent);
   const fileDrop = /\b(?:drag(?:ging)?|drop(?:ping)?|dropzone)\b/i.test(intent) && /\b(?:files?|pdfs?|uploads?)\b/i.test(intent);
   sharedTab ||= previous?.sharedTab === true;
@@ -79,7 +79,7 @@ export function createDefectEvidence({ intent, root, previous, sharedTab = false
         && !result.wasCurrentPage) return;
       if (!Array.isArray(result.steps) || !Array.isArray(result.checks) || !Array.isArray(result.consoleErrors)) return;
       const drop = result.steps.find(step => step.ok && step.action === 'wait-for-drop')?.file;
-      if (!drop && (fileDrop || !result.steps.some(step => step.ok && ['click', 'type'].includes(step.action)))) return;
+      if (!drop && (fileDrop || !result.steps.some(step => step.ok && ['click', 'type', 'select'].includes(step.action)))) return;
       if (drop && /\bpdf\b/i.test(intent) && drop.type !== 'application/pdf') return;
       kind = 'browser';
       key = digest(JSON.stringify([result.tabId, start, drop, args.steps.map(step =>
@@ -128,6 +128,7 @@ export function createDefectEvidence({ intent, root, previous, sharedTab = false
     if (sharedTab) return 'The reported environment is an attached browser tab. An internal browser or local fixture cannot verify that session.';
     if (fileDrop && !baseline) return 'Use native verify with wait-for-drop on the affected selector, then assert the expected DOM outcome. Clicks and redirects do not prove a file drop.';
     if (!baseline || (ui && baseline.kind !== 'browser')) return 'Missing a matching failure before the fix. Reproduce the reported symptom first, or report BLOCKED if the original state is unavailable.';
+    if (!changed) return 'The failure was reproduced but no production fix was recorded. Implement the repair and replay the failing check or report BLOCKED with the cause.';
     if (!replayed) return 'Replay the original failing check after the fix with the same test contents and working directory, or the same tab, URL, interactions and assertions. A different passing check is not proof.';
     return null;
   }

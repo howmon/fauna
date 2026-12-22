@@ -48,14 +48,29 @@ describe('chat plan continuation UI contract', () => {
     expect(context.classifyTurnIntent('run the focused tests')).toBe('execute');
     expect(context.turnAllowsPlanContinuation('status')).toBe(false);
     expect(context.turnAllowsPlanContinuation('continue')).toBe(true);
-    expect(source).toContain('turnAllowsPlanContinuation(turnIntent) && typeof getUncompletedTodos');
     expect(source).toContain('turnAllowsPlanContinuation(conv._activeTurnIntent)');
   });
 
-  it('inherits the latest persisted plan for chained streams', () => {
-    expect(source).toContain("var _isChainContinuation = conv._chainMode === 'replace';");
-    expect(source).toContain("message.role === 'assistant' && message.plan && Array.isArray(message.plan.items)");
-    expect(source).toContain('var _currentPlan = _latestPlannedMessage ? _latestPlannedMessage.plan : null;');
+  it('keeps plans across explicit continuations but not unrelated requests or automatic follow-ups', () => {
+    const bar = fs.readFileSync(path.join(process.cwd(), 'public/js/file-edits-bar.js'), 'utf8');
+    const plan = { items: [{ title: 'Verify tenant filters' }] };
+    const conv = { messages: [{ role: 'assistant', plan, turnId: 'old' }] };
+    const ctx = vm.createContext({ conv, updateTodoBar: vi.fn(), clearTodoBar: vi.fn(), getUncompletedTodos: () => ['Verify tenant filters'] });
+    vm.runInContext(bar.slice(bar.indexOf('function restoreTodoBar'), bar.indexOf('window.restoreTodoBar =')), ctx);
+    for (const intent of ['continue', 'execute']) {
+      conv.messages.push({ role: 'user', turnIntent: intent, turnId: intent });
+      ctx.turnIntent = intent;
+      ctx.apiContent = 'request';
+      vm.runInContext(source.slice(source.indexOf('// Inject uncompleted todos'), source.indexOf('// Inject current date/time')), ctx);
+      expect(ctx.apiContent.includes('Verify tenant filters')).toBe(intent === 'continue');
+      ctx.restoreTodoBar(conv);
+    }
+    expect(ctx.updateTodoBar).toHaveBeenCalledExactlyOnceWith(plan, false);
+    expect(ctx.clearTodoBar).toHaveBeenCalledTimes(1);
+    conv._chainMode = 'replace';
+    conv._activeTurnId = 'execute';
+    vm.runInContext(source.slice(source.indexOf('var _isChainContinuation ='), source.indexOf('function _ensureLiveMessageAttached')), ctx);
+    expect(ctx._currentPlan).toBeNull();
   });
 
   it('surfaces depth exhaustion while preserving the incomplete plan', () => {

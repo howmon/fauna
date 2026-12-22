@@ -42,7 +42,7 @@ vi.mock('../server/llm/registry.js', () => ({
   getLLMClient: vi.fn(() => ({
     client: { chat: { completions: { create: llm.create } } },
     providerId: llm.providerId,
-    supports: { tools: llm.supportsTools, vision: false, streaming: true, usageEvents: false },
+    supports: { tools: llm.supportsTools, vision: !!llm.vision, streaming: true, usageEvents: false },
   })),
 }));
 
@@ -944,6 +944,70 @@ describe('POST /api/chat lifecycle hooks', () => {
     expect(runStore.get('pdf-retry').taskCoverage.items[0].id).toBe('upload');
     expect(parseSse(retry.chunks).filter(e => e.type === 'content').map(e => e.content))
       .toEqual(['BLOCKED: The test environment is offline.']);
+  });
+
+  it('rejects a local display defect ending with skill lookup, investigation or unsupported success', async () => {
+    llm.supportsTools = true;
+    const report = 'created an invoice of 150k but it shows 0 in the amount http://127.0.0.1:43127/invoice';
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_get_skill', { name: 'test' }))
+      .mockResolvedValueOnce(mockStopStream('I’m continuing the active fix now.'))
+      .mockResolvedValueOnce(mockStopStream('I’m preserving the tenant-defined expected total.'))
+      .mockImplementation(() => mockStopStream('The amount is correct now.'));
+    const events = parseSse((await app.invoke('POST', '/api/chat', { body: {
+      messages: [{ role: 'user', content: report }],
+    } })).chunks);
+    expect(events.filter(event => event.type === 'content')).toEqual([]);
+    expect(events).toContainEqual(expect.objectContaining({ type: 'task_result', status: 'BLOCKED' }));
+    expect(llm.create.mock.calls.length).toBeLessThanOrEqual(5);
+    expect(JSON.stringify(llm.create.mock.calls[2][0].messages)).toContain('Reproduce');
+  });
+
+  it('redirects batches of searches and stops a repeated search loop without forcing a blind edit', async () => {
+    llm.supportsTools = true;
+    async function* batch(round) {
+      const tool_calls = Array.from({ length: 8 }, (_, index) => ({
+        index, id: `search-${round}-${index}`, type: 'function',
+        function: { name: 'fauna_grep', arguments: JSON.stringify({ query: `invoice${round}${index}`, include: '*.php' }) },
+      }));
+      yield { choices: [{ delta: { tool_calls }, finish_reason: null }] };
+      yield { choices: [{ delta: {}, finish_reason: 'tool_calls' }] };
+    }
+    llm.create.mockResolvedValueOnce(batch(1)).mockResolvedValueOnce(batch(2))
+      .mockResolvedValueOnce(mockStopStream('I’m continuing the active fix now.'));
+    const events = parseSse((await app.invoke('POST', '/api/chat', { body: {
+      messages: [{ role: 'user', content: 'Invoice shows 0 instead of 150000 http://localhost:43127/invoice' }],
+    } })).chunks);
+    expect(JSON.stringify(llm.create.mock.calls[1][0].messages)).toContain('Stop broad searches');
+    expect(llm.create.mock.calls[2][0].tools).toBeUndefined();
+    expect(events).toContainEqual(expect.objectContaining({ type: 'task_result', status: 'BLOCKED', content: expect.stringContaining('Repeated searches') }));
+  });
+
+  it('does not finish a diagnostic turn with only a progress update', async () => {
+    llm.supportsTools = true;
+    llm.create.mockResolvedValueOnce(mockStopStream('I’m continuing the active fix now.'))
+      .mockResolvedValueOnce(mockStopStream('BLOCKED: No diagnostic logs were available.'));
+    const events = parseSse((await app.invoke('POST', '/api/chat', { body: {
+      messages: [{ role: 'user', content: 'Inspect the invoice logs.' }],
+    } })).chunks);
+    expect(events.filter(e => e.type === 'content').map(e => e.content)).toEqual(['BLOCKED: No diagnostic logs were available.']);
+  });
+
+  it('omits invalid screenshot data without losing valid images or resending historical bytes', async () => {
+    llm.vision = true;
+    try {
+      mockTextStream('Read the remaining screenshot.');
+      const image = url => ({ type: 'image_url', image_url: { url } });
+      const valid = image('data:image/png;base64,iVBORw0KGgo=');
+      const events = parseSse((await app.invoke('POST', '/api/chat', { body: { messages: [
+        { role: 'user', content: [valid] },
+        { role: 'assistant', content: 'Earlier answer.' },
+        { role: 'user', content: [{ type: 'text', text: 'Read the screenshot.' }, valid,
+          image('data:image/png;base64,undefined'), image('data:image/png;base64,@@@')] },
+      ] } })).chunks);
+      const parts = llm.create.mock.calls[0][0].messages.flatMap(m => Array.isArray(m.content) ? m.content : []);
+      expect(parts.filter(p => p.type === 'image_url')).toEqual([valid]);
+      expect(events.some(e => e.type === 'notice' && /reattach/i.test(e.message))).toBe(true);
+    } finally { llm.vision = false; }
   });
 
   it('blocks repeated zero-tool promises even for a diagnostic question', async () => {

@@ -213,7 +213,10 @@ describe('browser backend routing', () => {
       };
       const select = {
         tagName: 'SELECT', value: 'Open', disabled: false, readOnly: false,
-        options: [{ value: 'Open', text: 'Open', selected: true }, { value: 'Closed', text: 'Closed', selected: false }],
+        options: ['Open', 'Closed', 'Disabled'].map(value => ({
+          value, text: value, selected: value === 'Open',
+          matches: selector => selector === ':disabled' && value === 'Disabled',
+        })),
         scrollIntoView() {}, getClientRects: () => [1], getAttribute: () => null,
         dispatchEvent(event) {
           const selected = this.options.find(option => option.selected);
@@ -320,6 +323,15 @@ describe('browser backend routing', () => {
         { action: 'assert', selector: '#outcome', property: 'text', expected: 'Closed' },
       ] });
       expect(evidence).toMatchObject({ ok: true, checks: [{ actual: 'Closed', ok: true }] });
+      expect(passedBrowserVerification(evidence)).toBe(true);
+      for (const value of ['Missing', 'Disabled']) {
+        const unavailable = await journeyHarness()({ ...journey, steps: [
+          { action: 'select', selector: '#status', value },
+          { action: 'assert', selector: '#outcome', property: 'text', expected: 'Open' },
+        ] });
+        expect(unavailable.ok).toBe(false);
+        expect(unavailable.error).toContain('option unavailable');
+      }
     });
 
     it('requires a trusted drop and the same file metadata, not a click or synthetic drag', async () => {

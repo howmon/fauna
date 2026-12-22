@@ -21,6 +21,8 @@ it('runs Fauna journey code against a real rendered theme fixture, detecting mis
     fs.writeFileSync(file, `<!doctype html><meta charset="utf-8"><title>Theme verification fixture</title>
       <style>body[data-themed]{--spacing:6px}#marker{box-sizing:border-box;width:32px;height:32px;padding:var(--spacing,0px)}</style>
       <button id="submit">Run</button><div id="marker" role="status">Before</div>
+      <select id="unit" onchange="document.querySelector('#amount').textContent=this.value"><option>0</option><option>150000</option></select>
+      <output id="amount">0</output>
       <script>if(location.search==='?themed')document.body.dataset.themed='true';
       document.querySelector('#submit').onclick=()=>document.querySelector('#marker').textContent='After';</script>`);
     browser = await chromium.launch({ executablePath, headless: true });
@@ -34,6 +36,7 @@ it('runs Fauna journey code against a real rendered theme fixture, detecting mis
       executeBrowserAction: async action => {
         if (action.action === 'navigate') await page.goto(action.url);
         else if (action.action === 'click') await page.locator(action.selector).click();
+        else if (action.action === 'select') await page.locator(action.selector).selectOption(action.value);
         else throw new Error('Unsupported fixture action');
         return { ok: true };
       },
@@ -62,6 +65,13 @@ it('runs Fauna journey code against a real rendered theme fixture, detecting mis
     const fixedFixture = await sandbox._verifyBrowserJourney({ ...journey, url: journey.url + '?themed' }, 'a');
     expect(fixedFixture, JSON.stringify(fixedFixture)).toMatchObject({ ok: true, consoleChecked: true });
     expect(passedBrowserVerification(fixedFixture)).toBe(true);
+    const invoice = await sandbox._verifyBrowserJourney({ url: journey.url, steps: [
+      { action: 'select', selector: '#unit', value: '150000' },
+      { action: 'assert', selector: '#amount', property: 'text', expected: '150000' },
+    ] }, 'a');
+    expect(passedBrowserVerification(invoice)).toBe(true);
+    invoice.checks[0].actual = '0';
+    expect(passedBrowserVerification(invoice)).toBe(false);
   } finally {
     if (browser) await browser.close();
     fs.rmSync(root, { recursive: true, force: true });

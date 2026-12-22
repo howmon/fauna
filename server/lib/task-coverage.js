@@ -10,7 +10,7 @@ const STATUSES = new Set(['pending', 'implemented', 'verified', 'deferred', 'blo
 const KINDS = new Set(['required', 'duplicate', 'already-resolved', 'suggestion']);
 const TARGETS = new Set(['behavior', 'static', 'browser']);
 const ENVIRONMENT_FILES = ['package.json', 'package-lock.json', 'pnpm-lock.yaml', 'yarn.lock', 'tsconfig.json'];
-const BEHAVIOR_COMMAND = /^(?:\S*[/\\])?(?:vitest\s+(?:run|--run)\b|jest\b|pytest\b|node\s+--test\b|bun\s+test\b|python\d*\s+-m\s+(?:pytest|unittest)\b|cargo\s+test\b|go\s+test\b|mvn\s+test\b|gradle\s+test\b)/;
+const BEHAVIOR_COMMAND = /^(?:\S*[/\\])?(?:vitest\s+(?:run|--run)\b|jest\b|pytest\b|node\s+--test\b|bun\s+test\b|python\d*\s+-m\s+(?:pytest|unittest)\b|php\s+artisan\s+test\b|cargo\s+test\b|go\s+test\b|mvn\s+test\b|gradle\s+test\b)/;
 const STATIC_COMMAND = /^(?:\S*[/\\])?(?:node\s+--check\b|tsc\b|eslint\b|biome\s+check\b|vite\s+build\b|next\s+build\b|webpack\b|rollup\b|esbuild\b|python\d*\s+-m\s+py_compile\b|cargo\s+(?:check|build)\b|go\s+(?:vet|build)\b|dotnet\s+build\b)/;
 const EXCLUSION_PATTERN = /(?:^|[.!?\n]\s*)(?:please\s+)?leave\s+`?([\w./\\-]+)`?\s+unchanged(?:\s+for\s+now)?(?=\s*(?:[.!?\n]|$|and\s+report\b))/gi;
 const requestText = text => String(text || '').replace(/```[\s\S]*?```/g, '');
@@ -157,7 +157,8 @@ export function createTaskCoverage({ root, previous = null, currentRequest = '' 
           throw new Error('Do not replace a registered requirement or weaken its verification target: ' + item.id);
         }
         if (old && !old.files.every(file => item.files.includes(file))) {
-          throw new Error('Do not remove registered work-item dependencies: ' + item.id);
+          throw new Error('Do not remove registered work-item dependencies: ' + item.id +
+            '. Omit files to keep existing dependencies, or include: ' + old.files.join(', '));
         }
         if ((['deferred', 'blocked'].includes(item.status) || item.kind !== 'required') && !item.reason) {
           throw new Error('A reason is required for deferred, blocked, duplicate, resolved, or suggestion items.');
@@ -213,7 +214,9 @@ export function createTaskCoverage({ root, previous = null, currentRequest = '' 
     const staticCheck = direct && STATIC_COMMAND.test(inspected);
     const kind = browser ? 'browser' : behavior ? 'behavior' : 'static';
     const workspaceCheck = fs.existsSync(cwd) && within(fs.realpathSync(cwd));
-    const ok = workspaceCheck && (browser ? passedBrowserVerification(result)
+    const emptyLaravelRun = /^(?:\S*[/\\])?php\s+artisan\s+test\b/.test(inspected)
+      && /\b(?:no tests (?:found|executed|ran)|0 passed|tests:\s+0)\b/i.test(result?.stdout || '');
+    const ok = workspaceCheck && !emptyLaravelRun && (browser ? passedBrowserVerification(result)
       : (behavior || staticCheck) && result?.ok === true && result.exitCode === 0 && !result.timedOut && !result.killed);
     const key = crypto.createHash('sha256').update(JSON.stringify(browser ? {
       cwd, url: result?.url, steps: Array.isArray(result?.steps) ? result.steps.map(({ ok, ...step }) => step) : [],
@@ -228,7 +231,12 @@ export function createTaskCoverage({ root, previous = null, currentRequest = '' 
       ...(browser ? { url: scrubSecrets(String(result?.url || '')).text } : {}),
       files: files || capture() };
     checks.set(id, check);
-    return { id, revision, kind, ok };
+    if (!ok && !check.reason) {
+      check.reason = !workspaceCheck ? 'Check ran outside the registered workspace.'
+        : browser ? 'Use a native verify journey with a successful interaction, matching DOM assertions and a clean console.'
+          : emptyLaravelRun ? 'No Laravel tests ran.' : 'Check did not complete successfully.';
+    }
+    return { id, revision, kind, ok, ...(check.reason ? { reason: check.reason } : {}) };
   }
   return { update, capture, invalidate, recordCheck, report,
     snapshot: () => ({ root, items: report().items }), hasItems: () => items.size > 0 };

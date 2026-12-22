@@ -1434,9 +1434,13 @@ async function executeBrowserAction(action, convId) {
     var selectValues = action.values || [action.value];
     var selectResult = await wvExec(wv, '(function(){var el=document.querySelector(' + JSON.stringify(action.selector) + ');' +
       'if(!el||el.tagName!=="SELECT")return false;var wanted=' + JSON.stringify(selectValues.map(String)) + ';' +
-      'Array.from(el.options).forEach(function(option){option.selected=wanted.includes(option.value)||wanted.includes(option.text);});' +
+      'var options=Array.from(el.options);' +
+      'if(!el.multiple&&wanted.length!==1)return false;' +
+      'var choices=wanted.map(v=>options.find(o=>o.value===v)||options.find(o=>o.text===v));' +
+      'if(choices.some(o=>!o||o.matches(":disabled")))return false;' +
+      'options.forEach(function(option){option.selected=choices.includes(option);});' +
       'el.dispatchEvent(new Event("input",{bubbles:true}));el.dispatchEvent(new Event("change",{bubbles:true}));return true;})()');
-    if (!selectResult) throw new Error('Select element not found: ' + action.selector);
+    if (!selectResult) throw new Error('Select element or requested option unavailable: ' + action.selector);
     return { ok: true, values: selectValues };
 
   } else if (action.action === 'keyboard') {
@@ -1800,7 +1804,7 @@ async function _verifyBrowserJourney(action, convId) {
         if (interacted) hasOutcome = true;
       }
     });
-    if (!hasOutcome) throw new Error('A DOM assertion after a click/type interaction is required');
+    if (!hasOutcome) throw new Error('A DOM assertion after an interaction is required');
     openBrowserPane(null, convId);
     var wv = getActiveWebview(convId);
     if (!wv) throw new Error('In-app browser unavailable');
