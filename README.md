@@ -60,7 +60,7 @@ Long-response disclosures use an explicit keyboard-accessible button and preserv
 
 **Projects** — First-class workspace with sources (local folders + GitHub repos), contexts, multiple conversations, a built-in **Git UI** (commit / push / pull / rebase / stash / diff / branches / discard) per source, a **file hub** with drag-and-drop upload, manual upload, right-click context menu (Reveal in Finder, Copy Path, Rename, Delete), inline Monaco viewer, persistent project-scoped **terminals** with streaming I/O, **dev-server** lifecycle management, and versioned **checkpoints** with restore.
 
-The sidebar shows the eight most recently used projects. The active project comes first, followed by projects ordered by their latest activation or chat activity. All Projects and the project switcher use the same order.
+The sidebar shows the eight most recently used projects. The active project comes first, followed by projects ordered by their latest activation or chat activity. All Projects and the project switcher use the same order. File and folder context menus stay open while chat auto-scrolls, but close when you scroll the file tree.
 
 The sidebar Board entry shows live project counts: **Ongoing** includes In progress and Review, **Backlog** counts the Backlog column, and **Completed** counts Done without Archived. Counts include all owners, regardless of board filters. Board refreshes preserve column scrolling and the horizontal board position; unchanged card content stays mounted.
 

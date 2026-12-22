@@ -2147,6 +2147,7 @@ async function _handleProjectUploadPick(stId, inputEl) {
 // helpers regardless of whether the tree is in the hub or the explorer.
 
 var _activeProjCtxMenu = null;
+var _activeProjCtxTree = null;
 
 function _treeBindContextMenu(st) {
   var el = _treeGetEl(st);
@@ -2237,14 +2238,16 @@ function _showProjCtxMenu(st, x, y, isDir, targetPath) {
     }
   });
   _activeProjCtxMenu = menu;
+  _activeProjCtxTree = _treeGetEl(st);
   // Defer the global listeners so the same click that opened the menu
   // doesn't immediately close it.
   setTimeout(function() {
+    if (_activeProjCtxMenu !== menu) return;
     document.addEventListener('mousedown', _projCtxOutsideHandler, true);
     document.addEventListener('keydown',   _projCtxKeyHandler, true);
     window.addEventListener('blur',        _dismissProjCtxMenu);
     window.addEventListener('resize',      _dismissProjCtxMenu);
-    window.addEventListener('scroll',      _dismissProjCtxMenu, true);
+    window.addEventListener('scroll',      _projCtxScrollHandler, true);
   }, 0);
 }
 
@@ -2256,15 +2259,20 @@ function _projCtxOutsideHandler(e) {
 function _projCtxKeyHandler(e) {
   if (e.key === 'Escape') _dismissProjCtxMenu();
 }
+function _projCtxScrollHandler(e) {
+  // Only the tree or a scrolling ancestor can move the menu's anchor.
+  if (e.target === window || e.target.contains(_activeProjCtxTree)) _dismissProjCtxMenu();
+}
 function _dismissProjCtxMenu() {
   if (!_activeProjCtxMenu) return;
   _activeProjCtxMenu.remove();
   _activeProjCtxMenu = null;
+  _activeProjCtxTree = null;
   document.removeEventListener('mousedown', _projCtxOutsideHandler, true);
   document.removeEventListener('keydown',   _projCtxKeyHandler, true);
   window.removeEventListener('blur',        _dismissProjCtxMenu);
   window.removeEventListener('resize',      _dismissProjCtxMenu);
-  window.removeEventListener('scroll',      _dismissProjCtxMenu, true);
+  window.removeEventListener('scroll',      _projCtxScrollHandler, true);
 }
 
 async function _treeRevealInFinder(st, relPath) {

@@ -96,6 +96,54 @@ describe('conversation viewport lifecycle', () => {
   afterAll(async () => { if (browser) await browser.close(); });
 
   it.each(['chromium', ...(process.platform === 'darwin' ? ['electron'] : [])])(
+    'keeps the project file menu usable during streaming chat scrolls (%s)', async engine => {
+    const application = engine === 'electron' ? await _electron.launch({
+      args: [path.join(process.cwd(), 'tests/fixtures/conversation-viewport-electron.cjs')],
+    }) : null;
+    const { page, errors } = await fixture({ count: 8, existingPage: application ? await application.firstWindow() : undefined });
+    try {
+      await page.addScriptTag({ content: read('public/js/projects.js') });
+      await page.evaluate(() => {
+        document.body.insertAdjacentHTML('beforeend', `<div id="proj-sp-tree" style="position:fixed;top:0;left:0;width:200px;height:100px;overflow:auto;z-index:10">
+          <div class="proj-file-row proj-tree-dir-row" data-dir-path="docs">docs</div>
+          <div class="proj-file-row" data-file-path="file.js">file.js</div><div style="height:400px"></div></div>`);
+        _treeBindContextMenu(_projSidebarTreeState);
+        window._treeCopyRelPath = path => { window.copiedPath = path; };
+        getConv('one')._streaming = true;
+        forceScrollBottom();
+      });
+      await settle(page);
+      const menu = page.locator('.proj-ctx-menu');
+      await page.locator('[data-dir-path="docs"]').click({ button: 'right' });
+      await settle(page);
+      expect(await menu.isVisible()).toBe(true);
+      const moved = await page.evaluate(() => {
+        const messages = document.getElementById('messages');
+        const before = messages.scrollTop;
+        getConvInner('one').insertAdjacentHTML('beforeend', '<div data-streaming-live="1" style="height:300px">Agent output</div>');
+        scrollBottom();
+        return messages.scrollTop > before;
+      });
+      await settle(page);
+      expect(moved).toBe(true);
+      expect(await menu.isVisible()).toBe(true);
+      await menu.getByText('Copy Relative Path').click();
+      expect(await page.evaluate(() => window.copiedPath)).toBe('docs');
+      expect(await menu.count()).toBe(0);
+      await page.locator('[data-file-path="file.js"]').click({ button: 'right' });
+      await settle(page);
+      expect(await menu.isVisible()).toBe(true);
+      await page.locator('#proj-sp-tree').evaluate(tree => { tree.scrollTop = 40; });
+      await settle(page);
+      expect(await menu.count()).toBe(0);
+      expect(errors).toEqual([]);
+    } finally {
+      if (application) await application.close();
+      else await page.close();
+    }
+  });
+
+  it.each(['chromium', ...(process.platform === 'darwin' ? ['electron'] : [])])(
     'lets small upward wheel gestures escape the streaming bottom and keeps the reading position (%s)', async engine => {
     const application = engine === 'electron' ? await _electron.launch({
       args: [path.join(process.cwd(), 'tests/fixtures/conversation-viewport-electron.cjs')],
