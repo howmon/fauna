@@ -88,7 +88,7 @@ function compactToolContent(content, toolName, maxChars = 1600) {
   if (text.startsWith(COMPACTED_TOOL_PREFIX)) return text.slice(0, maxChars);
   const lines = text.split(/\r?\n/);
   const diagnostic = lines.filter(line =>
-    /\b(?:error|failed|failure|passed|success|exit(?: code)?|warning|warn|tests?|built|created|updated|deleted|not found|timeout|timed out)\b/i.test(line));
+    /(?:\b\w*Error\b|\b(?:exception|traceback|expected|actual|failed|failure|passed|success|exit(?: code)?|warning|warn|tests?|built|created|updated|deleted|not found|timeout|timed out)\b|^\s+at .+:\d+|Host work-item evidence)/i.test(line));
   const selected = uniqueLines([
     ...diagnostic.slice(-10),
     ...lines.slice(0, 3),
@@ -132,6 +132,86 @@ export function projectStoredMessages(messages, {
     return message;
   });
 }
+
+// Keep the canonical tool transcript intact. Only compact the provider copy,
+// retaining every call/result pair even for repeated identical observations.
+export async function projectLiveContext(messages, { keys, saved, save, maxToolTokens, receipts }) {
+  const projected = messages.map(message => message.role === 'tool'
+    ? { ...message, content: receipts?.get(message) ?? message.content } : message);
+  const seen = new Map();
+  let duplicateTokens = 0;
+  for (let i = projected.length - 1; i >= 0; i--) {
+    const message = projected[i];
+    if (message.role !== 'tool' || typeof message.content !== 'string' || message.content.length < 200) continue;
+    const key = keys.get(messages[i]);
+    if (!key) continue;
+    let results = seen.get(key);
+    if (!results) seen.set(key, results = new Map());
+    const latest = results.get(message.content);
+    if (latest && latest !== message.tool_call_id) {
+      const reference = `[stale: identical output; see tool call ${latest}]`;
+      duplicateTokens += estimateTokens(message.content) - estimateTokens(reference);
+      message.content = reference;
+    } else results.set(message.content, message.tool_call_id);
+  }
+  const stats = compactLiveToolContext(projected, { maxToolTokens });
+  if (stats.compacted) {
+    for (let i = 0; i < projected.length; i++) {
+      const message = projected[i];
+      if (message.role !== 'tool' || message.content === messages[i].content
+        || !message.content.startsWith(COMPACTED_TOOL_PREFIX)) continue;
+      const id = message.tool_call_id;
+      const source = messages[i];
+      if (keys.get(source)?.startsWith('fauna_retrieve_output|')) {
+        message.content = '[Page sample; repeat this retrieval with the same arguments]' +
+          message.content.slice(message.content.indexOf(']') + 1);
+        continue;
+      }
+      let hash = saved.get(source);
+      if (!saved.has(source)) {
+        hash = await save(messages[i].content, id);
+        saved.set(source, hash);
+      }
+      const pointer = hash ? `[Sample: fauna_retrieve_output hash="${hash}"]` : '[Sample only: original unavailable]';
+      message.content = pointer + message.content.slice(message.content.indexOf(']') + 1);
+    }
+  }
+  return { ...stats, messages: projected, duplicateTokens,
+    afterTokens: projected.reduce((n, message) => n + (message.role === 'tool' ? estimateTokens(message) : 0), 0) };
+}
+
+export function createPromptMeter() {
+  let previous = [];
+  let previousTools = '';
+  const totals = { input: 0, system: 0, schemas: 0, history: 0, tools: 0, recovery: 0, repeatedPrefix: 0 };
+  const fingerprints = new WeakMap();
+  function measure(messages, tools, recoveryMessage) {
+    const schemas = tools?.length ? JSON.stringify(tools) : '';
+    const row = { system: 0, schemas: estimateTokens(schemas), history: 0, tools: 0, recovery: 0, repeatedPrefix: 0 };
+    let matching = schemas === previousTools;
+    if (matching) row.repeatedPrefix = row.schemas;
+    previous = messages.map((message, index) => {
+      const tokens = estimateTokens(message);
+      const key = message === recoveryMessage ? 'recovery'
+        : message.role === 'system' ? 'system' : message.role === 'tool' ? 'tools' : 'history';
+      row[key] += tokens;
+      let fingerprint = fingerprints.get(message);
+      if (!fingerprint) {
+        fingerprint = crypto.createHash('sha256').update(JSON.stringify(message)).digest('hex');
+        fingerprints.set(message, fingerprint);
+      }
+      matching &&= previous[index] === fingerprint;
+      if (matching) row.repeatedPrefix += tokens;
+      return fingerprint;
+    });
+    previousTools = schemas;
+    row.input = row.system + row.schemas + row.history + row.tools + row.recovery;
+    for (const key of Object.keys(totals)) totals[key] += row[key];
+    return row;
+  }
+  return { measure, totals };
+}
+
 export function compactLiveToolContext(messages, {
   maxToolTokens = 16000,
   keepRecent = 6,

@@ -127,9 +127,15 @@ describe('reference-inspired independent verifiers', () => {
     expect(result.checks).toHaveLength(count);
   });
 
-  it('checks actual peer states and received video pixels for a correct controller', async context => {
+  it.for([0, 200])('checks actual peer states and received video pixels for a correct controller (receiver delay: %i ms)', async (delay, context) => {
     const scenario = REFERENCE_SCENARIOS.find(s => s.id === 'peer-media');
-    fs.writeFileSync(path.join(workspace, scenario.file), PEER_CONTROL);
+    const delayedSync = `
+const sync = Mesh.prototype.sync;
+Mesh.prototype.sync = async function(ids) {
+  if(this.id === 'bob' && !this.members.size) await new Promise(resolve => setTimeout(resolve, ${delay}));
+  return sync.call(this, ids);
+};`;
+    fs.writeFileSync(path.join(workspace, scenario.file), delay ? PEER_CONTROL + delayedSync : PEER_CONTROL);
     const result = await verifyScenario(scenario, workspace);
     if (result.status === 'blocked') context.skip(result.error);
     expect(result, JSON.stringify(result)).toMatchObject({ status: 'passed', environment: {

@@ -1,12 +1,81 @@
 import { describe, expect, it } from 'vitest';
 import {
   compactLiveToolContext,
+  projectLiveContext,
   createSummaryAnchor,
   projectMessagesAfterSummaryAnchor,
   projectStoredMessages,
   shouldSkipFailedCompaction,
   shouldStartBackgroundCompaction,
 } from '../server/lib/context-projection.js';
+import { coverageContext, createTurnRecovery } from '../server/lib/turn-recovery.js';
+
+describe('model-only turn projection', () => {
+  it('preserves changing failures and tool IDs, saves only once, and never mutates the transcript', async () => {
+    const results = ['TypeError: wrong origin', 'Expected PDF, received HTML', 'Expected PDF, received HTML'];
+    const messages = results.flatMap((error, i) => [
+      { role: 'assistant', tool_calls: [{ id: String(i), function: { name: 'test' } }] },
+      { role: 'tool', tool_call_id: String(i), content: 'log\n'.repeat(2500) + error },
+    ]);
+    const original = structuredClone(messages);
+    const saved = new Map();
+    const originals = [];
+    const options = { keys: new Map(results.map((_, i) => [messages[i * 2 + 1], 'same command'])),
+      saved, maxToolTokens: 600, save: async text => String(originals.push(text)) };
+    const first = await projectLiveContext(messages, options);
+    const second = await projectLiveContext(messages, options);
+    expect(first.messages).toEqual(second.messages);
+    expect(messages).toEqual(original);
+    expect(originals).toEqual([original[1].content, original[5].content]);
+    expect(first.messages[1].content).toContain(results[0]);
+    expect(first.messages[3]).toMatchObject({ tool_call_id: '1', content: expect.stringContaining('see tool call 2') });
+    expect(first.messages[5].content).toContain(results[2]);
+    expect(first.afterTokens).toBeLessThanOrEqual(600);
+    const failed = await projectLiveContext(messages, { ...options, saved: new Map(), save: async () => null });
+    expect(failed.messages[1].content).toContain('original unavailable');
+    expect(failed.messages[1].content).not.toContain('hash=');
+    const page = messages[1];
+    const retrieval = await projectLiveContext([page], { ...options, saved: new Map(),
+      keys: new Map([[page, 'fauna_retrieve_output|{}']]), save: () => { throw new Error('Nested page storage'); } });
+    expect(retrieval.messages[0].content).toContain('repeat this retrieval');
+  });
+
+  it('limits hopping between guards, not real progress, and keeps findings without replaying promises', async () => {
+    const recovery = createTurnRecovery();
+    recovery.progress('first read');
+    const draft = "I'll fix it now. Error: upload failed at app.js:52.";
+    for (const reason of ['DEFECT', 'NO_MUTATION', 'PLAN']) {
+      expect(recovery.reject(reason, 'Act', draft)).toBe(true);
+      const messages = await recovery.project();
+      expect(messages[0].content).not.toContain("I'll");
+      expect(messages[0].content.match(/app.js:52/g)).toHaveLength(1);
+      expect(JSON.parse(messages[1].content).retry).toBe(reason);
+    }
+    expect(recovery.progress('first read')).toBe(false);
+    expect(recovery.reject('BROWSER', 'Check', draft)).toBe(false);
+    recovery.progress('actual edit');
+    expect(recovery.reject('BROWSER', 'Check', draft)).toBe(true);
+    const long = 'Assertion failed at upload.js:52\n' + 'xyz'.repeat(1000);
+    recovery.reject('BROWSER', 'Check', long);
+    const messages = await recovery.project(async text => { expect(text).toBe(long); return 'draft-hash'; });
+    expect(messages[0].content).toContain('draft-hash');
+    expect(messages[0].content).toContain('Unverified');
+    expect(messages[0].content.length).toBeLessThan(1000);
+    expect(recovery.reject('BROWSER', 'Check', draft)).toBe(false);
+  });
+
+  it('retains deferred file constraints, failed checks and current verification targets', () => {
+    const report = coverageContext({ revision: 2, unresolved: ['pdf'], deferredByUser: ['ui'],
+      constraintViolations: [{ id: 'ui', reason: 'modified' }],
+      items: [{ id: 'pdf', verification: 'browser', missingFiles: ['a.pdf'] },
+        { id: 'ui', userDeferral: { files: ['style.css'], quote: 'Keep CSS unchanged' } }],
+      checks: [{ id: 'old', revision: 1, ok: true }, { id: 'new', revision: 2, ok: false, kind: 'browser' }] });
+    expect(report.pending).toMatchObject([{ id: 'pdf', verification: 'browser', missing: ['a.pdf'] }]);
+    expect(report.deferred[0].quote).toBe('Keep CSS unchanged');
+    expect(report.violations[0].id).toBe('ui');
+    expect(report.checks.map(check => check[0])).toEqual(['new']);
+  });
+});
 
 describe('background compaction thresholds', () => {
   it('starts at 80% with warm tool context and 90% when cold', () => {

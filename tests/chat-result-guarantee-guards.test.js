@@ -64,7 +64,7 @@ describe('chat.js result-guarantee guards', () => {
   it('forces a real mutation when the model says it will build/write an artifact but never mutates', () => {
     expect(chatSource).toContain('declaredWorkNudgeFired = true;');
     expect(chatSource).toContain('declared-work-without-mutation detected');
-    expect(chatSource).toContain('Words are not work');
+    expect(chatSource).toContain("retry('ARTIFACT', 'Write now using fauna_write_file");
     // Pin the tool_choice pin so we don't regress to a soft nudge. The
     // assignment sits directly under the one-shot flag, right above the
     // log line — assert on that co-location.
@@ -170,7 +170,7 @@ describe('chat.js result-guarantee guards', () => {
     const declaredWindow = chatSource.slice(Math.max(0, declaredIdx - 400), declaredIdx + 1200);
     expect(declaredWindow).toContain('declaredWorkNudgeFired = true;');
     expect(declaredWindow.indexOf('declaredWorkNudgeFired = true;'))
-      .toBeLessThan(declaredWindow.indexOf("allMessages.push({ role: 'user'"));
+      .toBeLessThan(declaredWindow.indexOf("retry('ARTIFACT'"));
   });
 
   // ── Follow-up fixes cut in v2.0.10 ─────────────────────────────────────

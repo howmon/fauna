@@ -20,10 +20,26 @@ const mesh = fixture.mesh = new Mesh({
     video.srcObject=stream; video.play().catch(error=>errors.push(error.message));
   }
 });
-socket.onmessage = async e => {
+// Another page can offer before this page has registered the new member.
+// Hold its signals in arrival order, including ICE that precedes SDP.
+let registered = new Set();
+const pending = [];
+const deliver = async message => {
+  try {await mesh.handleSignal(message);} catch(error){errors.push(error.message);}
+};
+socket.onmessage = e => {
   const message=JSON.parse(e.data);
-  if(message.ids){fixture.ids=message.ids;fixture.ready=true;}
-  else {try {await mesh.handleSignal(message);} catch(error){errors.push(error.message);}}
+  if(message.ids){
+    fixture.ids=message.ids;fixture.ready=true;
+    for(const peer of registered)if(!message.ids.includes(peer))registered.delete(peer);
+  } else if(registered.has(message.from)) void deliver(message);
+  else pending.push(message);
+};
+fixture.sync = async () => {
+  const ids=fixture.ids;
+  await Promise.all([mesh.sync(ids),mesh.sync(ids)]);
+  registered=new Set(ids);
+  for(const message of pending.splice(0))if(registered.has(message.from))void deliver(message);
 };
 fixture.makeStream = color => {
   const canvas=document.createElement('canvas');canvas.width=160;canvas.height=120;
@@ -108,10 +124,12 @@ export async function verifyPeerBrowser(file, { executablePath = browserPath() }
     };
     const amy = await open('amy');
     const bob = await open('bob');
-    await Promise.all([amy, bob].map(page => page.waitForFunction(() => fixture.ids.length === 2, null, { timeout: 4000 })));
-    const sync = pages => Promise.all(pages.map(page => page.evaluate(async () => {
-      await Promise.all([fixture.mesh.sync(fixture.ids), fixture.mesh.sync(fixture.ids)]);
-    })));
+    const sync = async pages => {
+      await Promise.all(pages.map(page => page.waitForFunction(
+        count => fixture.ids.length === count, pages.length, { timeout: 4000 },
+      )));
+      await Promise.all(pages.map(page => page.evaluate(() => fixture.sync())));
+    };
     const pixel = async (page, peer, channel) => {
       await page.waitForFunction(({ peer, channel }) => {
         const value = fixture.pixel(peer);
@@ -155,7 +173,6 @@ export async function verifyPeerBrowser(file, { executablePath = browserPath() }
     });
     await bob.evaluate(() => fixture.mesh.close());
     await bob.close();
-    await Promise.all([amy, charlie].map(page => page.waitForFunction(() => fixture.ids.length === 2, null, { timeout: 4000 })));
     await sync([amy, charlie]);
     await check('departed-peer-is-closed-and-removed', async () => {
       const states = await Promise.all([amy, charlie].map(page => page.evaluate(() => ({

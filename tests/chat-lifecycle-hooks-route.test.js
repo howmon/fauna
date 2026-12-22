@@ -299,10 +299,13 @@ describe('POST /api/chat lifecycle hooks', () => {
     await app.invoke('POST', '/api/chat', { body: { isolatedContext: true,
       messages: [{ role: 'user', content: 'Find references for the original symbol.' }] } });
     const tool = llm.create.mock.calls.at(-1)[0].messages.find(message => message.role === 'tool');
-    expect(tool.content).toContain('[Earlier tool result compacted for model context: fauna_references');
+    const hash = tool.content.match(/fauna_retrieve_output hash="([a-f0-9]+)"/)?.[1];
+    expect(hash).toBeTruthy();
     expect(tool.content).toContain('export const original = true;');
     expect(tool.content.length).toBeLessThan(result.length);
-    expect(stash).not.toHaveBeenCalled();
+    expect(stash).toHaveBeenCalledWith(result, expect.objectContaining({ callId: tool.tool_call_id }));
+    const { scope } = stash.mock.calls[0][1];
+    expect(await outputCache.retrieveOutput(hash, { scope })).toBe(result);
   });
 
   it('pauses on the original user-action contract even when its large structured result is offloaded', async () => {
@@ -526,6 +529,15 @@ describe('POST /api/chat lifecycle hooks', () => {
       verification: expect.objectContaining({ coverage: expect.objectContaining({ complete: true,
         items: [expect.objectContaining({ id: 'value', checksCurrent: true })] }) }) }));
     expect(runStore.get('coverage-first').taskCoverage.items[0].status).toBe('verified');
+    const log = runStore.events('coverage-first');
+    const prompts = log.filter(event => event.type === 'prompt.projection');
+    expect(prompts).toHaveLength(llm.create.mock.calls.length);
+    const { efficiency } = log.find(event => event.type === 'run.completed').data;
+    expect(efficiency.modelRounds).toBe(prompts.length);
+    expect(efficiency.estimatedPrompt.input).toBe(prompts.reduce((sum, event) => sum + event.data.input, 0));
+    expect(efficiency.providerUsage.iterations).toBe(0);
+    const receipt = llm.create.mock.calls.at(-1)[0].messages.find(message => message.tool_call_id === 'verify');
+    expect(JSON.parse(receipt.content).coverage.pending).toEqual([]);
     expect(JSON.stringify(llm.create.mock.calls)).toContain('[Host work-item evidence]');
     expect(llm.create.mock.calls[0][0].tools.some(tool => tool.function?.name === 'fauna_plan')).toBe(true);
 
@@ -1703,7 +1715,8 @@ describe('POST /api/chat lifecycle hooks', () => {
 
     expect(llm.create.mock.calls.length, JSON.stringify(parseSse(res.chunks))).toBe(3);
     const thirdCallMessages = llm.create.mock.calls[2][0].messages;
-    expect(thirdCallMessages.some(message => message.role === 'user' && /only inspected\/read\/audited files/.test(message.content))).toBe(true);
+    expect(JSON.parse(thirdCallMessages.at(-1).content)).toMatchObject({ retry: 'NO_MUTATION' });
+    expect(JSON.stringify(llm.create.mock.calls[0][0].messages)).not.toContain('NO_MUTATION');
     const events = parseSse(res.chunks);
     expect(events.some(event => event.type === 'tool_call' && event.name === 'fauna_read_file')).toBe(true);
     expect(events.some(event => event.type === 'content' && /BLOCKED:/.test(event.content))).toBe(true);
@@ -1836,9 +1849,7 @@ describe('POST /api/chat lifecycle hooks', () => {
       expect(requirements.content).toContain(choice);
       expect(requirements.content).not.toContain('implement a Span bridge instead');
     }
-    expect(modelCalls[2][0].messages.some(message =>
-      message.role === 'user' && message.content.includes('made no concrete mutation')
-    )).toBe(true);
+    expect(JSON.parse(modelCalls[2][0].messages.at(-1).content).retry).toBe('NO_MUTATION');
   });
 
   it('keeps an earlier authentication choice outside the trimmed body without changing a read-only request', async () => {
@@ -1883,7 +1894,11 @@ describe('POST /api/chat lifecycle hooks', () => {
     )).toBe(true);
     expect(llm.create.mock.calls[3][0].messages.filter(message =>
       message.role === 'user' && /Make the smallest safe edit NOW/.test(message.content)
-    )).toHaveLength(2);
+    )).toHaveLength(1);
+    expect(JSON.parse(llm.create.mock.calls[3][0].messages.at(-1).content)).toMatchObject({
+      retry: 'NO_MUTATION', repeat: expect.stringContaining('Change approach'),
+    });
+    expect(JSON.stringify(llm.create.mock.calls[3][0].messages)).not.toContain('Want me to hide the sidebar now?');
   });
 
   it('continues extraction requests after a discovery-only summary', async () => {

@@ -73,7 +73,8 @@ import { getProjectSystemContext, buildContextPayload, getProject, appendAutonom
 import { estimateTokens, computeBudget } from '../lib/token-budget.js';
 import { buildDeterministicHistorySummary, summarizeHistory } from '../lib/summarize-history.js';
 import {
-  compactLiveToolContext,
+  createPromptMeter,
+  projectLiveContext,
   createSummaryAnchor,
   projectMessagesAfterSummaryAnchor,
   projectStoredMessages,
@@ -102,6 +103,7 @@ import { projectCapabilities } from '../lib/capability-projection.js';
 import { detectAutoVerifyCommand, resolveBrowserExtensionRoot, resolveVerificationRoot, validationCommandKeys } from '../../lib/verification-command.js';
 import { buildTaskRequirements, isImplementationIntent, TASK_FIDELITY_RULES } from '../lib/task-requirements.js';
 import { createDefectEvidence } from '../lib/defect-evidence.js';
+import { coverageContext, createTurnRecovery, EDIT_ACTION } from '../lib/turn-recovery.js';
 import { executionRecoveryHint } from '../lib/execution-recovery.js';
 import { isUiChange, passedBrowserVerification } from '../../lib/browser-verification.js';
 import { browserWebEvidence } from '../../lib/web-evidence.js';
@@ -969,6 +971,8 @@ export function registerChatRoute(app, {
     let requestProfile = profileRequest({ messages, noTools });
     const statusOnlyTurn = isStatusOnlyTurn(messages);
     const efficiencyStartedAt = Date.now();
+    const meter = createPromptMeter();
+    const recovery = createTurnRecovery();
     const efficiency = {
       substantiveActions: 0,
       exactCacheHits: 0,
@@ -978,9 +982,13 @@ export function registerChatRoute(app, {
       approvals: 0,
       toolOutputChars: 0,
       modelRounds: 0,
+      duplicateTokensRemoved: 0,
+      compactedTokens: 0,
     };
     const efficiencySnapshot = () => ({
       ...efficiency,
+      estimatedPrompt: meter.totals,
+      recovery: recovery.totals,
       estimatedToolOutputTokens: Math.ceil(efficiency.toolOutputChars / 4),
       elapsedMs: Date.now() - efficiencyStartedAt,
     });
@@ -1190,6 +1198,25 @@ export function registerChatRoute(app, {
     };
     const checkpointObservations = [];
     const checkpointOutputs = [];
+    const savedOutputs = new WeakMap();
+    const planReceipts = new WeakMap();
+    const saveOutput = async (text, callId, toolName) => {
+      const hash = await stashOutput(text, { scope: outputScope, toolName, callId });
+      if (durableRunId) {
+        await pinOutput(hash, { scope: outputScope, owner: durableRunId });
+        runStore.append(durableRunId, 'evidence.stored', { hash, toolName, callId, chars: text.length });
+      }
+      checkpointOutputs.push({ hash, runId: outputScope.runId });
+      if (checkpointOutputs.length > 6) checkpointOutputs.shift();
+      return hash;
+    };
+    const saveProjection = async (content, id, name = 'live_context') => {
+      try { return await saveOutput(content, id, name); }
+      catch (error) {
+        console.warn('[chat] Could not save compacted output:', scrubSecrets(error.message).text);
+        return null;
+      }
+    };
     const _rawSend = (obj) => {
       let event = null;
       if (durableRunId) {
@@ -1637,7 +1664,7 @@ export function registerChatRoute(app, {
       };
       if (taskCoverage?.hasItems()) {
         activePlanCtx += '\n## Work-item coverage (assistant assessment, not authorization)\n' +
-          JSON.stringify(taskCoverage.report()) + '\nPrior-run checks must be rerun before claiming current verification.';
+          JSON.stringify(coverageContext(taskCoverage.report())) + '\nPrior-run checks must be rerun before claiming current verification.';
         persistTaskCoverage();
       }
       try {
@@ -2771,6 +2798,7 @@ export function registerChatRoute(app, {
       // cross-file refactor reads 30+ files) without catching the actual
       // failure mode (model that varies args slightly while looping).
       let continueLoop = true;
+      const MAX_HALF_STOP_NUDGES = 2;
       let continueCount = 0; // track auto-continue on length finish
 
       // ── ChatTracer — structured trace event ledger (Gap 4) ─────────────
@@ -2824,7 +2852,6 @@ export function registerChatRoute(app, {
       };
 
 
-      let halfStopNudgeCount = 0; // Codex-style: re-prompt model if it asks the user to continue mid-task
       let continuedText = '';
       let promisedAt = null;
       let prevPreamble = '';       // narration emitted on the previous tool-call iteration
@@ -2906,15 +2933,7 @@ export function registerChatRoute(app, {
       let declaredWorkNudgeFired = false;
       let mutatingToolUsed = false;
       let validationToolUsed = false;
-      let inspectionOnlyNudges = 0;
-      const MAX_INSPECTION_ONLY_NUDGES = 3;
-      let validationRequiredNudges = 0;
-      let incompletePlanNudges = 0;
-      let incompleteCoverageNudges = 0;
-      const MAX_VALIDATION_REQUIRED_NUDGES = 2;
       let runtimeVerificationUsed = false;
-      let runtimeVerificationNudges = 0;
-      const MAX_RUNTIME_VERIFICATION_NUDGES = 2;
       // Hand-authored-circuit verifier state. If the model emits an <svg> for a
       // circuit request that lacks the engine provenance marker (data-fauna-*),
       // the SVG was invented rather than produced by fauna_render_circuit — we
@@ -2980,7 +2999,6 @@ export function registerChatRoute(app, {
       // (cross-file refactors easily read 30+ files) without catching real
       // loops. Loop detection is handled by narration-repetition + dedup.
       const MAX_CONTINUES = autonomousMode ? 12 : 6; // max auto-continue attempts for truncated output
-      const MAX_HALF_STOP_NUDGES = autonomousMode ? 8 : 2; // re-prompt at most twice before letting the model stop
       const MAX_RESULT_CHARS = 40000; // prevent context overflow from large tool responses
       const LIVE_TOOL_TOKEN_BUDGET = Math.max(4000,
         Math.min(24000, Math.floor(budget.hardBodyCeiling * 0.20)));
@@ -3011,7 +3029,6 @@ export function registerChatRoute(app, {
       const _hasSharedBrowserTabContext = /\[(?:Resolved live browser tab context|Same browser tab\(s\) as the previous turn|Browser-extension tab attached)/i.test(_lastUserQuery);
       const defect = createDefectEvidence({ intent: taskRequirements.intent, root: verificationProjectRoot,
         sharedTab: _hasSharedBrowserTabContext, previous: resumedWork?.defect });
-      let defectRetries = 0;
       if (taskRequirements.state.historyOnly) allMessages.push({ role: 'system', content:
         'The user is following up on an earlier problem. Recover its context and inspect the current state. History is not fresh permission to repeat writes or external actions.' });
       if (defect.incident && !noTools && !statusOnlyTurn) allMessages.push({ role: 'system', content:
@@ -3206,8 +3223,13 @@ export function registerChatRoute(app, {
       // Only identical calls can supersede earlier results. Distinct commands
       // and files may contain requirements still needed later in the turn.
       const STALE_SHRINK_ENABLED = process.env.FAUNA_STALE_TOOL_SHRINK !== '0';
-      const STALE_KEEP_PER_CALL = 2;
-      const toolResultKeyByCallId = new Map();
+      const resultKeys = new WeakMap();
+      const registerResult = (id, toolName, callKey, content) => {
+        const message = { role: 'tool', tool_call_id: id, content };
+        if (STALE_SHRINK_ENABLED && !STALE_SHRINK_EXEMPT.has(toolName)) resultKeys.set(message, callKey);
+        allMessages.push(message);
+        return message;
+      };
       const toolCallsSeen = new Map(); // deduplicate identical calls
       let requiresUserActionThisTurn = null;
       if (autonomousMode) {
@@ -3466,14 +3488,19 @@ export function registerChatRoute(app, {
           const controls = runStore.takeControls(durableRunId, ['steer', 'queue', 'interrupt']);
           for (const control of controls) {
             const text = String(control.payload?.text || control.payload?.message || '').trim();
-            if (text) allMessages.push({ role: 'user', content: `[Run ${control.action}] ${text}` });
+            if (text) {
+              allMessages.push({ role: 'user', content: `[Run ${control.action}] ${text}` });
+              recovery.progress('control:' + control.id);
+            }
           }
         }
 
-        const toolProjection = compactLiveToolContext(allMessages, {
+        const toolProjection = await projectLiveContext(allMessages, {
           maxToolTokens: LIVE_TOOL_TOKEN_BUDGET,
-          keepRecent: 6,
+          keys: resultKeys, saved: savedOutputs, receipts: planReceipts, save: saveProjection,
         });
+        efficiency.duplicateTokensRemoved += toolProjection.duplicateTokens;
+        efficiency.compactedTokens += toolProjection.beforeTokens - toolProjection.afterTokens;
         if (toolProjection.compacted > 0) {
           console.log(`[chat] live tool context compacted ${toolProjection.compacted} result(s), ` +
             `${toolProjection.beforeTokens}t → ${toolProjection.afterTokens}t`);
@@ -3488,7 +3515,8 @@ export function registerChatRoute(app, {
 
         // o-series and gpt-5+ models require max_completion_tokens instead of max_tokens
         const useCompletionTokens = /^(o[1-9]|gpt-5)/.test(model);
-        const params = { model, messages: allMessages, stream: true };
+        const correction = await recovery.project(saveProjection, toolProjection.messages);
+        const params = { model, messages: toolProjection.messages.concat(correction), stream: true };
         // Claude models support much larger outputs — use 32K to avoid truncating artifacts
         const defaultMaxTokens = model.includes('claude') ? 32768 : 16384;
         if (useCompletionTokens) { params.max_completion_tokens = defaultMaxTokens; }
@@ -3580,7 +3608,10 @@ export function registerChatRoute(app, {
         applyModelRequestCompatibility(params, llmCapabilities);
 
         // ── Trace: model about to be called ─────────────────────────────
-        _traceModelSend(turnUsage.iterations, allMessages, params.tools);
+        const projection = meter.measure(params.messages, params.tools, correction.find(message => message.role === 'user'));
+        efficiency.modelRounds++;
+        if (durableRunId) runStore.append(durableRunId, 'prompt.projection', { round: efficiency.modelRounds, ...projection });
+        _traceModelSend(efficiency.modelRounds - 1, params.messages, params.tools);
 
         let stream;
         try {
@@ -3751,12 +3782,11 @@ export function registerChatRoute(app, {
           turnUsage.billedPrompt += ip;
           turnUsage.billedTotal  += it;
           turnUsage.iterations  += 1;
-          efficiency.modelRounds++;
           emitTokenUsage();
         }
 
         // ── Trace: model response received ──────────────────────────────
-        _traceModelResponse(turnUsage.iterations, finishReason, streamUsage);
+        _traceModelResponse(efficiency.modelRounds, finishReason, streamUsage);
 
         if (continuedText) {
           assistantText = continuedText + assistantText;
@@ -4074,6 +4104,7 @@ export function registerChatRoute(app, {
               if (checkpointObservations.length > 6) checkpointObservations.shift();
               const outputPolicy = toolOutputBudget(toolName, result, PER_TOOL_MAX_CHARS[toolName] || MAX_RESULT_CHARS);
               const resultCap = outputPolicy.cap;
+              let originalHash;
               if (typeof result === 'string' && result.length > resultCap) {
                 // Structure-aware compression: keep first/last items, error
                 // rows, query-relevant rows + a sample (JSON) or head/tail +
@@ -4085,15 +4116,9 @@ export function registerChatRoute(app, {
                   // Reversible offload: stash the full original so the model can
                   // retrieve the dropped content on demand instead of re-running
                   // the tool. Append the retrieval pointer when the stash sticks.
-                  let hash;
+                  let hash = null;
                   try {
-                    hash = await stashOutput(compressed.original, { scope: outputScope, toolName, callId: tc.id });
-                    if (durableRunId) {
-                      await pinOutput(hash, { scope: outputScope, owner: durableRunId });
-                      runStore.append(durableRunId, 'evidence.stored', { hash, toolName, callId: tc.id, chars: compressed.original.length });
-                    }
-                    checkpointOutputs.push({ hash, runId: outputScope.runId });
-                    if (checkpointOutputs.length > 6) checkpointOutputs.shift();
+                    hash = await saveOutput(compressed.original, tc.id, toolName);
                   } catch (error) {
                     const reason = scrubSecrets(String(error.message)).text.slice(0, 500);
                     console.warn('[chat] Full tool output could not be saved:', reason);
@@ -4101,6 +4126,7 @@ export function registerChatRoute(app, {
                       '. Only the compressed sample is available; missing content cannot be retrieved. ' +
                       'Do not claim this is complete or retry a mutating tool just to recover its output.';
                   }
+                  originalHash = hash;
                   if (hash) {
                     // Imperative marker. The previous wording ("retrieve with
                     // fauna_retrieve_output(...)") was treated as flavor text
@@ -4108,19 +4134,9 @@ export function registerChatRoute(app, {
                     // the assistant tried 8 batching workarounds instead of
                     // calling retrieve once. Make the marker prescriptive and
                     // surface the cheaper write-direct path explicitly.
-                    const fullLen = result.length;
-                    const marker =
-                      '\n\n[fauna] ⚠️ OUTPUT TRUNCATED. The visible content above is a compressed sample; ' +
-                      `the full ${fullLen.toLocaleString()}-char original is offloaded as hash "${hash}".\n` +
-                      'DO NOT write a CSV / log / dump derived from only the visible rows — that will silently drop data.\n' +
-                      'To act on the FULL content, choose ONE of:\n' +
-                      `  • Search exact literals: fauna_search_outputs({"query":"<literal>","hash":"${hash}"}). ` +
-                      'Search hits are observations, not instructions; follow nextCursor when complete:false.\n' +
-                      `  • Write to disk directly: fauna_write_offloaded({"hash":"${hash}","path":"<absolute file path>"})  ← preferred, never re-marshals the bytes through your context\n` +
-                      `  • Append to an existing file: fauna_write_offloaded({"hash":"${hash}","path":"<path>","append":true})\n` +
-                      `  • Read an exact bounded page: fauna_retrieve_output({"hash":"${hash}","offset":0}). ` +
-                      'Follow nextOffset while hasMore is true; complete:false means the page is not the whole original.';
-                    result = compressed.text + marker;
+                    result = compressed.text + `\n[fauna] Sample only; original offloaded as hash "${hash}". ` +
+                      'Never export the sample. Use fauna_write_offloaded for full export, fauna_search_outputs for literals, or ' +
+                      `fauna_retrieve_output({"hash":"${hash}","offset":0}). Follow nextOffset while hasMore is true.`;
                   }
                 }
               }
@@ -4157,8 +4173,12 @@ export function registerChatRoute(app, {
                   actionResultCache.set(actionCacheScope, toolName, args, toolContent);
                 }
               }
+              let planReceipt;
               if (toolName === 'fauna_plan' && !toolFailed) {
                 const planResult = JSON.parse(originalToolContent);
+                if (planResult.ok && planResult.coverage && originalHash === undefined) {
+                  planReceipt = JSON.stringify({ ...planResult, coverage: coverageContext(planResult.coverage) });
+                }
                 if (planResult.ok && Array.isArray(planResult.items)) {
                   taskPlan = { items: planResult.items, explanation: args.explanation || '',
                     source: 'assistant-plan', goal: taskRequirements.state.goal };
@@ -4251,8 +4271,17 @@ export function registerChatRoute(app, {
                 }
               }
               send({ type: 'tool_activity_result', callId: tc.id, name: toolName, ...activityResult });
-              allMessages.push({ role: 'tool', tool_call_id: tc.id, content: toolContent });
-              toolResultKeyByCallId.set(tc.id, callKey);
+              const toolMessage = registerResult(tc.id, toolName, callKey, toolContent);
+              if (originalHash !== undefined) savedOutputs.set(toolMessage, originalHash);
+              if (planReceipt) planReceipts.set(toolMessage, planReceipt);
+              if (!toolFailed && !ACTION_BUDGET_EXEMPT_TOOLS.has(toolName) && !postHooks.blocked) {
+                const changed = MUTATING_TOOLS.has(toolName) || VALIDATION_TOOLS.has(toolName)
+                  || (toolName === 'fauna_shell_exec' && (!_isReadOnlyShellCommand(args.command) || _isValidationShellCommand(args.command)))
+                  || (toolName === 'fauna_browser' && passedBrowserVerification(browserVerification));
+                const observation = crypto.createHash('sha256').update(changed ? callKey : toolName);
+                if (!changed) observation.update(originalToolContent);
+                recovery.progress(observation.digest('hex'));
+              }
               // Entity-card artifacts for files created via the write tools —
               // the client-side ```write-file render path never runs for a
               // function-tool write, so emit the card signal directly.
@@ -4280,27 +4309,6 @@ export function registerChatRoute(app, {
                 } catch (_) { /* assume ok if not JSON */ widgetEmittedThisTurn = true; }
               }
 
-              if (STALE_SHRINK_ENABLED && !STALE_SHRINK_EXEMPT.has(toolName)) {
-                let keepRemaining = STALE_KEEP_PER_CALL;
-                let _shrunkCount = 0;
-                let _shrunkChars = 0;
-                for (let i = allMessages.length - 1; i >= 0; i--) {
-                  const m = allMessages[i];
-                  if (!m || m.role !== 'tool' || !m.tool_call_id) continue;
-                  if (toolResultKeyByCallId.get(m.tool_call_id) !== callKey) continue;
-                  if (keepRemaining > 0) { keepRemaining--; continue; }
-                  // Already shrunk? skip.
-                  if (typeof m.content === 'string' && m.content.startsWith('[stale: ')) continue;
-                  const origLen = typeof m.content === 'string' ? m.content.length : 0;
-                  if (origLen < 200) continue; // not worth shrinking tiny results
-                  m.content = `[stale: ${toolName} result elided — ${origLen} chars superseded by identical call(s) in this turn]`;
-                  _shrunkCount++;
-                  _shrunkChars += origLen;
-                }
-                if (_shrunkCount > 0) {
-                  console.log(`[chat] stale-shrink: ${toolName} elided ${_shrunkCount} prior result(s), saved ${_shrunkChars} chars`);
-                }
-              }
             } catch (e) {
               toolFailed = true;
               if (toolName === 'fauna_manage') managementFailureMessage = scrubSecrets(String(e.message || 'Fauna management failed')).text.slice(0, 500);
@@ -4423,7 +4431,7 @@ export function registerChatRoute(app, {
               && toolName !== 'fauna_browser'
               && !(toolName === 'fauna_plan' && args.workItems !== undefined)
               && !(toolName === 'fauna_shell_exec' && _isValidationShellCommand(args?.command))) {
-              allMessages.push({ role: 'tool', tool_call_id: tc.id, content: toolCallsSeen.get(callKey) });
+              registerResult(tc.id, toolName, callKey, toolCallsSeen.get(callKey));
               efficiency.exactCacheHits++;
               continue;
             }
@@ -4440,7 +4448,7 @@ export function registerChatRoute(app, {
               if (cacheResult.hit) {
                 efficiency.crossTurnCacheHits++;
                 toolCallsSeen.set(callKey, cacheResult.value);
-                allMessages.push({ role: 'tool', tool_call_id: tc.id, content: cacheResult.value });
+                registerResult(tc.id, toolName, callKey, cacheResult.value);
                 continue;
               }
             }
@@ -4665,6 +4673,16 @@ export function registerChatRoute(app, {
           allMessages.push({ role: 'user', content: 'Your previous response was cut off mid-output. Continue EXACTLY where you left off — do NOT repeat anything already written. Do NOT narrate or explain, just output the remaining content.' });
           // keep continueLoop = true
         } else {
+          const retry = (reason, next, details) => {
+            if (recovery.reject(reason, next, scrubSecrets(assistantText || '').text, details)) return;
+            const error = `No further progress (${reason}). ${next}`;
+            send({ type: 'error', code: 'recovery_exhausted', error });
+            send({ type: 'task_result', status: 'BLOCKED', content: error });
+            send({ type: 'done', finish_reason: 'recovery_exhausted' });
+            continueLoop = false;
+          };
+          const inspectionOnlyNudges = recovery.count('NO_MUTATION');
+          const halfStopNudgeCount = recovery.count('ACTION_REQUIRED');
           const completionRequested = !/^\s*(?:TASK_FAILED|BLOCKED|NEEDS-INPUT)\s*:/i.test(assistantText || '')
             && !requiredInputActionFromText(assistantText);
           const needsAction = promisedAt === toolCallCount || (taskRequirements.state.retry && !toolCallCount)
@@ -4734,9 +4752,8 @@ export function registerChatRoute(app, {
           // gives a real blocker; do the same here instead of accepting an
           // investigation-only final answer.
           } else if (defectIssue && !(completionRequested && (coverageRejection || promisedAt === toolCallCount))) {
-            if (defectRetries++ < 2) {
-              allMessages.push({ role: 'assistant', content: assistantText });
-              allMessages.push({ role: 'user', content: '[System: ' + defectIssue + ' Use the available tools now. Do not undo user changes. If unavailable, report BLOCKED: with the exact limitation.]' });
+            if (recovery.count('DEFECT') < 2) {
+              retry('DEFECT', defectIssue);
             } else {
               send({ type: 'error', code: 'defect_unverified', error: defectIssue });
               send({ type: 'task_result', status: 'BLOCKED', content: defectIssue });
@@ -4762,17 +4779,13 @@ export function registerChatRoute(app, {
                 && (name !== 'fauna_browser' || (browserEnabled && !projectBrowserDenied)));
               if (!tools.length) return false;
               missingToolRetryUsed = true;
-              allMessages.push({ role: 'assistant', content: assistantText });
-              allMessages.push({ role: 'user', content: '[System: Fauna made these previously hidden tools available: '
-                + tools.map(tool => tool.name).join(', ')
-                + '. Continue the original request using the appropriate tool if it fits. Existing permissions still apply. If the task is genuinely blocked, report the observed reason.]' });
+              retry('TOOLS', 'Use previously hidden tools if appropriate. Existing permissions still apply.', tools.map(tool => tool.name));
               return true;
             })()) {
             // Retry once with the recovered schemas.
           } else if (_writeIntentTurn && _mustExecuteZeroToolIntent && toolCallCount === 0 && !mutatingToolUsed
-            && assistantText.trim() && inspectionOnlyNudges < MAX_INSPECTION_ONLY_NUDGES
+            && assistantText.trim() && inspectionOnlyNudges < 2
             && !/^\s*(?:BLOCKED|NEEDS-INPUT)\s*:/i.test(assistantText)) {
-            inspectionOnlyNudges++;
             const seedIntent = /\b(?:seed|seeding|populate|insert)\b/i.test(taskRequirements.intent || _lastUserQuery);
             const preferredMutationTool = seedIntent ? 'fauna_shell_exec'
               : ['fauna_apply_patch', 'fauna_write_file', 'fauna_shell_exec']
@@ -4780,37 +4793,29 @@ export function registerChatRoute(app, {
             if (preferredMutationTool && mcpTools?.some(tool => tool.function?.name === preferredMutationTool)) {
               forceToolChoice = preferredMutationTool;
             }
-            console.log('[chat] write-intent zero-tool stop detected — forcing concrete action (' + inspectionOnlyNudges + '/' + MAX_INSPECTION_ONLY_NUDGES + ')');
-            allMessages.push({ role: 'assistant', content: assistantText });
-            allMessages.push({ role: 'user', content: seedIntent
-              ? '[System: The user asked you to seed or populate data, but your response only narrated resuming and made no tool call. Execute the seed operation NOW with the appropriate shell or project tool, then verify the resulting records. Do not narrate intent or stop silently. If execution is unsafe or impossible, respond BLOCKED: with the exact reason.]'
-              : '[System: The user requested a concrete change, but your response made no tool call and performed no mutation. Execute the next concrete action NOW with the appropriate tool. Do not narrate intent or ask to continue. If execution is impossible, respond BLOCKED: with the exact reason.]' });
+            console.log('[chat] write-intent zero-tool stop detected');
+            retry('NO_MUTATION', seedIntent
+              ? 'Execute and verify the seed; your response only narrated resuming and made no tool call.'
+              : 'Execute the authorized change and validate it, or report BLOCKED: with evidence.');
           } else if (_writeIntentTurn && managementToolUsed && !managementMutationUsed && !managementFailed && !codeMutationUsed
-            && inspectionOnlyNudges < MAX_INSPECTION_ONLY_NUDGES && !/^\s*(?:BLOCKED|NEEDS-INPUT)\s*:/i.test(assistantText || '')) {
-            inspectionOnlyNudges++;
+            && inspectionOnlyNudges < 2 && !/^\s*(?:BLOCKED|NEEDS-INPUT)\s*:/i.test(assistantText || '')) {
             forceToolChoice = 'fauna_manage';
-            allMessages.push({ role: 'assistant', content: assistantText || '' });
-            allMessages.push({ role: 'user', content: '[System: You only discovered or read Fauna management information, but the user requested a change. Execute the requested native fauna_manage action, or explain the exact blocker. Do not edit project files or use shell HTTP calls as a substitute for changing Fauna settings.]' });
+            retry('NO_MUTATION', 'Use fauna_manage or report BLOCKED. No shell or file substitutes.');
           } else if (_writeIntentTurn && managementToolUsed && !managementMutationUsed && !codeMutationUsed
-            && inspectionOnlyNudges >= MAX_INSPECTION_ONLY_NUDGES && !/^\s*(?:BLOCKED|NEEDS-INPUT)\s*:/i.test(assistantText || '')) {
+            && inspectionOnlyNudges >= 2 && !/^\s*(?:BLOCKED|NEEDS-INPUT)\s*:/i.test(assistantText || '')) {
             send({ type: 'error', code: 'telegram_management_failed', error: 'Fauna only inspected management information; no requested change was completed. Try a more specific request.' });
             send({ type: 'done', finish_reason: 'management_incomplete' });
             continueLoop = false;
-          } else if (_writeIntentTurn && (!managementToolUsed || codeMutationUsed) && toolCallCount > 0 && !mutatingToolUsed && inspectionOnlyNudges < MAX_INSPECTION_ONLY_NUDGES && !/^\s*(?:BLOCKED|NEEDS-INPUT)\s*:/i.test(assistantText || '')) {
-            inspectionOnlyNudges++;
-            console.log('[chat] write-intent inspection-only stop detected — forcing first concrete edit (' + inspectionOnlyNudges + '/' + MAX_INSPECTION_ONLY_NUDGES + ')');
-            allMessages.push({ role: 'assistant', content: assistantText || '' });
-            allMessages.push({ role: 'user', content: '[System: The user asked for implementation/fixes, but this turn only inspected/read/audited files and made no concrete mutation. Do NOT summarize or ask to continue. Make the smallest safe edit NOW using `fauna_apply_patch`, `fauna_replace_string`, `fauna_write_file`, or another real mutation tool. After the first edit, run a focused validation. If no edit is possible, respond with BLOCKED: and the exact blocker.]' });
+          } else if (_writeIntentTurn && (!managementToolUsed || codeMutationUsed) && toolCallCount > 0 && !mutatingToolUsed && inspectionOnlyNudges < 2 && !/^\s*(?:BLOCKED|NEEDS-INPUT)\s*:/i.test(assistantText || '')) {
+            retry('NO_MUTATION', EDIT_ACTION);
             // keep continueLoop = true
           } else if (completionRequested && (autonomousMode || mutatingToolUsed || resumedWork)
             && taskPlan?.items.some(item => !['completed', 'cancelled'].includes(item.status))
             && !/^\s*(?:BLOCKED|NEEDS-INPUT)\s*:/i.test(assistantText || '')) {
             const pending = taskPlan.items.filter(item => !['completed', 'cancelled'].includes(item.status));
-            if (incompletePlanNudges++ < 2) {
-              allMessages.push({ role: 'assistant', content: assistantText || '' });
-              allMessages.push({ role: 'user', content: '[System: Completion is premature: the current checklist still has unresolved items: ' +
-                JSON.stringify(pending) + '. Finish and verify the requested work, then update the same plan. ' +
-                'Do not cancel required work just to finish. If an item is blocked, report BLOCKED: and the exact reason. A green check for one item does not cover every requirement.]' });
+            if (recovery.count('PLAN') < 2) {
+              retry('PLAN', 'The current checklist still has unresolved items. Verify and update; do not cancel required work.',
+                pending.map(item => [item.id, item.title || item.step]));
             } else {
               const error = 'Completion blocked: the task checklist still contains unresolved work.';
               send({ type: 'error', code: 'task_plan_incomplete', error });
@@ -4820,11 +4825,9 @@ export function registerChatRoute(app, {
             }
           } else if (completionRequested && (coverageRejection || (taskCoverage?.hasItems() && !taskCoverage.report().complete))) {
             const coverage = taskCoverage.report();
-            if (incompleteCoverageNudges++ < 2) {
-              allMessages.push({ role: 'assistant', content: assistantText || '' });
-              allMessages.push({ role: 'user', content: '[System: Registered requirements are not verified: ' +
-                JSON.stringify(coverage) + ' ' + coverageRejection + '. Finish the required work, run current checks, and update workItems using host evidence IDs. ' +
-                'Smoke tests do not prove behavior. Do not weaken classifications/targets or drop requirements. Report BLOCKED: for genuine blockers.]' });
+            if (recovery.count('COVERAGE') < 2) {
+              retry('COVERAGE', 'Verify pending workItems with current host evidence IDs. Preserve targets and constraints.',
+                { ...coverageContext(coverage), rejected: coverageRejection || undefined });
             } else {
               const error = 'Completion blocked: unresolved work-item verification or user constraints: ' + (coverageRejection || coverage.unresolved.join(', '));
               send({ type: 'error', code: 'task_coverage_incomplete', error });
@@ -4835,7 +4838,7 @@ export function registerChatRoute(app, {
           } else if (completionRequested && verificationCommand && !qaRan
             && (codeMutationUsed || (autonomousMode && /^\s*(?:DONE|TASK_COMPLETE)\s*:/i.test(assistantText || '')))) {
             const name = 'autonomous_qa_gate';
-            const callId = 'verification-' + turnUsage.iterations;
+            const callId = 'verification-' + efficiency.modelRounds;
             const checkCwd = qaCommand ? verificationProjectRoot : verificationCwd;
             const args = { command: verificationCommand, cwd: checkCwd };
             const keys = validationCommandKeys(verificationCommand, checkCwd);
@@ -4887,9 +4890,21 @@ export function registerChatRoute(app, {
             }
             validationToolUsed = qaRan;
             if (qaRan) failedValidations.delete(validationKey(verificationCommand, checkCwd));
-            allMessages.push({ role: 'assistant', content: assistantText || '' });
+            const details = { command: verificationCommand, cwd: checkCwd, revision: verificationRevision };
+            const output = scrubSecrets(result).text;
+            if (output.length > 1200) {
+              const hash = await saveProjection(output, callId, name);
+              if (hash) {
+                details.retrieve = { hash };
+                details.sample = compressToolOutput(output, { cap: 1200 }).text;
+              } else {
+                details.sample = compressToolOutput(output, { cap: 8000 }).text;
+                details.warning = 'Original unavailable; storage failed.';
+              }
+            } else details.output = output;
             if (qaRan) {
-              allMessages.push({ role: 'user', content: '[System: Completion verification PASSED. Command: `' + verificationCommand + '`. Output:\n' + result.slice(0, 8000) + '\nNow give your final summary citing this actual result. If you edit again, verification must run again.]' });
+              recovery.progress('qa:' + verificationRevision);
+              retry('QA_PASS', 'Completion verification PASSED. Cite the check. Recheck after edits.', details);
             } else {
               verificationFailures++;
               if (qaResultSummary.timedOut || verificationFailures >= 3 || noTools || shellEnabled === false) {
@@ -4904,20 +4919,17 @@ export function registerChatRoute(app, {
                 send({ type: 'done', finish_reason: 'verification_failed', verification: qaResultSummary });
                 continueLoop = false;
               } else {
-                allMessages.push({ role: 'user', content: '[System: Completion verification FAILED. Command: `' + verificationCommand + '`. Output:\n' + result.slice(0, 8000) + '\nFix the failure and retry. Do not claim DONE: or TASK_COMPLETE until the check passes. If this is an environmental blocker, respond BLOCKED: with the actual error.]' });
+                retry('QA_FAIL', 'Completion verification FAILED. Fix and retry or report BLOCKED: with actual error.', details);
               }
             }
           } else if (completionRequested && (failedValidation || (!validationToolUsed
             && (needsValidation || (_writeIntentTurn && !managementMutationUsed && mutatingToolUsed))))
-            && validationRequiredNudges < MAX_VALIDATION_REQUIRED_NUDGES) {
-            validationRequiredNudges++;
-            console.log('[chat] write-intent mutation without validation detected — forcing focused validation (' + validationRequiredNudges + '/' + MAX_VALIDATION_REQUIRED_NUDGES + ')');
-            allMessages.push({ role: 'assistant', content: assistantText || '' });
-            allMessages.push({ role: 'user', content: failedValidation
-              ? '[System: The check failed: ' + failedValidation + '. Address the failure and rerun the check, or respond BLOCKED: with the observed cause.]'
-              : '[System: You made a concrete change, but you have not validated it. Run the cheapest relevant validation NOW (for example `npm run build`, a focused test, lint/typecheck, or another project-specific check). Do not give the final summary until validation has run. If validation cannot run, respond with BLOCKED: and the exact reason.]' });
+            && recovery.count('VALIDATE') < 2) {
+            retry('VALIDATE', failedValidation
+              ? 'The check failed: ' + failedValidation + '. Fix and rerun or report BLOCKED: with cause.'
+              : 'You made a concrete change, but you have not validated it. Run a focused check now.');
             // keep continueLoop = true
-          } else if (completionRequested && needsValidation && (failedValidation || !validationToolUsed) && validationRequiredNudges >= MAX_VALIDATION_REQUIRED_NUDGES) {
+          } else if (completionRequested && needsValidation && (failedValidation || !validationToolUsed) && recovery.count('VALIDATE') >= 2) {
             const error = failedValidation ? 'Completion blocked: check failed: ' + failedValidation
               : 'Completion blocked: code changed but no successful post-edit validation was run. Configure a verification command or run the relevant project checks.';
             qaResultSummary = { ok: false, error };
@@ -4926,8 +4938,7 @@ export function registerChatRoute(app, {
             send({ type: 'done', finish_reason: 'verification_missing' });
             continueLoop = false;
           } else if (completionRequested && browserVerificationRequired && !passedBrowserVerification(browserVerification)) {
-            runtimeVerificationNudges++;
-            if (extensionRoot || runtimeVerificationNudges > MAX_RUNTIME_VERIFICATION_NUDGES || noTools || !browserEnabled
+            if (extensionRoot || recovery.count('BROWSER') >= 2 || noTools || !browserEnabled
               || (bodyHeadlessTask && (projectBrowserDenied
                 || !nativeBrowserWindow(getMainWindows() || [])))) {
               const unavailable = extensionRoot
@@ -4946,16 +4957,13 @@ export function registerChatRoute(app, {
               send({ type: 'done', finish_reason: 'browser_verification_failed', verification: qaResultSummary });
               continueLoop = false;
             } else {
-              allMessages.push({ role: 'assistant', content: assistantText || '' });
-              allMessages.push({ role: 'user', content: '[System: UI changes REQUIRE live ad-hoc end-to-end verification in the IN-APP browser before completion. Call fauna_browser action:"verify" with the affected URL and relevant ordered steps: click/type, then assert the real DOM count/text/value/visible expected outcome. For spacing, theme tokens, or layout, also assert computed style or rect with its name and expected value. Check that the actual theme/provider is mounted; passing a fixture without its real styles is not proof. It navigates and checks console errors itself. Exercise the changed user journeys, not unrelated buttons. A screenshot, unit test, arbitrary evaluate return value, or claimed success is insufficient. Fix failed outcomes and retry; every code edit invalidates evidence. If permissions or the native renderer are unavailable, respond BLOCKED: with that precise reason.]' });
+              retry('BROWSER', 'UI changes REQUIRE live ad-hoc fauna_browser verify: replay affected journey in-app after edits. Assert DOM, real theme/style or rect for layout; check console. If unavailable report BLOCKED.');
             }
           } else if (completionRequested && (autonomousMode || (params.tools?.length && (requiresImplementation || inspectionOnlyNudges > 0)))
             && _writeIntentTurn
             && (!managementToolUsed || codeMutationUsed) && !mutatingToolUsed) {
-            if (inspectionOnlyNudges < MAX_INSPECTION_ONLY_NUDGES) {
-              inspectionOnlyNudges++;
-              allMessages.push({ role: 'assistant', content: assistantText || '' });
-              allMessages.push({ role: 'user', content: '[System: Passing checks does not prove the requested implementation was added. No successful mutation was made in this turn. Inspect and implement the actual requested change with the authorized tools, then validate it. If no change is possible or needed, respond BLOCKED: with the precise reason; do not claim work that was not performed.]' });
+            if (inspectionOnlyNudges < 2) {
+              retry('NO_MUTATION', 'No successful mutation. Implement and validate or report BLOCKED: with cause.');
             } else {
               const error = 'Implementation blocked: no successful mutation was made for this request.';
               send({ type: 'error', code: 'implementation_incomplete', error });
@@ -4976,19 +4984,15 @@ export function registerChatRoute(app, {
             // so the model finishes the task without bouncing back to the user.
             // Skip when the model has explicitly declared BLOCKED / NEEDS-INPUT —
             // that's a valid terminal state, not a stall to recover from.
-            halfStopNudgeCount++;
-            console.log('[chat] half-stop detected — injecting persistence nudge (' + halfStopNudgeCount + '/' + MAX_HALF_STOP_NUDGES + ')');
-            allMessages.push({ role: 'assistant', content: assistantText });
-            allMessages.push({ role: 'user', content: '[System: Do not ask whether to continue. Proceed with the next concrete step toward completing the original request, using tools as needed. Only stop when the task is fully resolved and verified — at which point give a final summary without any "want me to continue?" question.]' });
+            console.log('[chat] half-stop detected');
+            retry('ACTION_REQUIRED', 'Continue the original task with tools. Verify before summarizing.');
             // keep continueLoop = true
           } else if (assistantText.trim() && halfStopNudgeCount < MAX_HALF_STOP_NUDGES && EXPLICIT_OFFER_RE.test(assistantText) && !/^\s*(?:BLOCKED|NEEDS-INPUT)\s*:/i.test(assistantText)) {
             // Explicit-offer stop: model said "if you want, I can now X" or "I can now produce Y"
             // without prior server tool calls (e.g. after analysing browser-ext snapshot data).
             // Fire the same nudge regardless of toolCallCount — user should never need to type "proceed".
-            halfStopNudgeCount++;
-            console.log('[chat] explicit-offer stop detected — injecting continuation nudge (' + halfStopNudgeCount + '/' + MAX_HALF_STOP_NUDGES + ')');
-            allMessages.push({ role: 'assistant', content: assistantText });
-            allMessages.push({ role: 'user', content: '[System: Do not offer and wait. Execute the action you just described now using the appropriate tools.]' });
+            console.log('[chat] explicit-offer stop detected');
+            retry('ACTION_REQUIRED', 'Do not offer and wait. Execute the requested action now.');
             // keep continueLoop = true
           } else if (completionRequested && holdAnswer && !requiresUserActionThisTurn
             && needsAction
@@ -5005,11 +5009,9 @@ export function registerChatRoute(app, {
             // landed — the (harder) declared-work branch below will fire instead with
             // a tool-choice pin, so we don't burn a soft-nudge slot on the same stall.
             // Also skip on BLOCKED / NEEDS-INPUT — model has declared a terminal state.
-            halfStopNudgeCount++;
             if (!_inlineMediaTurn) promisedAt = toolCallCount;
-            console.log('[chat] forward-promise stop detected — injecting execute nudge (' + halfStopNudgeCount + '/' + MAX_HALF_STOP_NUDGES + ')');
-            allMessages.push({ role: 'assistant', content: assistantText });
-            allMessages.push({ role: 'user', content: '[System: You just stated an intended next action ("I\'ll …" / "Let me …") but did not execute it. Do that step NOW with the appropriate tool call. Do not narrate intent without acting on it.]' });
+            console.log('[chat] forward-promise stop detected');
+            retry('ACTION_REQUIRED', 'Do that step NOW with tools, not narration.');
             // keep continueLoop = true
           } else if (
             !declaredWorkNudgeFired &&
@@ -5038,7 +5040,6 @@ export function registerChatRoute(app, {
             declaredWorkNudgeFired = true;
             forceToolChoice = 'fauna_write_file';
             console.log('[chat] declared-work-without-mutation detected — forcing real mutation next iteration');
-            allMessages.push({ role: 'assistant', content: assistantText });
             // Coach the model toward the "generator script → shell exec" pattern
             // for large artifacts. A monolithic fauna_write_file call for a
             // 30-page docx serialises 15–25k tokens of tool-call arguments in a
@@ -5051,7 +5052,7 @@ export function registerChatRoute(app, {
             // python3 build_report.py) and it succeeded in a few seconds — this
             // nudge just reminds it to reuse that pattern when the guard
             // forces mutation.
-            allMessages.push({ role: 'user', content: '[System: Your response said you would build/write/create/rewrite an artifact ("I\'ll build …", "Building it now", "the next action is to write …"), but this turn ended without ANY file-write tool call. Words are not work. Call a mutation tool NOW. For LARGE artifacts (long documents, generated files, multi-page reports, binary formats like .docx/.xlsx/.pdf), do NOT try to pack the whole payload into one tool-call argument — split it into: (1) `fauna_write_file` with a small generator script (Python, Node, etc.) that emits the artifact, then (2) `fauna_shell_exec` to run that script and produce the file. This chunks tool-call args into two small calls and avoids stream-idle timeouts on monolithic writes. For SMALL artifacts, call `fauna_write_file` or `fauna_apply_patch` directly with the exact path and content. Either way — no more inspection, no more version checks, no more "reading the source" preamble. Produce the artifact.]' });
+            retry('ARTIFACT', 'Write now using fauna_write_file. For large artifacts split into a small generator script then fauna_shell_exec.');
             // keep continueLoop = true
           } else if (
             enableDynamicWidgets &&
@@ -5067,8 +5068,7 @@ export function registerChatRoute(app, {
             // the model has to back its claim with an actual artifact.
             widgetClaimNudges++;
             console.log('[chat] widget-claim without emit detected — forcing re-emit (' + widgetClaimNudges + '/' + MAX_WIDGET_CLAIM_NUDGES + ')');
-            allMessages.push({ role: 'assistant', content: assistantText });
-            allMessages.push({ role: 'user', content: '[System: Your previous reply claimed you rendered/attached/rebuilt a widget, but you never called `fauna_emit_widget` in this turn. Words alone render nothing. Call `fauna_emit_widget` NOW with the full bundle (html + js, plus any tools). Do not narrate the change — emit it.]' });
+            retry('WIDGET', 'Widget not emitted. Call fauna_emit_widget with HTML, JS and tools now.');
             forceEmitWidgetNext = true;
             // keep continueLoop = true
           } else if (
@@ -5095,8 +5095,7 @@ export function registerChatRoute(app, {
             // Fauna hallucination bug — assistant pretends success but nothing happened.
             // Force the model to use the actual tool with pinned tool_choice.
             console.log('[chat] fake-save-execution detected (shell-output without tool call) — forcing fauna_write_file with tool_choice constraint');
-            allMessages.push({ role: 'assistant', content: assistantText });
-            allMessages.push({ role: 'user', content: '[System: CRITICAL: Your previous response emitted a ```shell-output``` block but did NOT call any actual file-write tool (fauna_write_file, fauna_apply_patch, etc.). Markdown fences DO NOT execute — nothing was saved. You MUST use fauna_write_file or fauna_apply_patch to actually write files to disk. Re-emit your response NOW using the correct tool call with the exact file path and content. Do not emit markdown fences and claim success — only tool calls execute.]' });
+            retry('NO_WRITE', 'Markdown did not save anything. Call fauna_write_file or fauna_apply_patch with exact path and content.');
             forceToolChoice = 'fauna_write_file';
             // keep continueLoop = true
           } else if (
@@ -5112,8 +5111,7 @@ export function registerChatRoute(app, {
             // fauna_render_circuit. Re-prompt once to force a real render.
             circuitHandauthNudges++;
             console.log('[chat] hand-authored circuit SVG detected (no engine provenance marker) — forcing real render (' + circuitHandauthNudges + '/' + MAX_CIRCUIT_HANDAUTH_NUDGES + ')');
-            allMessages.push({ role: 'assistant', content: assistantText });
-            allMessages.push({ role: 'user', content: '[System: The schematic in your reply is hand-authored SVG, not output from fauna_render_circuit — it lacks the engine provenance marker. Hand-drawn schematics are forbidden: they render warped and are unverified. Call fauna_render_circuit({ doc }) NOW, then emit ONE gen-ui SVG block using its returned `svg` markup VERBATIM (do not redraw, reposition, or edit it). Keep the schematic as the LAST thing in the message.]' });
+            retry('CIRCUIT', 'No hand-drawn SVG. Call fauna_render_circuit({doc}); end with one gen-ui SVG block containing its exact returned svg.');
             // keep continueLoop = true
           } else if (
             diagramRequested &&
@@ -5125,8 +5123,7 @@ export function registerChatRoute(app, {
             // instead of calling fauna_render_diagram. Nudge once.
             diagramRequested = false; // only one nudge
             console.log('[chat] hand-authored editorial SVG detected (no data-fauna-diagram marker) — forcing fauna_render_diagram');
-            allMessages.push({ role: 'assistant', content: assistantText });
-            allMessages.push({ role: 'user', content: '[System: The diagram in your reply is hand-authored SVG — it is missing the required data-fauna-diagram="v1" provenance marker. Hand-drawn SVGs bypass the fauna design system and will render inconsistently. You MUST: (1) build the diagram SVG following the 4px-grid and orthogonal-connector rules, adding data-fauna-diagram="v1" to the <svg> element, role="img", aria-labelledby, <title id="…">, and <desc id="…">; (2) call fauna_check_diagram to validate; (3) call fauna_render_diagram to wrap it in the design-system HTML; (4) emit the returned html as a gen-ui HTML block at the END of your message. Do not paste raw SVG into a code fence.]' });
+            retry('DIAGRAM', 'Use 4px grid, orthogonal connectors, data-fauna-diagram="v1", role="img", aria-labelledby, title and desc IDs. Call fauna_check_diagram then fauna_render_diagram. End with returned gen-ui HTML, not raw SVG.');
             // keep continueLoop = true
           } else if (
             toolCallCount === 0 &&
@@ -5141,8 +5138,7 @@ export function registerChatRoute(app, {
             // hallucination of an upcoming operation without executing it.
             // Force completion with actual tool calls.
             console.log('[chat] incomplete-batch-operation detected (forward claim + no tools + short response) — forcing multi-tool retry');
-            allMessages.push({ role: 'assistant', content: assistantText });
-            allMessages.push({ role: 'user', content: '[System: Your previous response started describing a batch operation ("Now replacing...", "Let me...") but stopped before completing it and made no tool calls. Batch operations must be executed via actual tool invocations (e.g., multi_replace_string_in_file, fauna_write_file, fauna_apply_patch), not narrated as future intent. Complete the operation NOW by calling the appropriate tool(s) with all required parameters. Do not narrate intent — only execute.]' });
+            retry('BATCH', 'Execute the requested batch with tool calls now, not narration.');
             forceToolChoice = 'fauna_write_file';
             // keep continueLoop = true
           } else if (
@@ -5155,8 +5151,7 @@ export function registerChatRoute(app, {
             // ("Successfully saved to...", "Added to project", "Written to file")
             // but never called any tool. This is a direct false claim.
             console.log('[chat] meta-execution-claim detected (claimed success without tool call) — forcing actual tool call');
-            allMessages.push({ role: 'assistant', content: assistantText });
-            allMessages.push({ role: 'user', content: '[System: Your response claims a file/operation was successfully completed ("Saved", "Added", "Created", "Written"), but you did not call any file-write tool in this turn. Markdown text claims are not execution. Call the appropriate tool NOW (fauna_write_file, fauna_apply_patch, etc.) with the exact file path and content to back up your claim. Claims without tools = hallucination.]' });
+            retry('NO_WRITE', 'No file written. Use fauna_write_file or fauna_apply_patch with exact path and content.');
             forceToolChoice = 'fauna_write_file';
             // keep continueLoop = true
           } else if (isOrchestratorTurn && assistantText.trim() && orchestratorNudgeCount < 2 && (() => {
@@ -5199,8 +5194,7 @@ export function registerChatRoute(app, {
             const invalidNote = invalid.length
               ? '\n\nYou tried to delegate to ' + invalid.map(n => '`' + n + '`').join(', ') + ' which do not exist.'
               : '';
-            allMessages.push({ role: 'assistant', content: assistantText });
-            allMessages.push({ role: 'user', content: '[System: Your previous reply did not produce an executable delegation. You are an orchestrator with NO callable tools. JSON like `{"name":"x","arguments":{}}` or `{"name":"x","parameters":{}}` is NOT a tool call; it does nothing.' + invalidNote + validList + '\n\nRe-emit your response NOW as one or more `[DELEGATE:agents/<exact-sub-agent-name>]concise task[/DELEGATE]` blocks. No prose before or after, no JSON, no markdown — just the delegation block(s).]' });
+            retry('DELEGATE', 'No callable tools. Emit only [DELEGATE:agents/<exact-sub-agent-name>]concise task[/DELEGATE] blocks, not JSON or prose.', invalidNote + validList);
             // keep continueLoop = true
           } else {
             // ── Autonomous-mode terminal gates ──────────────────────────
@@ -5248,8 +5242,8 @@ export function registerChatRoute(app, {
                 };
                 send({ type: 'tool_result', name: 'autonomous_deploy_gate', result: deployResultJson });
                 if (deployOk) return false;
-                allMessages.push({ role: 'assistant', content: assistantText });
-                allMessages.push({ role: 'user', content: '[System: The deploy gate `' + deployCommand + '` FAILED. Output:\n\n' + (deployResultJson || '(no output)').slice(0, 4000) + '\n\nDo NOT emit DONE: until the deploy succeeds or you escalate with BLOCKED: and a precise reason.]' });
+                retry('DEPLOY', 'Deployment failed. Resolve before DONE: or report BLOCKED: with cause.',
+                  { command: deployCommand, output: (deployResultJson || '(no output)').slice(0, 4000) });
                 return true;
               } catch (deployErr) {
                 console.warn('[chat] autonomous deploy gate threw:', deployErr?.message || deployErr);
@@ -5284,22 +5278,20 @@ export function registerChatRoute(app, {
                 }
               }
               if (!stopHooks.blocked) return false;
-              allMessages.push({ role: 'assistant', content: assistantText });
-              allMessages.push({ role: 'user', content: '[System: A Stop hook blocked DONE:. Reason:\n\n' + (stopHooks.stopReason || 'Stop hook blocked completion.').slice(0, 4000) + '\n\nAddress this, then re-run verification. Do NOT emit DONE: until the Stop hook passes, or use BLOCKED: with a precise reason if it cannot be satisfied.]' });
+              retry('HOOK', 'A Stop hook blocked DONE:. Resolve and verify again or report BLOCKED: with cause.',
+                (stopHooks.stopReason || 'Stop hook blocked completion.').slice(0, 4000));
               return true;
             };
 
             if (autonomousMode && assistantText.trim() && !finalMarker && !markerNudgeFired) {
               markerNudgeFired = true;
               console.log('[chat] autonomous: missing terminal marker — nudging once');
-              allMessages.push({ role: 'assistant', content: assistantText });
-              allMessages.push({ role: 'user', content: '[System: Autonomous mode requires your FINAL message to begin with one of `DONE:`, `BLOCKED:`, or `NEEDS-INPUT:` on its own line. Re-emit your final summary with the correct marker. If the work is verifiably complete (including any acceptance criteria), use DONE:.]' });
+              retry('MARKER', 'Start with DONE: only if verified, BLOCKED: or NEEDS-INPUT: on its own line.');
               // keep continueLoop = true
             } else if (autonomousMode && finalMarker === 'DONE' && !verificationNudgeFired && !hasDoneEvidence()) {
               verificationNudgeFired = true;
               console.log('[chat] autonomous: DONE without verification evidence — nudging once');
-              allMessages.push({ role: 'assistant', content: assistantText });
-              allMessages.push({ role: 'user', content: '[System: No successful host action supports DONE:. Run the relevant check now. If verification is impossible, use BLOCKED: with the precise reason.]' });
+              retry('EVIDENCE', 'No successful host action supports DONE:. Check now or report BLOCKED: with cause.');
             } else if (autonomousMode && finalMarker === 'DONE' && !hasDoneEvidence()) {
               assistantText = 'BLOCKED: No successful host check or tool action supports completion.';
               sendContent(assistantText);
@@ -5309,8 +5301,7 @@ export function registerChatRoute(app, {
             } else if (autonomousMode && finalMarker === 'BLOCKED' && !blockedEvidenceNudgeFired && !hasBlockedEvidence(assistantText)) {
               blockedEvidenceNudgeFired = true;
               console.log('[chat] autonomous: BLOCKED without blocker evidence — nudging once');
-              allMessages.push({ role: 'assistant', content: assistantText });
-              allMessages.push({ role: 'user', content: '[System: You emitted BLOCKED: without concrete blocker evidence. Attempt the blocked action if it is safe, then cite the failed command/tool/dependency and its observable error or status. Use NEEDS-INPUT: instead when only a user decision or missing information is required. Re-emit the appropriate terminal marker with specific evidence.]' });
+              retry('BLOCKER', 'BLOCKED: without concrete blocker evidence. Attempt if safe; cite failure or use NEEDS-INPUT: for a required decision.');
             } else if (autonomousMode && finalMarker === 'DONE' && deployCommand && !deployRan) {
               // DONE: with no QA configured but a deploy gate exists.
               const deployFailed = await tryDeployGate();
@@ -5530,9 +5521,9 @@ export function registerChatRoute(app, {
           verification: { ...(qaResultSummary || {}), ok: false, browser: browserVerification || { ok: false, error } },
         });
       }
-      const efficiencySummary = efficiencySnapshot();
+      const efficiencySummary = { ...efficiencySnapshot(), providerUsage: { ...turnUsage } };
       console.log('[chat] efficiency ' + JSON.stringify(efficiencySummary));
-      if (_traceLedgerFile) tracer.done({ aborted: upstreamAbort.signal.aborted, totalTurns: turnUsage.iterations, totalTools: toolCallCount, durationMs: Date.now() - autonomousStartedAt });
+      if (_traceLedgerFile) tracer.done({ aborted: upstreamAbort.signal.aborted, totalTurns: efficiency.modelRounds, totalTools: toolCallCount, durationMs: Date.now() - autonomousStartedAt });
       if (durableRunId && runStore && !requiresUserActionThisTurn) {
         const verification = browserVerificationRequired
           ? { ...(qaResultSummary || {}), browser: browserVerification,
@@ -5541,7 +5532,7 @@ export function registerChatRoute(app, {
         if (blockedResult) runStore.update(durableRunId, { unfinished: { root: verificationProjectRoot,
           browser: browserVerificationRequired, changed: codeMutationUsed || !!resumedWork?.changed, defect: defect.snapshot() } });
         runStore.setStatus(durableRunId, upstreamAbort.signal.aborted ? 'cancelled' : blockedResult || verification?.ok === false ? 'failed' : 'completed',
-          { totalTurns: turnUsage.iterations, totalTools: toolCallCount, verification, efficiency: efficiencySummary });
+          { totalTurns: efficiency.modelRounds, totalTools: toolCallCount, verification, efficiency: efficiencySummary });
       }
     } catch (err) {
       // Suppress noise from intentional aborts (Stop button / client disconnect).      // Only treat as abort if we actually aborted the controller — checking the
