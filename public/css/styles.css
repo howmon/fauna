@@ -1396,7 +1396,13 @@ body.is-resizing webview { pointer-events: none !important; }
 .msg-name { font-weight: 600; }
 .msg-time { color: var(--fau-text-muted); font-size: 10.5px; }
 .msg-actions { margin-left: auto; display: flex; gap: 4px; opacity: 0; transition: opacity .12s; }
-.msg:hover .msg-actions { opacity: 1; }
+.msg:hover .msg-actions, .msg:focus-within .msg-actions { opacity: 1; }
+.msg.user:is(:hover, :focus-within) .msg-header {
+  position: sticky; top: 0; z-index: 1;
+  background: var(--fau-surface);
+}
+.msg.user .msg-actions { flex-shrink: 0; transition: none; }
+.msg.user .msg-action-btn { color: var(--fau-text); font-size: 12px; }
 .msg-action-btn {
   background: var(--fau-surface2); border: 1px solid var(--fau-border); color: var(--fau-text-dim);
   padding: 2px 7px; border-radius: 4px; font-size: 10.5px; cursor: pointer; font-family: var(--font);

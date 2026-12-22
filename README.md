@@ -54,7 +54,7 @@ Long-response disclosures use an explicit keyboard-accessible button and preserv
 
 **Multi-agent** — Parallel `@a + @b [parallel] msg`, sequential `@a + @b msg`, or orchestrator `[DELEGATE:name]` blocks.
 
-Hover over your message and select **Retry** next to **Copy** to send it again with its attachments. Earlier replies and your current draft stay intact.
+Hover over your message to see **Copy** and **Retry** above it, even partway through a long message. **Retry** sends the message again with its attachments. Earlier replies and your current draft stay intact.
 
 **Sandbox** — Declared file paths only (`.ssh`/`.aws` always blocked). Shell command filtering. Custom tools run in isolated VM with 300s timeout, 5MB cap, 5 concurrent slots.
 

@@ -95,6 +95,40 @@ describe('conversation viewport lifecycle', () => {
   });
   afterAll(async () => { if (browser) await browser.close(); });
 
+  it.each(['chromium', ...(process.platform === 'darwin' ? ['electron'] : [])])(
+    'keeps Copy and Retry in reach when hovering midway through a long user message (%s)', async engine => {
+    const application = engine === 'electron' ? await _electron.launch({
+      args: [path.join(process.cwd(), 'tests/fixtures/conversation-viewport-electron.cjs')],
+    }) : null;
+    const { page, errors } = await fixture({ count: 2, existingPage: application ? await application.firstWindow() : undefined });
+    try {
+      await page.addScriptTag({ content: ui.slice(ui.indexOf('function copyMsg('), ui.indexOf('function regenMsg(')) });
+      await page.evaluate(() => {
+        Object.defineProperty(navigator, 'clipboard', { value: { writeText: async text => { window.copied = text; } } });
+        window.showToast = () => {};
+        const row = document.querySelector('.msg.user');
+        row.querySelector('.msg-body').innerText = 'A long prompt\n'.repeat(100) + 'Last line';
+      });
+      await settle(page);
+      const row = page.locator('.msg.user').first();
+      await row.evaluate(el => el.scrollIntoView({ block: 'center' }));
+      await settle(page);
+      await row.locator('.msg-body').hover();
+      await page.waitForFunction(() => getComputedStyle(document.querySelector('.msg.user .msg-actions')).opacity === '1');
+      const visibleActions = await row.evaluate(el => [...el.querySelectorAll('.msg-action-btn')].filter(button => {
+        const rect = button.getBoundingClientRect();
+        return document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2) === button;
+      }).map(button => button.textContent));
+      expect(visibleActions).toEqual(['Copy', 'Retry']);
+      await row.getByRole('button', { name: 'Copy', exact: true }).click();
+      expect(await page.evaluate(() => window.copied)).toBe('A long prompt\n'.repeat(100) + 'Last line');
+      expect(errors).toEqual([]);
+    } finally {
+      if (application) await application.close();
+      else await page.close();
+    }
+  });
+
   it('retries an earlier user message with its own attachments without replacing history or the draft', async () => {
     const { page, errors } = await fixture({ count: 4 });
     try {
