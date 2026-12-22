@@ -170,6 +170,23 @@ describe('POST /api/chat lifecycle hooks', () => {
 
   const summaryOnly = '```reasoning-summary\n- Resume the interrupted tenant upload verification\n```';
 
+  it('applies steering received during the last model response exactly once before completing', async () => {
+    const runStore = createRunStore({ configDir: workspaceRoot });
+    registerChatRoute(app, { ...makeDeps(workspaceRoot), runStore });
+    llm.supportsTools = true;
+    llm.create.mockImplementationOnce(() => {
+      runStore.enqueueControl('live-chat', 'steer', { text: 'Focus on totals', clientId: 'queued-1' });
+      return mockStopStream('Outdated answer');
+    }).mockResolvedValueOnce(mockStopStream('Updated totals'));
+    const events = parseSse((await app.invoke('POST', '/api/chat', { body: {
+      conversationId: 'chat', runId: 'live-chat', messages: [{ role: 'user', content: 'Describe the report' }],
+    } })).chunks);
+    expect(llm.create).toHaveBeenCalledTimes(2);
+    expect(llm.create.mock.calls[1][0].messages.filter(m => m.content === '[Run steer] Focus on totals')).toHaveLength(1);
+    expect(events.filter(e => e.type === 'steer_applied').map(e => e.clientId)).toEqual(['queued-1']);
+    expect(events.filter(e => e.type === 'content').map(e => e.content)).toEqual(['Updated totals']);
+  });
+
   it('resumes the paused checklist after session approval even when the first reply is only a summary', async () => {
     llm.supportsTools = true;
     const runStore = createRunStore({ configDir: workspaceRoot });

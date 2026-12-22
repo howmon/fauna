@@ -186,6 +186,73 @@ describe('conversation viewport lifecycle', () => {
     }
   });
 
+  it.each(['chromium', ...(process.platform === 'darwin' ? ['electron'] : [])])(
+    'queues Enter during a long run and steers without starting a second stream (%s)', async engine => {
+    const application = engine === 'electron' ? await _electron.launch({
+      args: [path.join(process.cwd(), 'tests/fixtures/conversation-viewport-electron.cjs')],
+    }) : null;
+    const { page, errors } = await fixture({ count: 2, existingPage: application ? await application.firstWindow() : undefined });
+    try {
+      const chat = read('public/js/chat.js');
+      await page.addScriptTag({ content: `
+        ${ui.slice(ui.indexOf('function _hasActiveConversationWork('), ui.indexOf('function setBusy('))}
+        ${chat.slice(0, chat.indexOf('async function gatherSystemContext('))}
+        ${chat.slice(chat.indexOf('async function sendMessage('), chat.indexOf('async function runMultiChipComposition('))}
+        document.body.insertAdjacentHTML('beforeend', '<div id="message-queue"></div><textarea id="msg-input"></textarea>');
+        var input = document.getElementById('msg-input'), sent = [];
+        ${ui.slice(ui.indexOf("input.addEventListener('keydown', e => {"), ui.indexOf('function handlePromptHistory('))}
+        function saveConversations() {}
+        function bumpConvToTop() {}
+        function resizeTextarea() {}
+        function clearAttachments() { state.pendingAttachments = []; }
+        function showToast() {}
+        async function gatherSystemContext() { return ''; }
+        function streamResponse(conv) {
+          sent.push([conv.id, conv.messages.at(-1)._displayText]);
+          return new Promise(resolve => window.finish = resolve);
+        }
+        window.fetch = async (url, options) => {
+          window.control = { url, ...JSON.parse(options.body) };
+          return { ok: true };
+        };
+        Object.assign(getConv('one'), { _streaming: true, _streamingStart: Date.now()-120000, _activeRunId: 'run-a' });
+        state.pendingAttachments = [];
+      ` });
+      const input = page.locator('#msg-input');
+      for (const text of ['Next task', 'Use totals', 'Last task']) {
+        await input.fill(text);
+        await input.press('Enter');
+      }
+      expect(await input.inputValue()).toBe('');
+      expect(await page.locator('#message-queue > div').count()).toBe(3);
+      await page.locator('#message-queue > div').nth(1).getByText('Steer').click();
+      expect(errors).toEqual([]);
+      expect(await page.evaluate(() => window.control)).toMatchObject({
+        url: '/api/agent-runs/run-a/controls', action: 'steer', payload: { text: 'Use totals' },
+      });
+      await page.evaluate(() => {
+        const conv = getConv('one');
+        applyMessageSteer(conv, control.payload);
+        applyMessageSteer(conv, control.payload);
+        loadConversation('two');
+        conv._streaming = false;
+        scheduleMessageQueue(conv);
+      });
+      await input.fill('Unsent draft B');
+      await page.waitForFunction(() => sent.length === 1, null, { timeout: 3000 });
+      expect(await page.evaluate(() => sent)).toEqual([['one', 'Next task']]);
+      await page.evaluate(() => finish());
+      await page.waitForFunction(() => sent.length === 2, null, { timeout: 3000 });
+      expect(await page.evaluate(() => sent)).toEqual([['one', 'Next task'], ['one', 'Last task']]);
+      expect(await page.evaluate(() => getConv('one').messages.filter(m => m.content === 'Use totals').length)).toBe(1);
+      expect(await input.inputValue()).toBe('Unsent draft B');
+      expect(errors).toEqual([]);
+    } finally {
+      if (application) await application.close();
+      else await page.close();
+    }
+  });
+
   it('retries an earlier user message with its own attachments without replacing history or the draft', async () => {
     const { page, errors } = await fixture({ count: 4 });
     try {

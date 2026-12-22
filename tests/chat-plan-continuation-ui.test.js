@@ -55,7 +55,7 @@ describe('chat plan continuation UI contract', () => {
     const bar = fs.readFileSync(path.join(process.cwd(), 'public/js/file-edits-bar.js'), 'utf8');
     const plan = { items: [{ title: 'Verify tenant filters' }] };
     const conv = { messages: [{ role: 'assistant', plan, turnId: 'old' }] };
-    const ctx = vm.createContext({ conv, updateTodoBar: vi.fn(), clearTodoBar: vi.fn(), getUncompletedTodos: () => ['Verify tenant filters'] });
+    const ctx = vm.createContext({ conv, state: { currentId: conv.id }, updateTodoBar: vi.fn(), clearTodoBar: vi.fn(), getUncompletedTodos: () => ['Verify tenant filters'] });
     vm.runInContext(bar.slice(bar.indexOf('function restoreTodoBar'), bar.indexOf('window.restoreTodoBar =')), ctx);
     for (const intent of ['continue', 'execute']) {
       conv.messages.push({ role: 'user', turnIntent: intent, turnId: intent });

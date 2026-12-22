@@ -1235,8 +1235,10 @@ export function registerChatRoute(app, {
     let unsubscribeRunControls = () => {};
     let activeModelIterator = null;
     let interruptRequested = false;
+    let steerPending = false;
     if (durableRunId) {
       unsubscribeRunControls = runStore.subscribe(durableRunId, event => {
+        if (event.type === 'run.control.queued' && event.data?.control?.action === 'steer') steerPending = true;
         if (event.type === 'run.control.queued' && event.data?.control?.action === 'cancel') {
           try { upstreamAbort.abort(); } catch (_) {}
         }
@@ -3503,11 +3505,15 @@ export function registerChatRoute(app, {
         if (upstreamAbort.signal.aborted) break;
         if (durableRunId && runStore) {
           const controls = runStore.takeControls(durableRunId, ['steer', 'queue', 'interrupt']);
+          steerPending = false;
           for (const control of controls) {
             const text = String(control.payload?.text || control.payload?.message || '').trim();
             if (text) {
               allMessages.push({ role: 'user', content: `[Run ${control.action}] ${text}` });
               recovery.progress('control:' + control.id);
+              if (control.action === 'steer' && control.payload.clientId) {
+                send({ type: 'steer_applied', clientId: control.payload.clientId });
+              }
             }
           }
         }
@@ -3780,6 +3786,12 @@ export function registerChatRoute(app, {
         }
         activeModelIterator = null;
 
+        // A steer can arrive during the last model response, with no tool round to follow.
+        if (steerPending && !interruptRequested && !toolsLockedForFinalResponse && !requiresUserActionThisTurn
+          && finishReason === 'stop' && !pendingCalls.length) {
+          continuedText = '';
+          continue;
+        }
         if (interruptRequested) {
           if (assistantText.trim()) allMessages.push({ role: 'assistant', content: assistantText });
           const interrupts = runStore.takeControls(durableRunId, ['interrupt']);

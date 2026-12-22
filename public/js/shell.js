@@ -1039,8 +1039,10 @@ function _shellWidgetBelongsToActiveConversation(widget) {
   return !widget.dataset.convId || widget.dataset.convId === activeConvId;
 }
 
-function hasActiveShellWorkForCurrentConversation() {
-  var activeWidgets = Array.from(document.querySelectorAll('.shell-exec-block')).filter(_shellWidgetBelongsToActiveConversation);
+function hasActiveShellWorkForCurrentConversation(convId) {
+  var activeWidgets = Array.from(document.querySelectorAll('.shell-exec-block')).filter(function(widget) {
+    return convId ? widget.dataset.convId === convId : _shellWidgetBelongsToActiveConversation(widget);
+  });
   if (!activeWidgets.length) return false;
   var hasRunning = activeWidgets.some(function(widget) {
     // Dev servers run in the background — they never count as blocking work
@@ -1055,8 +1057,10 @@ function hasActiveShellWorkForCurrentConversation() {
   return false;
 }
 
-function hasPendingShellVerificationForCurrentConversation() {
-  var activeWidgets = Array.from(document.querySelectorAll('.shell-exec-block')).filter(_shellWidgetBelongsToActiveConversation);
+function hasPendingShellVerificationForCurrentConversation(convId) {
+  var activeWidgets = Array.from(document.querySelectorAll('.shell-exec-block')).filter(function(widget) {
+    return convId ? widget.dataset.convId === convId : _shellWidgetBelongsToActiveConversation(widget);
+  });
   if (!activeWidgets.length) return false;
   return activeWidgets.some(function(widget) {
     // If a result has been recorded, the widget is done — the `autoRun="true"`

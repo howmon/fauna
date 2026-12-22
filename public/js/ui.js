@@ -1511,7 +1511,7 @@ var _busyClearTimer = null;
 
 function _hasActiveConversationWork() {
   var activeConv = getConv(state.currentId);
-  var hasStream = !!(activeConv && activeConv._streaming);
+  var hasStream = !!(activeConv && (activeConv._streaming || activeConv._sending || activeConv._refreshingRemoteRun));
   var hasShellWork = typeof hasActiveShellWorkForCurrentConversation === 'function' && hasActiveShellWorkForCurrentConversation();
   var hasPendingShellVerification = typeof hasPendingShellVerificationForCurrentConversation === 'function' && hasPendingShellVerificationForCurrentConversation();
   var hasDelegation = activeConv && typeof activeConv._delegStop === 'function';
@@ -1554,6 +1554,7 @@ function setBusy(busy) {
 }
 
 function _applyBusyState(busy) {
+  if (typeof renderMessageQueue === 'function') renderMessageQueue(getConv(state.currentId));
   if (!busy && _hasActiveConversationWork()) busy = true;
   var sendBtn = document.getElementById('send-btn');
   if (sendBtn) {
@@ -1660,7 +1661,7 @@ function copyMsg(btn) {
 
 function regenMsg(btn) {
   var conv = getConv(state.currentId);
-  if (!conv || conv._streaming) return;
+  if (!conv || _hasActiveConversationWork()) return;
   // Remove last AI message
   var lastAI = conv.messages.findLastIndex ? conv.messages.findLastIndex(m => m.role === 'assistant') : -1;
   if (lastAI < 0) {
@@ -2676,7 +2677,11 @@ function openImageAttach() {
 }
 
 input.addEventListener('keydown', e => {
-  if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); _promptHistIdx = -1; _promptHistDraft = ''; sendMessage(); return; }
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+    e.preventDefault();
+    if (e.repeat) return;
+    _promptHistIdx = -1; _promptHistDraft = ''; sendMessage(); return;
+  }
 
   // Arrow-up/down prompt history cycling (only when cursor is at start/end)
   if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {

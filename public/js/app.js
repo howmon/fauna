@@ -145,6 +145,7 @@ function _applyRemoteConversationRun(msg) {
   if (conv._streaming && !conv._remoteRun) return;
   var running = msg.run.status === 'running';
   conv._remoteRun = running ? msg.run : null;
+  conv._refreshingRemoteRun = !running;
   conv._streaming = running;
   conv._streamingStart = running ? Date.now() : null;
   conv._activeRunId = running ? msg.run.runId : null;
@@ -161,12 +162,22 @@ function _applyRemoteConversationRun(msg) {
       if (_remoteRunRevisions.get(msg.id) !== msg.revision) return;
       if (conv._streaming && !conv._remoteRun) return;
       Object.assign(conv, conversation);
+      if (typeof scheduleMessageQueue === 'function') scheduleMessageQueue(conv);
       if (state.currentId === msg.id) {
         purgeConvDom(msg.id);
         loadConversation(msg.id, { preserveAppPage: true });
         if (msg.run.error && typeof showToast === 'function') showToast(msg.run.error);
       }
-    }).catch(function(error) { console.warn('[conversations] remote run refresh failed:', error.message); });
+    }).catch(function(error) {
+      console.warn('[conversations] remote run refresh failed:', error.message);
+      if (conv._messageQueue?.length && _remoteRunRevisions.get(msg.id) === msg.revision) {
+        conv._queuePaused = true;
+        renderMessageQueue(conv);
+        showToast('Could not refresh the conversation. Queue paused.');
+      }
+    }).finally(function() {
+      if (_remoteRunRevisions.get(msg.id) === msg.revision) conv._refreshingRemoteRun = false;
+    });
   }
 }
 

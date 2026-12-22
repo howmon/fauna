@@ -169,11 +169,11 @@ async function _buildLiveBrowserAttachmentContext(attachments, opts) {
 // Short confirmations — user is approving a plan the AI just described
 var CONFIRM_PATTERNS = /^(yes|proceed|do it|go ahead|execute|run it|ok|okay|sure|do this|confirm|apply|start|make it so|go|yep|yup|do that|please do|please proceed|sounds good|let'?s? do it)[\.\!\?]?$/i;
 
-async function gatherSystemContext(text) {
+async function gatherSystemContext(text, owner) {
   var ctx = [];
   var home    = sysCtx.home    || '~';
   var desktop = sysCtx.desktop || (home + '/Desktop');
-  var conv    = state.currentId ? getConv(state.currentId) : null;
+  var conv    = owner || (state.currentId ? getConv(state.currentId) : null);
 
   // If user is confirming a plan, inject a command-forcing instruction.
   // BUT: if the prior assistant message already contains runnable shell/bash
@@ -771,7 +771,7 @@ async function sendDirectMessage(content, opts) {
     dbg('auto-feed paused — conversation is waiting for user action', 'info');
     return;
   }
-  if (conv._streaming) return;
+  if (conv._streaming || conv._preparingDraft !== undefined) return;
   if (!opts.fromAutoFeed && !opts.isBrowserFeed) conv._autoFeedDepth = 0;
   if (!opts.fromAutoFeed && !opts.isBrowserFeed) conv._depthLimitNotified = false;
 
@@ -832,6 +832,142 @@ async function sendMessage(opts) {
   if (!state.currentId) newConversation();
   var conv = getConv(state.currentId);
   if (!conv) return;
+  var input = document.getElementById('msg-input');
+  if (_hasActiveConversationWork() || (conv._messageQueue?.length && !conv._waitingForUserAction && !conv._queuePaused)) {
+    if (opts.retry || opts.fromAutoFeed) return showToast('Wait for the current response to finish.');
+    var text = input.value.trim();
+    var attachments = state.pendingAttachments.slice();
+    if (!text && !attachments.length) return;
+    if (attachments.some(att => att.type === 'image' && !att.base64)) return showToast('Reattach the missing image before queuing.');
+    if (conv._preparingDraft === input.value) return;
+    var queue = conv._messageQueue ||= [];
+    if (!queue.length) conv._queuePaused = false;
+    queue.push({ text, attachments, execution: captureExecution(conv, attachments) });
+    input.value = '';
+    clearAttachments({ preservePersistent: true, sent: attachments });
+    resizeTextarea(input);
+    if (typeof aiAutocompleteClear === 'function') aiAutocompleteClear();
+    renderMessageQueue(conv);
+    scheduleMessageQueue(conv);
+    return;
+  }
+  return dispatchConversationMessage(conv, opts);
+}
+
+function renderMessageQueue(conv) {
+  var host = document.getElementById('message-queue');
+  if (!host || (conv && conv.id !== state.currentId)) return;
+  var queue = conv?._messageQueue || [];
+  host.replaceChildren();
+  host.hidden = !queue.length;
+  queue.forEach(function(item, index) {
+    var row = document.createElement('div');
+    var label = document.createElement('span');
+    var status = item.steering ? 'Steering' : conv._queuePaused ? 'Paused' : 'Queued';
+    label.textContent = status + ' · ' + [item.text, ...item.attachments.map(a => a.name)].filter(Boolean).join(' · ');
+    label.title = label.textContent;
+    row.appendChild(label);
+    function action(name, onClick) {
+      var button = document.createElement('button');
+      button.type = 'button';
+      button.textContent = name;
+      button.onclick = onClick;
+      row.appendChild(button);
+    }
+    if (!item.steering && !item.dispatching) {
+      if (conv._queuePaused && index === 0) action('Resume queue', function() {
+        conv._queuePaused = false;
+        renderMessageQueue(conv);
+        scheduleMessageQueue(conv);
+      });
+      if (conv._streaming && conv._activeRunId && !conv._remoteRun && !conv._waitingForUserAction && !item.attachments.length) {
+        action('Steer', function() { steerQueuedMessage(conv, item); });
+      }
+      action('Remove', function() {
+        conv._messageQueue = queue.filter(entry => entry !== item);
+        renderMessageQueue(conv);
+      });
+    }
+    host.appendChild(row);
+  });
+}
+
+async function steerQueuedMessage(conv, item) {
+  var runId = conv._activeRunId;
+  if (!runId || !conv._streaming || item.steering || !conv._messageQueue?.includes(item)) return;
+  item.steering = runId + '-' + crypto.getRandomValues(new Uint32Array(3)).join('-');
+  renderMessageQueue(conv);
+  try {
+    var response = await fetch('/api/agent-runs/' + encodeURIComponent(runId) + '/controls', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'steer', payload: { text: item.text, clientId: item.steering } })
+    });
+    if (!response.ok) throw new Error('HTTP ' + response.status);
+  } catch (error) {
+    if (!conv._messageQueue?.includes(item)) return;
+    delete item.steering;
+    showToast('Could not steer the run. Message remains queued. ' + error.message);
+    renderMessageQueue(conv);
+  }
+}
+
+function applyMessageSteer(conv, event) {
+  var item = conv._messageQueue?.find(entry => entry.steering && entry.steering === event.clientId);
+  if (!item) return;
+  conv._messageQueue = conv._messageQueue.filter(entry => entry !== item);
+  conv.messages.push({ role: 'user', content: item.text, timestamp: Date.now(), turnId: conv._activeTurnId });
+  saveConversations();
+  renderMessageQueue(conv);
+  if (state.currentId === conv.id) {
+    appendMessageDOM('user', item.text, [], true);
+    showToast('Steering message applied.');
+  }
+}
+
+function scheduleMessageQueue(conv) {
+  if (!conv._messageQueue?.length || conv._queuePaused || conv._waitingForUserAction) return;
+  clearTimeout(conv._queueTimer);
+  // Let deferred tool feedback and plan continuations resume before the next user turn.
+  conv._queueTimer = setTimeout(function() {
+    var item = conv._messageQueue?.[0];
+    if (!item || getConv(conv.id) !== conv || conv._queuePaused || conv._waitingForUserAction) return;
+    if (conv._sending || conv._streaming || conv._delegStop || conv._remoteRun || conv._refreshingRemoteRun) return;
+    if ((typeof hasActiveShellWorkForCurrentConversation === 'function' && hasActiveShellWorkForCurrentConversation(conv.id))
+        || (typeof hasPendingShellVerificationForCurrentConversation === 'function' && hasPendingShellVerificationForCurrentConversation(conv.id))) {
+      scheduleMessageQueue(conv);
+      return;
+    }
+    if (item.execution.projectId !== (conv.projectId || null)) {
+      conv._queuePaused = true;
+      renderMessageQueue(conv);
+      return showToast('Project changed. Remove the queued message and send it in the intended project.');
+    }
+    item.dispatching = true;
+    renderMessageQueue(conv);
+    dispatchConversationMessage(conv, { queued: item }).catch(function(error) {
+      console.error('[chat] queued send failed:', error);
+      showToast('Queued message failed: ' + error.message);
+    });
+  }, 700);
+}
+
+async function dispatchConversationMessage(conv, opts) {
+  conv._sending = true;
+  try {
+    await sendConversationMessage(conv, opts);
+  } finally {
+    delete conv._sending;
+    delete conv._preparingDraft;
+    if (opts.queued && conv._messageQueue?.includes(opts.queued)) {
+      delete opts.queued.dispatching;
+      conv._queuePaused = true;
+      renderMessageQueue(conv);
+    }
+    scheduleMessageQueue(conv);
+  }
+}
+
+async function sendConversationMessage(conv, opts) {
   if (!opts.fromAutoFeed) conv._autoFeedDepth = 0; // user-initiated → reset chain
   if (!opts.fromAutoFeed) conv._depthLimitNotified = false;
   if (!opts.fromAutoFeed) conv._chainMode = false; // user msg → not a chain continuation
@@ -839,21 +975,10 @@ async function sendMessage(opts) {
     delete conv._writeRepairMode;
     delete conv._suppressShellAutoRunOnce;
   } // new user turn clears prior execution gates
-  if (conv._streaming) {
-    // Safety: if streaming flag is stale (>90s), force reset
-    if (!conv._remoteRun && Date.now() - (conv._streamingStart || 0) > 90000) {
-      dbg('⚠ streaming flag stale — force reset', 'warn');
-      conv._streaming = false;
-      conv._autoFeedDepth = 0;
-      setBusy(false);
-    } else {
-      dbg('⛔ sendMessage blocked — already streaming', 'warn');
-      return;
-    }
-  }
   var input = document.getElementById('msg-input');
-  var retry = opts.retry;
+  var retry = opts.retry || opts.queued;
   var originalDraft = input.value;
+  conv._preparingDraft = retry ? null : originalDraft;
   var text = retry ? retry.text : input.value.trim();
   var attachments = (retry ? retry.attachments : state.pendingAttachments).slice();
   if (attachments.some(att => att.type === 'image' && !att.base64)) {
@@ -861,7 +986,7 @@ async function sendMessage(opts) {
     return;
   }
   if (!text && !attachments.length) { dbg('sendMessage: empty input', 'warn'); return; }
-  if (!opts.fromAutoFeed) {
+  if (!opts.fromAutoFeed && !opts.queued) {
     var pendingUserAction = conv._waitingForUserAction;
     if (pendingUserAction && pendingUserAction.pauseId && conv.lastRunId) {
       fetch('/api/agent-runs/' + encodeURIComponent(conv.lastRunId) + '/pauses/' + encodeURIComponent(pendingUserAction.pauseId) + '/resolve', {
@@ -944,7 +1069,7 @@ async function sendMessage(opts) {
   }
 
   // Build user message content (text + file/url attachments + auto-gathered system context)
-  var execution = captureExecution(conv, attachments);
+  var execution = opts.queued?.execution || captureExecution(conv, attachments);
   var content = text;
   var pendingImages = [];
   if (attachments.length) {
@@ -991,18 +1116,19 @@ async function sendMessage(opts) {
   // Resolve browser tab references to live context at send-time (keeps visible message compact)
   var liveBrowserCtx = await _buildLiveBrowserAttachmentContext(attachments, { conv: conv });
   if (liveBrowserCtx) content += liveBrowserCtx;
-  if (state.currentId !== conv.id) return showToast('Conversation changed. Your message was not sent.');
+  if (!opts.queued && state.currentId !== conv.id) return showToast('Conversation changed. Your message was not sent.');
 
   // Inject live system context when the message is about system tasks
-  var sysContext = await gatherSystemContext(text);
-  if (state.currentId !== conv.id || conv._streaming || execution.projectId !== (conv.projectId || null)) {
+  var sysContext = await gatherSystemContext(text, conv);
+  if (opts.queued && conv._queuePaused) return;
+  if ((!opts.queued && state.currentId !== conv.id) || getConv(conv.id) !== conv || conv._streaming || execution.projectId !== (conv.projectId || null)) {
     showToast('Conversation changed. Your message was not sent.');
     return;
   }
   var apiContent = sysContext ? content + sysContext : content;
 
   // Inject uncompleted todos so the AI can continue where it left off
-  if (turnIntent === 'continue' && typeof getUncompletedTodos === 'function') {
+  if (turnIntent === 'continue' && state.currentId === conv.id && typeof getUncompletedTodos === 'function') {
     var _pendingTodos = getUncompletedTodos();
     if (_pendingTodos.length) {
       apiContent += '\n\n[Remaining todos from the active plan:\n' +
@@ -1051,22 +1177,28 @@ async function sendMessage(opts) {
     delete conv._pendingModelPolicy;
   }
   userMsg.turnId = 'turn-' + Date.now() + '-' + Math.random().toString(36).slice(2, 9);
-  if (turnIntent !== 'continue' && turnIntent !== 'status' && typeof clearTodoBar === 'function') clearTodoBar();
+  if (state.currentId === conv.id && turnIntent !== 'continue' && turnIntent !== 'status' && typeof clearTodoBar === 'function') clearTodoBar();
   conv._activeTurnId = userMsg.turnId;
   conv.messages.push(userMsg);
+  if (opts.queued) {
+    conv._messageQueue.shift();
+    renderMessageQueue(conv);
+  }
 
   bumpConvToTop(conv.id);
   saveConversations();
-  appendMessageDOM('user', displayContent, userMsg.attachments, true);
-  showMessages();
+  if (state.currentId === conv.id) {
+    appendMessageDOM('user', displayContent, userMsg.attachments, true);
+    showMessages();
+  }
   if (!retry) {
     clearAttachments({ preservePersistent: true, sent: attachments });
     if (input.value === originalDraft) input.value = '';
     if (typeof aiAutocompleteClear === 'function') aiAutocompleteClear();
     resizeTextarea(input);
   }
-  forceScrollBottom();
-
+  delete conv._preparingDraft;
+  if (state.currentId === conv.id) forceScrollBottom();
   await streamResponse(conv, execution);
 }
 
@@ -1366,6 +1498,7 @@ async function runMultiChipComposition(agentNames, userMessage, conv, attachment
 async function streamResponse(conv, execution) {
   var convId = conv.id;
   if (getConv(convId) !== conv) return dbg('Skipped stream for removed conversation', 'warn');
+  if (conv._streaming) return dbg('Skipped duplicate stream for conversation ' + convId, 'warn');
   execution = execution || captureExecution(conv, []);
   conv._execution = execution;
   var agent = execution.agent;
@@ -2189,7 +2322,9 @@ async function streamResponse(conv, execution) {
           if (evt.type === 'run_started' && evt.runId) {
             conv._activeRunId = evt.runId;
             conv.lastRunId = evt.runId;
+            renderMessageQueue(conv);
           }
+          if (evt.type === 'steer_applied') applyMessageSteer(conv, evt);
 
           // Close any open shell-output fence before non-output events
           if (evt.type !== 'tool_output' && buffer.includes('```shell-output\n')) {
@@ -2596,6 +2731,7 @@ async function streamResponse(conv, execution) {
               var envelope = missedEvents[recoveryIndex];
               lastRunEventId = Math.max(lastRunEventId, Number(envelope.id) || 0);
               var recoveredEvent = envelope.data || {};
+              if (recoveredEvent.type === 'steer_applied') applyMessageSteer(conv, recoveredEvent);
               if (recoveredEvent.type === 'content') buffer += recoveredEvent.content || '';
               if (recoveredEvent.type === 'task_result') _taskOutcome = { status: recoveredEvent.status, checkStatus: recoveredEvent.checkStatus };
               if (recoveredEvent.type === 'error') buffer += (buffer ? '\n\n' : '') + (recoveredEvent.code === 'verification_failed' ? '> **Check incomplete:** ' : 'Error: ') + (recoveredEvent.error || 'Run failed');
@@ -2981,6 +3117,11 @@ async function streamResponse(conv, execution) {
     if (!conv._streaming) delete msgEl.dataset.streamingLive;
     if (typeof trackConversationMessageDOM === 'function') trackConversationMessageDOM(convId, aiMsg, msgEl);
     if (typeof releaseInactiveConversationDoms === 'function') releaseInactiveConversationDoms();
+    if (ownsRun()) {
+      conv._messageQueue?.forEach(item => { delete item.steering; });
+      renderMessageQueue(conv);
+      scheduleMessageQueue(conv);
+    }
   }
 }
 
@@ -3145,6 +3286,11 @@ function showContextSummary(convId) {
 function stopGeneration() {
   var conv = getConv(state.currentId);
   if (!conv) return;
+  if (conv._messageQueue?.length) {
+    conv._queuePaused = true;
+    conv._messageQueue.forEach(item => { delete item.steering; delete item.dispatching; });
+    renderMessageQueue(conv);
+  }
   if (conv._remoteRun && conv._activeRunId) {
     conv._remoteRun.label = 'Stopping generation';
     ensureStreamingPlaceholder(conv);

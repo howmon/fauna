@@ -144,7 +144,11 @@ export function registerAgentRunRoutes(app, { runStore }) {
   });
 
   app.post('/api/agent-runs/:id/controls', (req, res) => {
-    if (!runStore.get(req.params.id)) return res.status(404).json({ error: 'Run not found' });
+    const run = runStore.get(req.params.id);
+    if (!run) return res.status(404).json({ error: 'Run not found' });
+    if (req.body?.action === 'steer' && !['running', 'paused'].includes(run.status)) {
+      return res.status(409).json({ error: 'Run has already ended' });
+    }
     try {
       const control = runStore.enqueueControl(req.params.id, req.body?.action, req.body?.payload || {});
       res.status(202).json({ ok: true, control });

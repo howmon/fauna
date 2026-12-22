@@ -56,6 +56,8 @@ Long-response disclosures use an explicit keyboard-accessible button and preserv
 
 Hover over your message to see **Copy** and **Retry** above it, even partway through a long message. **Retry** sends the message again with its attachments. Earlier replies and your current draft stay intact.
 
+Press **Enter** during a run to queue a follow-up in that conversation. Messages send in order after the run finishes, including when you switch projects. Choose **Steer** on a queued text-only message to give it to the current local run at its next model step instead. **Remove** discards a queued message. **Stop** pauses the queue until you choose **Resume queue**. Queued messages are held in memory, not saved across restarts.
+
 In-app browser tabs belong to the conversation that opened them. If you switch projects while an agent is browsing, its tabs stay in the background until you return to that conversation.
 
 Switching conversations keeps drafts and pending attachments separate until you quit Fauna. Background runs keep their original project, enabled contexts, agent permissions and working directory. Quick chats don't inherit the visible project's context. Stop targets the selected conversation. If a tool needs approval while its conversation is hidden, Fauna denies the request rather than asking in another chat. Return to the original conversation to retry.

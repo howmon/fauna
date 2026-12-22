@@ -408,6 +408,8 @@ function captureExecution(conv, attachments) {
 
 function releaseConversationWork(conv) {
   if (!conv) return;
+  clearTimeout(conv._queueTimer);
+  delete conv._messageQueue;
   conv._cancelled = true;
   if (conv._abortController) conv._abortController.abort();
   if (conv._delegStop) conv._delegStop();
@@ -983,6 +985,7 @@ function loadConversation(id, opts) {
   }
 
   state.currentId = id;
+  if (typeof renderMessageQueue === 'function') renderMessageQueue(conv);
   if (typeof _workspaceContext !== 'undefined') _workspaceContext = conv._workspace || null;
   if (conv._fileEdits && typeof showFileEditsBar === 'function') showFileEditsBar(conv._fileEdits, id);
   _promptHistIdx = -1;

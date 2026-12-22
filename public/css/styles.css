@@ -2330,6 +2330,15 @@ body.is-resizing webview { pointer-events: none !important; }
   flex-direction: column;
   gap: 4px;
 }
+#message-queue {
+  max-height: 128px; overflow-y: auto; padding: 4px 8px;
+  border: 1px solid var(--fau-border); border-radius: 10px;
+  background: var(--fau-surface2); font-size: 12px;
+}
+#message-queue > div { display: flex; align-items: center; gap: 8px; min-height: 30px; }
+#message-queue span { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#message-queue button { padding: 4px 8px; border-radius: 6px; color: var(--accent); }
+#message-queue button:hover { background: var(--accent-dim); }
 /* Agent chip bar — floats above input-wrap */
 #agent-chip-bar {
   display: flex; align-items: center;

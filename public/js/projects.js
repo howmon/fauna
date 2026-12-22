@@ -3708,7 +3708,7 @@ async function _linkConvToProject(projectId, overlay) {
   if (!conv || conv.id !== state.currentId) return _showToast('Conversation changed. Move cancelled.', true);
 
   var oldProjectId = conv.projectId;
-  if (conv._streaming || (typeof _hasActiveConversationWork === 'function' && _hasActiveConversationWork())) {
+  if (conv._streaming || conv._messageQueue?.length || (typeof _hasActiveConversationWork === 'function' && _hasActiveConversationWork())) {
     return _showToast('Wait for this conversation to finish before moving it.', true);
   }
   if (oldProjectId !== projectId) {
