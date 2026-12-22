@@ -337,24 +337,44 @@ function toggleBreadcrumbChevronMenu(e) {
   }, 0);
 }
 
+// Server activity is ISO text; conversation and local activity use epoch milliseconds.
+var _projectVisits = new Map();
+var _lastProjectVisit = 0;
+
+function _recordProjectVisit(id) {
+  _lastProjectVisit = Math.max(Date.now(), _lastProjectVisit + 1);
+  _projectVisits.set(id, _lastProjectVisit);
+}
+
+function _projectActivityTime(value) {
+  return typeof value === 'number' ? value : Date.parse(value) || 0;
+}
+
+function _projectsByActivity() {
+  var activity = new Map(_projectVisits);
+  (state.conversations || []).forEach(function(c) {
+    if (!c.projectId) return;
+    var time = _projectActivityTime(c.updatedAt || c.createdAt);
+    if (time > (activity.get(c.projectId) || 0)) activity.set(c.projectId, time);
+  });
+  var projects = (state.projects || []).slice();
+  projects.forEach(function(p) {
+    var time = _projectActivityTime(p.lastActiveAt || p.updatedAt || p.createdAt);
+    activity.set(p.id, Math.max(time, activity.get(p.id) || 0));
+  });
+  return projects.sort(function(a, b) {
+    if (a.id === state.activeProjectId) return -1;
+    if (b.id === state.activeProjectId) return 1;
+    return activity.get(b.id) - activity.get(a.id);
+  });
+}
+
 function renderProjectSidebarList() {
   var el = document.getElementById('proj-sidebar-list');
   if (!el) return;
   var MAX = 8;
   var MAX_CONVS = 6;
-  // Sort: ACTIVE project always pinned at the top, then everything else by
-  // most-recently-active. The active pin makes Activate clicks visually
-  // unambiguous — the project jumps to row 0 immediately, irrespective of
-  // race conditions between the local lastActiveAt bump and a slower server
-  // /touch round-trip.
-  var activeId = state.activeProjectId || null;
-  var projects = (state.projects || []).slice().sort(function(a, b) {
-    if (activeId) {
-      if (a.id === activeId) return -1;
-      if (b.id === activeId) return 1;
-    }
-    return (b.lastActiveAt || 0) > (a.lastActiveAt || 0) ? 1 : -1;
-  });
+  var projects = _projectsByActivity();
   var visible = projects.slice(0, MAX);
   var allConvs = state.conversations || [];
 
@@ -445,9 +465,7 @@ function _renderAllProjectsPage() {
   var page = document.getElementById('all-projects-page');
   if (!page) return;
   var filter = (page._filter || '').toLowerCase();
-  var projects = (state.projects || []).slice().sort(function(a, b) {
-    return (b.lastActiveAt || 0) > (a.lastActiveAt || 0) ? 1 : -1;
-  });
+  var projects = _projectsByActivity();
   if (filter) projects = projects.filter(function(p) { return p.name.toLowerCase().includes(filter) || (p.description || '').toLowerCase().includes(filter); });
 
   var listEl = document.getElementById('all-projects-list-body');
@@ -620,15 +638,20 @@ async function setActiveProject(id, opts) {
   opts = opts || {};
   var navigate = opts.navigate !== false;
   if (_projFileSearchState.agentRunning && state.activeProjectId !== id) cancelProjectAgentSearch();
+  // Remember a restored project's visit too, even if it was never clicked this session.
+  if (state.activeProjectId && !_projectVisits.has(state.activeProjectId)) {
+    _recordProjectVisit(state.activeProjectId);
+  }
   state.activeProjectId = id;
   if (id) {
     localStorage.setItem('fauna-active-project', id);
+    // Record click order before awaiting refreshes, which can finish out of order.
+    _recordProjectVisit(id);
+    fetch('/api/projects/' + id + '/touch', { method: 'POST' }).then(function(r) {
+      if (!r.ok) console.warn('[projects] Could not save project activity:', r.status);
+    }).catch(function(error) { console.warn('[projects] Could not save project activity:', error); });
     await _refreshProject(id);
-    // Bump local lastActiveAt so the project immediately re-sorts to the top of
-    // the sidebar list (the backend touch below is async and won't be reflected
-    // by the refresh above, which already ran).
-    var _lp = (state.projects || []).find(function(p) { return p.id === id; });
-    if (_lp) _lp.lastActiveAt = Date.now();
+    if (state.activeProjectId !== id) return;
     // Reset context enabled state to defaults (all pinned = on, unpinned = off)
     state.projectContextEnabled = {};
     var proj = _activeProject();
@@ -637,8 +660,6 @@ async function setActiveProject(id, opts) {
         state.projectContextEnabled[c.id] = c.pinned ? true : false;
       });
     }
-    // Touch on backend
-    fetch('/api/projects/' + id + '/touch', { method: 'POST' }).catch(function(){});
   } else {
     localStorage.removeItem('fauna-active-project');
     state.projectContextEnabled = {};
@@ -6393,7 +6414,7 @@ function openProjectPicker() {
   var html = '<div class="proj-picker-panel">' +
     '<div class="proj-picker-header"><span>Switch Project</span><button onclick="document.getElementById(\'proj-picker-overlay\').remove()"><i class="ti ti-x"></i></button></div>' +
     '<div class="proj-picker-list">' +
-    (state.projects.length ? state.projects.map(function(p) {
+    (state.projects.length ? _projectsByActivity().map(function(p) {
       return '<div class="proj-picker-item' + (p.id === state.activeProjectId ? ' active' : '') + '" onclick="setActiveProject(\'' + p.id + '\');document.getElementById(\'proj-picker-overlay\').remove()">' +
         '<span class="proj-dot proj-color-' + _projEsc(p.color) + '"></span>' +
         '<span class="proj-picker-name">' + _projEsc(p.name) + '</span>' +

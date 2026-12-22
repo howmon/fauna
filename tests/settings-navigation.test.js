@@ -11,6 +11,65 @@ const runs = read('public/js/runs.js');
 const projects = read('public/js/projects.js');
 const features = read('public/js/features.js');
 
+describe('Project navigation', () => {
+  function setup() {
+    const records = Array.from({ length: 12 }, (_, i) => ({
+      id: `p${i}`, name: `p${i}`, lastActiveAt: new Date(Date.UTC(2025, 0, i + 1)).toISOString(),
+    }));
+    const sidebar = {}, list = {};
+    const elements = { 'proj-sidebar-list': sidebar, 'all-projects-page': { style: {} }, 'all-projects-list-body': list };
+    const context = {
+      state: { projects: structuredClone(records), conversations: [] },
+      document: { getElementById: id => elements[id], addEventListener: vi.fn() },
+      window: { addEventListener: vi.fn() }, localStorage: { getItem: vi.fn(), setItem: vi.fn() },
+      fetch: vi.fn(async url => ({ ok: true, json: async () => structuredClone(records.find(p => url === '/api/projects/' + p.id)) })),
+      console,
+    };
+    vm.runInNewContext(projects, context);
+    context.getProjectTaskAnalyticsInlineHtml = () => '';
+    return {
+      context, records,
+      activate: id => context.setActiveProject(id, { navigate: false }),
+      sidebar: () => [...sidebar.innerHTML.matchAll(/data-proj-id="([^"]+)"/g)].map(match => match[1]),
+      all: () => [...list.innerHTML.matchAll(/class="all-proj-name-text">([^<]+)/g)].map(match => match[1]),
+    };
+  }
+
+  it('keeps recently activated projects above the eight-project cutoff in both lists', async () => {
+    const ui = setup();
+    await ui.activate('p0');
+    await ui.activate('p1');
+    await ui.activate('p2');
+    expect(ui.sidebar()).toEqual(['p2', 'p1', 'p0', 'p11', 'p10', 'p9', 'p8', 'p7']);
+    expect(ui.all().slice(0, 8)).toEqual(ui.sidebar());
+  });
+
+  it('ranks recent chat activity alongside ISO and numeric project timestamps', () => {
+    const ui = setup();
+    ui.context.state.projects[1].lastActiveAt = Date.UTC(2025, 1, 1);
+    ui.context.state.conversations.push({ projectId: 'p0', updatedAt: Date.UTC(2025, 2, 1) });
+    ui.context.renderProjectSidebarList();
+    ui.context._renderAllProjectsPage();
+    expect(ui.sidebar().slice(0, 3)).toEqual(['p0', 'p1', 'p11']);
+    expect(ui.all().slice(0, 8)).toEqual(ui.sidebar());
+  });
+
+  it('preserves a restored project and click order when refreshes finish out of order', async () => {
+    const ui = setup();
+    ui.context.state.activeProjectId = 'p0';
+    const { promise, resolve } = Promise.withResolvers();
+    ui.context.fetch.mockImplementationOnce(async () => ({ ok: true }))
+      .mockImplementationOnce(() => promise);
+    const first = ui.activate('p1');
+    await ui.activate('p2');
+    resolve({ ok: true, json: async () => ui.records[1] });
+    await first;
+    await ui.activate('p3');
+    expect(ui.sidebar().slice(0, 4)).toEqual(['p3', 'p2', 'p1', 'p0']);
+    expect(ui.all().slice(0, 8)).toEqual(ui.sidebar());
+  });
+});
+
 describe('Telegram Settings token field', () => {
   function telegramSettings(data) {
     const nodes = new Map([
