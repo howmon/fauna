@@ -15,6 +15,8 @@ import { pathToFileURL } from 'node:url';
 import path from 'path';
 import os from 'os';
 import { executeSelfTool } from '../self-tools.js';
+import { createRunStore } from '../server/lib/run-store.js';
+import { registerAgentRunRoutes } from '../server/routes/agent-runs.js';
 
 vi.mock('os', async importOriginal => {
   const actual = await importOriginal();
@@ -236,6 +238,47 @@ describe('fauna_retrieve_output pagination', () => {
 
   describe('scoped saved-output search', () => {
     const first = { projectId: 'project-a', conversationId: 'conversation-a', runId: 'run-a' };
+
+    it('serves only the source recorded by the selected run event, including after its bytes expire', async () => {
+      const runStore = createRunStore({ configDir: tmpDir });
+      runStore.create({ id: first.runId, projectId: first.projectId, conversationId: first.conversationId });
+      const routes = new Map();
+      registerAgentRunRoutes({ get: (url, handler) => routes.set(url, handler), post() {} }, { runStore });
+      const hash = await stashOutput('original text', { scope: first, callId: 'a', stepId: 1 });
+      await stashOutput('original text', { scope: { ...first, runId: 'other' }, callId: 'a', stepId: 1 });
+      const event = runStore.append(first.runId, 'evidence.stored', { hash, callId: 'a', stepId: 1 });
+      const get = async eventId => {
+        const res = { code: 200, status(code) { this.code = code; return this; }, setHeader() {}, json(body) { this.body = body; } };
+        await routes.get('/api/agent-runs/:id/evidence/:eventId')({
+          params: { id: first.runId, eventId }, query: { offset: '9', sourceRunId: 'other' },
+        }, res);
+        return res;
+      };
+      expect(await get(1)).toMatchObject({ code: 404 });
+      expect(await get(event.id)).toMatchObject({ code: 200, body: { content: 'text', source: { scope: first } } });
+      await cache.deleteOutputs({ scope: first, visibility: 'run' });
+      expect(await get(event.id)).toMatchObject({ code: 410 });
+    });
+
+    it('selects the original observation across identical hashes and never falls back on a selector mismatch', async () => {
+      const hash = await stashOutput('same result', { scope: first, callId: 'initial', stepId: 2 });
+      await stashOutput('same result', { scope: first, callId: 'second', stepId: 3 });
+      await stashOutput('same result', { scope: { ...first, runId: 'later' }, callId: 'repeat', stepId: 3 });
+      const read = async selectors => JSON.parse(await executeSelfTool('fauna_retrieve_output',
+        { hash, sourceRunId: first.runId, callId: 'initial', stepId: 2, ...selectors }, { outputScope: first }));
+      const page = await read({});
+      expect(page).toMatchObject({ ok: true, historical: true, source: { callId: 'initial', stepId: 2 } });
+      const hits = await cache.searchOutputs('same result', { scope: first, visibility: 'run' });
+      expect(hits.hits).toHaveLength(2);
+      expect(hits.hits).toContainEqual(expect.objectContaining({
+        sourceId: page.sourceId, sourceRunId: first.runId, stepId: 2, callId: 'initial',
+      }));
+      expect(await cache.pinOutput(hash, { scope: first, owner: first.runId, callId: 'initial', stepId: 2 })).toBe(true);
+      expect(await cache.releasePinnedOutputs(first.runId)).toBe(1);
+      for (const selectors of [{ stepId: 3 }, { sourceRunId: 'later' }, { callId: 'repeat', sourceId: page.sourceId }]) {
+        expect(await read(selectors)).toMatchObject({ ok: false, code: 'not_found' });
+      }
+    });
 
     it('isolates identical hashes by project/conversation while allowing resumed runs and explicit project searches', async () => {
       const text = 'shared literal observation';

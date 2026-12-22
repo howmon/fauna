@@ -28,6 +28,7 @@ async function fixture({ count = 1000, virtual = true, existingPage } = {}) {
     var _promptHistIdx = -1, _promptHistDraft = '';
     function escHtml(s) { return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c]); }
     function dbg() {}
+    function showToast() {}
     function sanitizeWriteFileBlocks(value) { return value; }
     function extractAndRenderFigmaExec() {}
     function extractAndRenderShellExec() {}
@@ -186,6 +187,141 @@ describe('conversation viewport lifecycle', () => {
     }
   });
 
+  it('pages saved observations as plain text and keeps the open source through a trace refresh', async () => {
+    const { page, errors } = await fixture({ count: 2 });
+    try {
+      await page.addScriptTag({ content: read('public/js/runs.js') });
+      await page.evaluate(async () => {
+        document.body.insertAdjacentHTML('beforeend', '<div id="run-trace"></div>');
+        window.fetch = async url => ({ ok: true, json: async () => {
+          if (url.endsWith('/events')) return [{ id: 4, type: 'evidence.stored' }];
+          if (url === '/api/agent-runs/r/evidence/4?offset=0') return { content: '<b>test</b>', hasMore: true, nextOffset: 11 };
+          if (url === '/api/agent-runs/r/evidence/4?offset=11') return { content: 'last page', hasMore: false };
+          return { run: { id: 'r', status: 'completed' } };
+        } });
+        await openRunTrace('r');
+      });
+      await page.getByText('evidence.stored').click();
+      await page.getByText('View saved output').click();
+      expect(await page.locator('#run-trace').innerText()).toContain('<b>test</b>');
+      await page.evaluate(() => openRunTrace('r', true));
+      await page.getByText('Next page').click();
+      expect(await page.locator('#run-trace').innerText()).toContain('last page');
+      expect(errors).toEqual([]);
+    } finally { await page.close(); }
+  });
+
+  it('routes a hidden permission request to its own Runs entry without approving on navigation', async () => {
+    const { page, errors } = await fixture({ count: 2 });
+    try {
+      const chat = read('public/js/chat.js');
+      await page.addScriptTag({ content: read('public/js/runs.js') });
+      await page.addScriptTag({ content: `
+        document.body.insertAdjacentHTML('beforeend', '<div id="runs-list"></div><div id="runs-summary"></div><div id="run-trace"></div>');
+        var conv = getConv('one'), posted = [];
+        function isActive() { return state.currentId === conv.id; }
+        var run = { id: 'owner-run', status: 'paused', conversationId: conv.id, projectId: 'project-one', kind: 'chat',
+          pause: { type: 'approval', id: 'ask', status: 'pending', expiresAt: Date.now() + 60000,
+            payload: { toolName: 'fauna_browser', args: { action: 'evaluate', script: 'document.title' } } } };
+        window.fetch = async (url, options) => {
+          if (options?.method === 'POST') {
+            posted.push({ url, ...JSON.parse(options.body) });
+            run.status = 'running';
+          }
+          return { ok: true, json: async () => url.endsWith('/events') ? [] : url.endsWith('/analytics') ? {}
+            : url.endsWith('/agent-runs') ? [run] : { run } };
+        };
+        function handlePermission(evt) {
+          ${chat.slice(chat.indexOf("if (evt.type === 'tool_permission_resolved' &&"),
+            chat.indexOf("if (evt.type === 'context_compacting')"))}
+        }
+        loadConversation('two');
+        handlePermission({ type: 'tool_permission_request', callId: 'ask', durable: true, name: 'fauna_browser' });
+      ` });
+      expect(await page.evaluate(() => typeof conv._deferPermission)).toBe('function');
+      expect(await page.locator('[data-act="allow"]').count()).toBe(0);
+      await page.evaluate(() => renderRunsPage());
+      await page.getByText('Needs approval').click();
+      expect(await page.locator('#run-trace').innerText()).toContain('project-one');
+      expect(await page.evaluate(() => posted)).toEqual([]);
+      await page.getByText('Allow once').click();
+      expect(await page.evaluate(() => posted)).toEqual([
+        { url: '/api/agent-runs/owner-run/pauses/ask/resolve', decision: 'allow' },
+      ]);
+      expect(errors).toEqual([]);
+    } finally {
+      await page.close();
+    }
+  });
+
+  it('restores queued text in order after reload without persisting attachments, permissions or automatic execution', async () => {
+    const page = await browser.newPage();
+    const chat = read('public/js/chat.js');
+    const initialize = async () => {
+      await page.unrouteAll();
+      await page.route('http://localhost/queue', route => route.fulfill({ contentType: 'text/html', body: '<html></html>' }));
+      await page.goto('http://localhost/queue');
+      await fixture({ count: 2, existingPage: page });
+      await page.addScriptTag({ content: `
+        ${chat.slice(0, chat.indexOf('async function gatherSystemContext('))}
+        ${chat.slice(chat.indexOf('async function sendMessage('), chat.indexOf('async function runMultiChipComposition('))}
+        document.body.insertAdjacentHTML('beforeend', '<div id="message-queue"></div><textarea id="msg-input"></textarea>');
+        var input = document.getElementById('msg-input');
+        function _hasActiveConversationWork() { return true; }
+        function resizeTextarea() {}
+        function clearAttachments() { state.pendingAttachments = []; }
+        function saveConversations() {}
+        function bumpConvToTop() {}
+        async function gatherSystemContext() { return ''; }
+        async function _buildLiveBrowserAttachmentContext() { return ''; }
+        function streamResponse(conv, execution, item) {
+          window.dispatched = [conv.id, execution.model, item.text, item.queueId];
+        }
+        state.pendingAttachments = [];
+        loadConversation('one');
+      ` });
+    };
+    try {
+      await initialize();
+      const data = await page.evaluate(async () => {
+        getConv('one')._streaming = true;
+        document.getElementById('sys-prompt-input').value = 'private prompt';
+        input.value = 'First';
+        await sendMessage();
+        state.pendingAttachments = [{ type: 'image', name: 'invoice.png', base64: 'private bytes' }];
+        input.value = 'Second';
+        await sendMessage();
+        return JSON.stringify(localStorage);
+      });
+      expect(data).toContain('invoice.png');
+      expect(data).not.toContain('private');
+      await initialize();
+      expect(await page.locator('#message-queue > div').allTextContents()).toEqual([
+        expect.stringContaining('Paused · First'), expect.stringContaining('Reattach before sending · Second'),
+      ]);
+      await page.evaluate(() => loadConversation('two'));
+      expect(await page.locator('#message-queue > div').count()).toBe(0);
+      await page.evaluate(() => loadConversation('one'));
+      await page.getByText('Move to draft').click();
+      expect(await page.locator('#msg-input').inputValue()).toBe('Second');
+      const queueId = await page.evaluate(() => {
+        state.model = 'current-model';
+        return getConv('one')._messageQueue[0].queueId;
+      });
+      await page.getByText('Resume queue').click();
+      await page.waitForFunction(() => window.dispatched, null, { timeout: 3000 });
+      expect(await page.evaluate(() => window.dispatched)).toEqual(['one', 'current-model', 'First', queueId]);
+      expect(await page.locator('#msg-input').inputValue()).toBe('Second');
+      // The stub never acknowledged admission. The queued item must still be recoverable.
+      await initialize();
+      await page.getByText('Remove', { exact: true }).click();
+      await initialize();
+      expect(await page.locator('#message-queue > div').count()).toBe(0);
+    } finally {
+      await page.close();
+    }
+  });
+
   it.each(['chromium', ...(process.platform === 'darwin' ? ['electron'] : [])])(
     'queues Enter during a long run and steers without starting a second stream (%s)', async engine => {
     const application = engine === 'electron' ? await _electron.launch({
@@ -212,7 +348,14 @@ describe('conversation viewport lifecycle', () => {
           return new Promise(resolve => window.finish = resolve);
         }
         window.fetch = async (url, options) => {
+          if (!options.body) return { ok: true, json: async () => ({ run: {
+            id: 'run-a', conversationId: 'one', status: 'completed', controls: [{ ...control, status: 'applied' }]
+          } }) };
           window.control = { url, ...JSON.parse(options.body) };
+          if (!window.firstSteer) {
+            window.firstSteer = control.payload.clientId;
+            throw new TypeError('Lost steering receipt');
+          }
           return { ok: true };
         };
         Object.assign(getConv('one'), { _streaming: true, _streamingStart: Date.now()-120000, _activeRunId: 'run-a' });
@@ -226,13 +369,16 @@ describe('conversation viewport lifecycle', () => {
       expect(await input.inputValue()).toBe('');
       expect(await page.locator('#message-queue > div').count()).toBe(3);
       await page.locator('#message-queue > div').nth(1).getByText('Steer').click();
+      await page.locator('#message-queue > div').nth(1).getByText('Steer', { exact: true }).click();
+      expect(await page.evaluate(() => control.payload.clientId === firstSteer)).toBe(true);
       expect(errors).toEqual([]);
       expect(await page.evaluate(() => window.control)).toMatchObject({
         url: '/api/agent-runs/run-a/controls', action: 'steer', payload: { text: 'Use totals' },
       });
-      await page.evaluate(() => {
+      await page.evaluate(async () => {
         const conv = getConv('one');
-        applyMessageSteer(conv, control.payload);
+        await reconcileMessageSteers(conv, 'run-a', () => true);
+        if (conv._messageQueue.length !== 2) throw new Error('Applied steering was not recovered');
         applyMessageSteer(conv, control.payload);
         loadConversation('two');
         conv._streaming = false;
@@ -246,6 +392,13 @@ describe('conversation viewport lifecycle', () => {
       expect(await page.evaluate(() => sent)).toEqual([['one', 'Next task'], ['one', 'Last task']]);
       expect(await page.evaluate(() => getConv('one').messages.filter(m => m.content === 'Use totals').length)).toBe(1);
       expect(await input.inputValue()).toBe('Unsent draft B');
+      expect(await page.evaluate(async () => {
+        const conv = getConv('one');
+        conv._messageQueue = [{ steerRunId: 'run-a', steerId: 'missing', text: 'Unconfirmed', attachments: [] }];
+        window.fetch = async () => ({ ok: false, status: 503 });
+        await reconcileMessageSteers(conv, 'run-a', () => true);
+        return [conv._queuePaused, conv._messageQueue.length];
+      })).toEqual([true, 1]);
       expect(errors).toEqual([]);
     } finally {
       if (application) await application.close();

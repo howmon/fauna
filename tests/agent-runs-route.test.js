@@ -36,6 +36,23 @@ afterEach(() => {
 });
 
 describe('agent run routes', () => {
+  it('returns the applied receipt on retry and rejects a conflicting steering message', () => {
+    const { routes, runStore } = setup();
+    runStore.create({ id: 'live' });
+    const submit = text => {
+      const res = response();
+      routes.get('POST /api/agent-runs/:id/controls')({
+        params: { id: 'live' }, body: { action: 'steer', payload: { text, clientId: 'client-1' } },
+      }, res);
+      return res;
+    };
+    const original = submit('Check the total');
+    runStore.takeControls('live');
+    expect(submit('Check the total').body.control).toMatchObject({ id: original.body.control.id, status: 'applied' });
+    expect(submit('Different task').statusCode).toBe(409);
+    expect(runStore.takeControls('live')).toEqual([]);
+  });
+
   it('replays only events newer than the requested cursor', () => {
     const { routes, runStore } = setup();
     runStore.create({ id: 'run-1' });
@@ -64,6 +81,24 @@ describe('agent run routes', () => {
     );
     expect(pauseRes.body.pause.resolution.decision).toBe('allow');
     expect(runStore.get('run-2').status).toBe('completed');
+  });
+
+  it('binds a tool decision to the pending approval and cannot finalize the run through it', () => {
+    const { routes, runStore } = setup();
+    runStore.create({ id: 'approval' });
+    const pause = runStore.pause('approval', { payload: { toolName: 'fauna_browser' }, expiresAt: Date.now() + 60000 });
+    const decide = (pauseId, body) => {
+      const res = response();
+      routes.get('POST /api/agent-runs/:id/pauses/:pauseId/resolve')({ params: { id: 'approval', pauseId }, body }, res);
+      return res.statusCode;
+    };
+    expect(decide('stale', { decision: 'allow' })).toBe(409);
+    expect(decide(pause.id, { decision: 'allow', finalize: true })).toBe(409);
+    expect(decide(pause.id, { decision: 'responded' })).toBe(409);
+    expect(runStore.get('approval').status).toBe('paused');
+    expect(decide(pause.id, { decision: 'deny' })).toBe(200);
+    expect(decide(pause.id, { decision: 'allow' })).toBe(409);
+    expect(runStore.get('approval').status).toBe('running');
   });
 
   it('aggregates run analytics', () => {

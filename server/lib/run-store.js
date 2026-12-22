@@ -2,7 +2,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
+import { isDeepStrictEqual } from 'node:util';
 import { saveJsonAtomic } from './json-store.js';
+import { createTurnLedger, matchesInterruptedWrite } from './turn-ledger.js';
 
 const TERMINAL_STATUSES = new Set(['completed', 'failed', 'cancelled']);
 
@@ -62,10 +64,11 @@ export function createRunStore({ configDir }) {
   function create(meta = {}) {
     const now = Date.now();
     const id = safeId(meta.id || `run-${now}-${crypto.randomBytes(4).toString('hex')}`);
-    if (get(id)) throw new Error(`Run already exists: ${id}`);
+    if (get(id)) throw Object.assign(new Error(`Run already exists: ${id}`), { code: 'duplicate_run' });
     const run = {
       id,
       kind: meta.kind || 'chat',
+      runnerPid: meta.runnerPid || null,
       status: meta.status || 'running',
       conversationId: meta.conversationId || null,
       projectId: meta.projectId || null,
@@ -141,7 +144,9 @@ export function createRunStore({ configDir }) {
 
   function resolvePause(runId, pauseId, resolution) {
     const run = get(runId);
-    if (!run?.pause || run.pause.id !== pauseId || run.pause.status !== 'pending') return null;
+    if (run?.status !== 'paused' || !run.pause || run.pause.id !== pauseId || run.pause.status !== 'pending') return null;
+    if (run.pause.type === 'approval' && run.pause.payload?.toolName && (!['allow', 'deny'].includes(resolution?.decision)
+      || (resolution.decision === 'allow' && run.pause.expiresAt && Date.now() >= run.pause.expiresAt))) return null;
     const pause = { ...run.pause, status: 'resolved', resolvedAt: Date.now(), resolution };
     update(runId, { status: 'running', pause });
     append(runId, 'run.resumed', { pauseId, resolution });
@@ -150,6 +155,18 @@ export function createRunStore({ configDir }) {
 
   function enqueueControl(runId, action, payload = {}) {
     if (!['steer', 'queue', 'interrupt', 'cancel'].includes(action)) throw new Error('Invalid run control');
+    const run = get(runId);
+    if (!run) throw new Error('Run not found');
+    if (payload.clientId != null) {
+      if (typeof payload.clientId !== 'string' || !payload.clientId.trim()) throw new Error('Invalid control client ID');
+      const prior = run.controls?.find(item => item.payload?.clientId === payload.clientId);
+      if (prior) {
+        if (prior.action !== action || !isDeepStrictEqual(prior.payload, payload)) {
+          throw Object.assign(new Error('Control client ID already used for a different request'), { code: 'control_conflict' });
+        }
+        return prior;
+      }
+    }
     const control = { id: `ctl-${crypto.randomBytes(6).toString('hex')}`, action, payload, status: 'pending', createdAt: Date.now() };
     update(runId, run => ({ controls: [...(run.controls || []), control] }));
     append(runId, 'run.control.queued', { control });
@@ -203,5 +220,39 @@ export function createRunStore({ configDir }) {
     };
   }
 
-  return { create, get, update, list, append, events, setStatus, pause, resolvePause, enqueueControl, takeControls, subscribe, summary };
+  function recoverInterruptedChats() {
+    for (const run of list({ kind: 'chat' })) {
+      if (run.status !== 'running' && !(run.status === 'paused' && run.pause?.type === 'approval' && run.pause.payload?.toolName)) continue;
+      if (!Number.isSafeInteger(run.runnerPid) || run.runnerPid <= 0) continue;
+      try {
+        process.kill(run.runnerPid, 0);
+        continue;
+      } catch (error) {
+        if (error.code !== 'ESRCH') {
+          console.warn('[runs] Cannot confirm runner exit:', run.id, error.message);
+          continue;
+        }
+      }
+      const ledger = createTurnLedger({ runStore: { events, append }, runId: run.id });
+      const unsettled = [];
+      const reconciled = [];
+      for (const action of ledger.recover()) {
+        if (action.state !== 'unknown') continue;
+        const { actionId, toolName, intendedEffect } = action;
+        if (matchesInterruptedWrite(action, run.taskScope?.root)) {
+          reconciled.push({ actionId, toolName, reason: 'content_matches' });
+        } else {
+          unsettled.push({ actionId, toolName, intendedEffect });
+        }
+      }
+      const interruption = { reason: 'runner_exited', unsettled, reconciled };
+      update(run.id, { interruption });
+      append(run.id, 'error', { type: 'error', code: 'run_interrupted', error: unsettled.length
+        ? 'Run interrupted. Check the outcome of pending tools in Runs before retrying.'
+        : 'Run interrupted before completion.' });
+      setStatus(run.id, 'failed', { interruption });
+    }
+  }
+
+  return { create, get, update, list, append, events, setStatus, pause, resolvePause, enqueueControl, takeControls, subscribe, summary, recoverInterruptedChats };
 }

@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, onTestFinished, vi } from 'vitest';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -85,10 +85,11 @@ function makeFakeSseRes(onEvent) {
     writableEnded: false,
     on: emitter.on.bind(emitter),
     off: emitter.off.bind(emitter),
+    disconnect() { emitter.emit('close'); },
     writeHead(code, headers) { this.statusCode = code; this.headers = headers; return this; },
     write(chunk) {
       this.chunks.push(String(chunk));
-      if (onEvent) for (const event of parseSse([String(chunk)])) onEvent(event);
+      if (onEvent) for (const event of parseSse([String(chunk)])) onEvent(event, this);
       return true;
     },
     status(code) { this.statusCode = code; return this; },
@@ -169,6 +170,143 @@ describe('POST /api/chat lifecycle hooks', () => {
   });
 
   const summaryOnly = '```reasoning-summary\n- Resume the interrupted tenant upload verification\n```';
+
+  it.each(['allow', 'deny', 'cancel'])('settles a durable browser permission once on %s', async decision => {
+    vi.stubEnv('FAUNA_PROMPT_PERMISSION', '1');
+    onTestFinished(() => vi.unstubAllEnvs());
+    const runStore = createRunStore({ configDir: workspaceRoot });
+    registerChatRoute(app, { ...makeDeps(workspaceRoot), runStore });
+    llm.supportsTools = true;
+    const execute = vi.spyOn(selfTools, 'executeSelfTool').mockResolvedValue('{"ok":true}');
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_browser', { action: 'evaluate', script: 'document.title' }))
+      .mockImplementation(() => mockStopStream('Browser request ended.'));
+    let pause;
+    const result = await app.invoke('POST', '/api/chat', {
+      body: { runId: 'browser-approval', conversationId: 'origin', messages: [{ role: 'user', content: 'Read the browser page title.' }] },
+      onEvent(event) {
+        if (event.type !== 'tool_permission_request') return;
+        pause = runStore.get('browser-approval').pause;
+        if (decision === 'cancel') runStore.enqueueControl('browser-approval', 'cancel');
+        else runStore.resolvePause('browser-approval', event.callId, { decision });
+      },
+    });
+    expect(pause).toMatchObject({ type: 'approval', payload: { toolName: 'fauna_browser' } });
+    expect(execute).toHaveBeenCalledTimes(decision === 'allow' ? 1 : 0);
+    expect(parseSse(result.chunks).filter(event => event.type === 'tool_permission_resolved')).toHaveLength(1);
+    expect(runStore.resolvePause('browser-approval', pause.id, { decision: 'allow' })).toBeNull();
+  });
+
+  it.each([true, false])('coordinates file writes across conversations (shared workspace: %s)', async shared => {
+    llm.supportsTools = true;
+    const otherRoot = path.join(workspaceRoot, 'other');
+    fs.mkdirSync(otherRoot);
+    let active = 0;
+    let peak = 0;
+    const overlap = Promise.withResolvers();
+    const execute = vi.spyOn(selfTools, 'executeSelfTool').mockImplementation(async () => {
+      peak = Math.max(peak, ++active);
+      if (active === 2) overlap.resolve();
+      if (shared) await new Promise(resolve => setTimeout(resolve, 50));
+      else await overlap.promise;
+      active--;
+      return '{"ok":true}';
+    });
+    llm.create.mockImplementation(({ messages }) => messages.some(m => m.role === 'tool')
+      ? mockStopStream('BLOCKED: The requested check is unavailable in the fixture.')
+      : mockToolCallStream('fauna_write_file', { path: 'same.txt', content: 'value' }));
+    await Promise.all(['first', 'second'].map(conversationId => app.invoke('POST', '/api/chat', { body: {
+      conversationId, taskCwd: shared || conversationId === 'first' ? workspaceRoot : otherRoot,
+      messages: [{ role: 'user', content: 'Write same.txt' }],
+    } })));
+    expect(execute).toHaveBeenCalledTimes(2);
+    expect(peak).toBe(shared ? 1 : 2);
+  });
+
+  it('keeps one foreground owner through disconnect while other conversations can run', async () => {
+    const runStore = createRunStore({ configDir: workspaceRoot });
+    registerChatRoute(app, { ...makeDeps(workspaceRoot), runStore });
+    const started = Promise.withResolvers();
+    const finish = Promise.withResolvers();
+    llm.create.mockImplementationOnce(async () => {
+      started.resolve();
+      await finish.promise;
+      return mockStopStream('First answer');
+    }).mockImplementation(() => mockStopStream('Another answer'));
+    const submit = (runId, conversationId = 'shared') => app.invoke('POST', '/api/chat', {
+      onEvent(event, res) { if (runId === 'first' && event.type === 'run_started') res.disconnect(); },
+      body: {
+      runId, conversationId, messages: [{ role: 'user', content: 'Summarize the report' }],
+    } });
+    const first = submit('first');
+    await started.promise;
+    try {
+      const conflict = await submit('overlap');
+      expect(conflict.statusCode).toBe(409);
+      expect(parseSse(conflict.chunks)).toContainEqual(expect.objectContaining({ code: 'conversation_busy' }));
+      expect(runStore.get('overlap')).toBeNull();
+      expect((await submit('independent', 'other')).statusCode).toBe(200);
+    } finally {
+      finish.resolve();
+      await first;
+    }
+    expect((await submit('next')).statusCode).toBe(200);
+    expect(llm.create).toHaveBeenCalledTimes(3);
+  });
+
+  it('does not blindly continue an interrupted mutation or bury its warning on repeated retries', async () => {
+    const runStore = createRunStore({ configDir: workspaceRoot });
+    registerChatRoute(app, { ...makeDeps(workspaceRoot), runStore });
+    runStore.create({ id: 'interrupted', conversationId: 'invoice', status: 'failed' });
+    runStore.update('interrupted', { interruption: { unsettled: [
+      { toolName: 'fauna_browser', intendedEffect: 'ui_interaction' },
+    ] } });
+    for (const text of ['Continue', 'Continue']) {
+      const res = await app.invoke('POST', '/api/chat', { body: { conversationId: 'invoice',
+        messages: [{ role: 'user', content: 'Submit invoice' }, { role: 'user', content: text }] } });
+      expect(parseSse(res.chunks)).toContainEqual(expect.objectContaining({ code: 'action_outcome_unknown' }));
+    }
+    expect(llm.create).not.toHaveBeenCalled();
+    expect(runStore.list()).toHaveLength(1);
+  });
+
+  it('permits headless task iterations only for their original owner', async () => {
+    const runStore = createRunStore({ configDir: workspaceRoot });
+    registerChatRoute(app, { ...makeDeps(workspaceRoot), runStore });
+    llm.create.mockImplementation(() => mockStopStream('Task summary'));
+    const body = { runId: 'task-1', headlessTask: true, conversationId: 'owner', noTools: true,
+      messages: [{ role: 'user', content: 'Summarize task status' }] };
+    for (const conversationId of ['owner', 'owner', 'other']) {
+      const res = await app.invoke('POST', '/api/chat', { body: { ...body, conversationId } });
+      expect(res.statusCode).toBe(conversationId === 'owner' ? 200 : 409);
+    }
+    expect(llm.create).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not start untracked work if durable run creation fails', async () => {
+    const runStore = createRunStore({ configDir: workspaceRoot });
+    vi.spyOn(runStore, 'create').mockImplementation(() => { throw new Error('Storage unavailable'); });
+    registerChatRoute(app, { ...makeDeps(workspaceRoot), runStore });
+    const res = await app.invoke('POST', '/api/chat', { body: {
+      conversationId: 'owner', messages: [{ role: 'user', content: 'Save this report' }],
+    } });
+    expect(res.statusCode).toBe(500);
+    expect(parseSse(res.chunks)).toContainEqual(expect.objectContaining({ code: 'run_creation_failed' }));
+    expect(llm.create).not.toHaveBeenCalled();
+  });
+
+  it.each(['running', 'completed', 'failed'])('refuses to re-execute a %s chat run after reconnect', async status => {
+    const runStore = createRunStore({ configDir: workspaceRoot });
+    const run = runStore.create({ id: 'existing', conversationId: 'source', status });
+    registerChatRoute(app, { ...makeDeps(workspaceRoot), runStore });
+    llm.create.mockResolvedValue(mockStopStream('Duplicate response'));
+    const res = await app.invoke('POST', '/api/chat', { body: {
+      conversationId: 'source', runId: run.id, messages: [{ role: 'user', content: 'Send the report' }],
+    } });
+    expect(res.statusCode).toBe(409);
+    expect(parseSse(res.chunks)).toContainEqual(expect.objectContaining({ type: 'error', code: 'duplicate_run' }));
+    expect(llm.create).not.toHaveBeenCalled();
+    expect(runStore.get(run.id)).toEqual(run);
+  });
 
   it('applies steering received during the last model response exactly once before completing', async () => {
     const runStore = createRunStore({ configDir: workspaceRoot });
@@ -404,6 +542,45 @@ describe('POST /api/chat lifecycle hooks', () => {
     expect(JSON.stringify(llm.create.mock.calls[0][0].messages)).not.toContain('Prior run checkpoint');
   });
 
+  it('restores selected browser capability after restart only with matching scope, schema and permission', async () => {
+    vi.stubEnv('FAUNA_SMART_AGENT_V2', '1');
+    onTestFinished(() => vi.unstubAllEnvs());
+    llm.supportsTools = true;
+    const configDir = path.join(workspaceRoot, 'state');
+    const store = createRunStore({ configDir });
+    registerChatRoute(app, { ...makeDeps(workspaceRoot), runStore: store });
+    const goal = { role: 'user', content: 'Inspect the submitted totals.' };
+    const body = { conversationId: 'selection', messages: [goal] };
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_tool_search', { query: 'browser', limit: 1 }))
+      .mockImplementation(() => mockStopStream('The result needs further inspection.'));
+    await app.invoke('POST', '/api/chat', { body: { ...body, runId: 'choose' } });
+    const selected = store.get('choose').selectedTools;
+    expect(selected).toEqual([{ name: 'fauna_browser', schemaVersion: expect.any(String) }]);
+    const resume = async (runId, options = {}) => {
+      registerChatRoute(app, { ...makeDeps(workspaceRoot), runStore: createRunStore({ configDir }) });
+      llm.create.mockClear();
+      await app.invoke('POST', '/api/chat', { body: {
+        ...body, runId, messages: [goal, { role: 'user', content: 'continue' }], ...options,
+      } });
+      return llm.create.mock.calls[0][0].tools?.some(tool => tool.function.name === 'fauna_browser') || false;
+    };
+    expect(await resume('restore')).toBe(true);
+    expect(await resume('disabled', { browserEnabled: false })).toBe(false);
+    store.update('disabled', { selectedTools: [{ ...selected[0], schemaVersion: 'old' }] });
+    expect(await resume('stale')).toBe(false);
+    expect(store.events('stale').find(event => event.type === 'capabilities.restore').data.decisions)
+      .toContainEqual({ name: 'fauna_browser', reason: 'schema_changed' });
+    store.update('stale', { selectedTools: selected });
+    expect(await resume('denied', { toolPolicy: { source: 'user', tools: ['fauna_read_file'] } })).toBe(false);
+    expect(store.events('denied').find(event => event.type === 'capabilities.restore').data.decisions)
+      .toContainEqual({ name: 'fauna_browser', reason: 'denied' });
+    store.update('denied', { selectedTools: [{ ...selected[0], stepId: 2 }] });
+    expect(await resume('other-step')).toBe(false);
+    expect(store.events('other-step').find(event => event.type === 'capabilities.restore').data.decisions)
+      .toContainEqual({ name: 'fauna_browser', stepId: 2, reason: 'different_step' });
+    expect(await resume('another', { conversationId: 'other' })).toBe(false);
+  });
+
   it('bounds large curated code intelligence in the real chat result path', async () => {
     llm.supportsTools = true;
     const result = JSON.stringify({ references: [{ code: 'export const original = true;\n'.repeat(2000) }] });
@@ -528,6 +705,93 @@ describe('POST /api/chat lifecycle hooks', () => {
     expect(JSON.stringify(llm.create.mock.calls[0][0].messages)).not.toContain('Active Plan');
   });
 
+  it('keeps the last valid graph and blocks completion after rejecting a dependency bypass', async () => {
+    llm.supportsTools = true;
+    const runStore = createRunStore({ configDir: path.join(workspaceRoot, 'state') });
+    registerChatRoute(app, { ...makeDeps(workspaceRoot), runStore });
+    const items = [{ id: 1, title: 'Inspect input', status: 'in-progress' },
+      { id: 2, title: 'Verify result', status: 'not-started', dependsOn: [1] }];
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_plan', { items }, 'valid'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_plan', { items: [
+        items[0], { ...items[1], status: 'completed' },
+      ] }, 'invalid'))
+      .mockImplementation(() => mockStopStream('DONE: All steps completed.'));
+    const response = await app.invoke('POST', '/api/chat', { body: {
+      conversationId: 'dep', runId: 'graph', taskCwd: workspaceRoot,
+      messages: [{ role: 'user', content: 'Check the input and result.' }],
+    } });
+    const events = parseSse(response.chunks);
+    expect(events).toContainEqual(expect.objectContaining({ type: 'task_result', status: 'BLOCKED',
+      content: expect.stringContaining('prerequisite') }));
+    expect(events.some(event => event.type === 'content' && event.content.includes('All steps completed'))).toBe(false);
+    expect(runStore.get('graph').taskPlan.items).toEqual(items);
+  });
+
+  it('replans after a failed check, retains current evidence and drops it when a registered input changes', async () => {
+    vi.stubEnv('FAUNA_SMART_AGENT_V2', '1');
+    onTestFinished(() => vi.unstubAllEnvs());
+    llm.supportsTools = true;
+    const runStore = createRunStore({ configDir: path.join(workspaceRoot, 'state') });
+    registerChatRoute(app, { ...makeDeps(workspaceRoot), runStore });
+    const input = path.join(workspaceRoot, 'value.cjs');
+    write(input, 'module.exports = true;');
+    write(path.join(workspaceRoot, 'value.test.cjs'), "require('node:assert').ok(require('./value.cjs'));");
+    write(path.join(workspaceRoot, 'other.test.cjs'), "throw Error('Other behavior failed');");
+    const items = [{ id: 1, title: 'Inspect values', status: 'in-progress' },
+      { id: 2, title: 'Verify both behaviors', dependsOn: [1], status: 'not-started' }];
+    const requirement = { id: 'value', title: 'Value is true', files: ['value.cjs', 'value.test.cjs'], status: 'pending' };
+    const check = { command: 'node --test value.test.cjs' };
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_plan', { items, workItems: [requirement] }, 'register'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_shell_exec', check, 'green'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_plan', { items, workItems: [
+        { ...requirement, status: 'verified', evidenceIds: ['green'] },
+      ] }, 'verified'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_shell_exec', { command: 'node --test other.test.cjs' }, 'red'))
+      .mockImplementationOnce(() => {
+        write(input, 'module.exports = false;');
+        return mockToolCallStream('fauna_shell_exec', check, 'recheck');
+      })
+      .mockImplementation(() => mockStopStream('BLOCKED: Both behavior tests failed in this workspace.'));
+    const response = await app.invoke('POST', '/api/chat', { body: {
+      conversationId: 'replan', runId: 'checks', taskCwd: workspaceRoot,
+      messages: [{ role: 'user', content: 'Check both behaviors using the existing tests.' }],
+    } });
+    const plans = parseSse(response.chunks).filter(event => event.type === 'plan_recovery');
+    expect(plans[0]).toMatchObject({ ready: [1], blocked: [{ id: 2, waitingFor: [1] }],
+      failedChecks: [{ kind: 'shell', callId: 'red', next: 'diagnose' }], reusable: [{ id: 'value', evidenceIds: ['green'] }] });
+    expect(plans.at(-1)).toMatchObject({ reusable: [], pendingRequirements: ['value'],
+      failedChecks: [{ callId: 'red' }, { callId: 'recheck' }] });
+    expect(JSON.stringify(llm.create.mock.calls[4][0].messages)).toContain('[Host recovery plan');
+    expect(runStore.get('checks').taskPlan.items).toEqual(items);
+  });
+
+  it('switches from diagnosis to rechecking after a repair and clears recovery only on successful replay', async () => {
+    vi.stubEnv('FAUNA_SMART_AGENT_V2', '1');
+    onTestFinished(() => vi.unstubAllEnvs());
+    llm.supportsTools = true;
+    write(path.join(workspaceRoot, 'answer.cjs'), 'module.exports = 1;');
+    write(path.join(workspaceRoot, 'answer.test.cjs'), "require('node:assert').equal(require('./answer.cjs'), 2);");
+    const items = [{ id: 1, title: 'Verify answer', status: 'in-progress' }];
+    const check = { command: 'node --test answer.test.cjs' };
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_plan', { items }, 'plan'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_shell_exec', check, 'failing'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_write_file', { path: 'answer.cjs', content: 'module.exports = 2;' }, 'repair'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_shell_exec', check, 'passing'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_plan', { items: [{ ...items[0], status: 'completed' }] }, 'finish'))
+      .mockImplementation(() => mockStopStream('DONE: The existing test passed.'));
+    const res = await app.invoke('POST', '/api/chat', { body: { taskCwd: workspaceRoot,
+      messages: [{ role: 'user', content: 'Update answer.cjs to return two and check the result.' }],
+    } });
+    const events = parseSse(res.chunks);
+    expect(events.filter(e => e.type === 'plan_recovery')).toMatchObject([
+      { failedChecks: [{ callId: 'failing', next: 'diagnose' }] },
+      { failedChecks: [{ callId: 'failing', next: 'recheck' }] },
+      { failedChecks: [], resolved: true },
+    ]);
+    expect(events.filter(e => e.type === 'tool_call' && e.name === 'fauna_write_file')).toHaveLength(1);
+    expect(events).toContainEqual(expect.objectContaining({ type: 'task_result', status: 'DONE' }));
+  });
+
   it('persists normalized plan items in the run store rather than only the renderer or process map', async () => {
     llm.supportsTools = true;
     const runStore = createRunStore({ configDir: path.join(workspaceRoot, 'state') });
@@ -617,7 +881,10 @@ describe('POST /api/chat lifecycle hooks', () => {
     expect(results.find(message => message.tool_call_id === 'validation-2').content).toContain('validation output');
   });
 
-  it('links real passing tests to requirements and restores obligations without reviving prior-run proof', async () => {
+  it.each([['0', 'required', 'fauna_shell_exec'], ['1', 'required', 'fauna_shell_exec'],
+    ['1', 'already-resolved', 'fauna_shell_exec'], ['1', 'required', 'fauna_test_results']])('links real tests without reviving prior-run proof (smart agent %s, %s, %s)', async (flag, kind, runner) => {
+    vi.stubEnv('FAUNA_SMART_AGENT_V2', flag);
+    onTestFinished(() => vi.unstubAllEnvs());
     llm.supportsTools = true;
     const runStore = createRunStore({ configDir: path.join(workspaceRoot, 'state') });
     registerChatRoute(app, { ...makeDeps(workspaceRoot), runStore });
@@ -628,10 +895,12 @@ describe('POST /api/chat lifecycle hooks', () => {
       'assert.equal(value, 2);',
     ].join('\n'));
     const items = [{ id: 1, title: 'Verify feature behavior', status: 'completed' }];
-    const requirement = { id: 'value', title: 'Feature returns two', files: ['feature.mjs', 'feature.test.mjs'], status: 'pending' };
+    const requirement = { id: 'value', title: 'Feature returns two', files: ['feature.mjs', 'feature.test.mjs'], status: 'pending',
+      kind, reason: 'Review feedback on existing feature' };
     const goal = 'Check the review fix using the existing tests.';
-    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_plan', { items, workItems: [requirement] }, 'register'))
-      .mockResolvedValueOnce(mockToolCallStream('fauna_shell_exec', { command: 'node --test feature.test.mjs' }, 'behavior-test'))
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_plan', { items, workItems: [requirement] }, 'register'));
+    if (kind === 'already-resolved') llm.create.mockResolvedValueOnce(mockStopStream('DONE: Already resolved.'));
+    llm.create.mockResolvedValueOnce(mockToolCallStream(runner, { command: 'node --test feature.test.mjs' }, 'behavior-test'))
       .mockResolvedValueOnce(mockToolCallStream('fauna_plan', { items, workItems: [
         { ...requirement, status: 'verified', evidenceIds: ['behavior-test'] },
       ] }, 'verify'))
@@ -645,6 +914,12 @@ describe('POST /api/chat lifecycle hooks', () => {
         items: [expect.objectContaining({ id: 'value', checksCurrent: true })] }) }) }));
     expect(runStore.get('coverage-first').taskCoverage.items[0].status).toBe('verified');
     const log = runStore.events('coverage-first');
+    const coverage = log.find(event => event.type === 'task_result').data.verification.coverage;
+    expect(coverage).toEqual(events.find(event => event.type === 'task_result').verification.coverage);
+    if (flag === '1') {
+      expect(coverage.shadowAssessment).toMatchObject({ supported: true, differsFromCoverage: false,
+        outcomes: [{ id: 'value', status: 'satisfied', evidenceIds: ['behavior-test'] }] });
+    } else expect(coverage).not.toHaveProperty('shadowAssessment');
     const prompts = log.filter(event => event.type === 'prompt.projection');
     expect(prompts).toHaveLength(llm.create.mock.calls.length);
     const { efficiency } = log.find(event => event.type === 'run.completed').data;
@@ -908,6 +1183,29 @@ describe('POST /api/chat lifecycle hooks', () => {
     expect(events).toContainEqual(expect.objectContaining({ type: 'done', finish_reason: 'awaiting_user_action' }));
   });
 
+  it.each(['0', '1'])('checks already-resolved claims before accepting completion (smart agent %s)', async flag => {
+    vi.stubEnv('FAUNA_SMART_AGENT_V2', flag);
+    onTestFinished(() => vi.unstubAllEnvs());
+    llm.supportsTools = true;
+    write(path.join(workspaceRoot, 'feature.mjs'), 'export const value = 2;\n');
+    const items = [{ id: 1, title: 'Verify existing behavior', status: 'completed' }];
+    const workItems = [{ id: 'value', title: 'Feature returns two', kind: 'already-resolved',
+      files: ['feature.mjs'], status: 'implemented', reason: 'The change was already made.' }];
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_plan', { items, workItems }, 'register'))
+      .mockImplementation(() => mockStopStream('DONE: The issue was already resolved.'));
+    const res = await app.invoke('POST', '/api/chat', { body: { isolatedContext: true, autonomousMode: true,
+      taskCwd: workspaceRoot, messages: [{ role: 'user', content: 'Check the review fix using existing tests.' }] } });
+    const events = parseSse(res.chunks);
+    const results = events.filter(event => event.type === 'task_result');
+    expect(results.map(result => result.status)).toEqual([flag === '1' ? 'BLOCKED' : 'DONE']);
+    if (flag === '1') {
+      expect(results[0].verification.coverage).toMatchObject({ complete: false, unresolved: ['value'],
+        shadowAssessment: { supported: false, differsFromCoverage: true } });
+      expect(events).toContainEqual(expect.objectContaining({ type: 'error', code: 'task_coverage_incomplete' }));
+      expect(JSON.stringify(llm.create.mock.calls.at(-1)[0].messages)).toContain('already-resolved');
+    }
+  });
+
   it('captures user-excluded files before tools can edit and then register them as deferred', async () => {
     llm.supportsTools = true;
     write(path.join(workspaceRoot, 'feature.mjs'), 'export const value = 1;\n');
@@ -979,6 +1277,32 @@ describe('POST /api/chat lifecycle hooks', () => {
     expect(JSON.stringify(llm.create.mock.calls[2][0].messages)).toContain('Reproduce');
   });
 
+  it('does not let cached reads and skill lookups reset discovery progress', async () => {
+    llm.supportsTools = true;
+    const file = path.join(workspaceRoot, 'invoice.js');
+    write(file, 'export const amount = 0;');
+    async function* batch(round) {
+      const tool_calls = Array.from({ length: 8 }, (_, index) => ({
+        index, id: `mixed-${round}-${index}`, type: 'function',
+        function: index % 2 ? { name: 'fauna_read_file', arguments: JSON.stringify({ path: file }) }
+          : { name: 'fauna_list_skills', arguments: '{}' },
+      }));
+      yield { choices: [{ delta: { tool_calls }, finish_reason: null }] };
+      yield { choices: [{ delta: {}, finish_reason: 'tool_calls' }] };
+    }
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_read_file', { path: file }, 'source'))
+      .mockResolvedValueOnce(batch(1)).mockResolvedValueOnce(batch(2))
+      .mockImplementation(() => mockStopStream('Done.'));
+    const events = parseSse((await app.invoke('POST', '/api/chat', { body: {
+      taskCwd: workspaceRoot,
+      messages: [{ role: 'user', content: 'Invoice shows 0 instead of 150000 http://localhost:43127/invoice' }],
+    } })).chunks);
+    expect(JSON.stringify(llm.create.mock.calls[2][0].messages)).toContain('Stop broad searches');
+    expect(llm.create.mock.calls[3][0].tools).toBeUndefined();
+    expect(events).toContainEqual(expect.objectContaining({ type: 'task_result', status: 'BLOCKED',
+      content: expect.stringContaining('No new source') }));
+  });
+
   it('redirects batches of searches and stops a repeated search loop without forcing a blind edit', async () => {
     llm.supportsTools = true;
     async function* batch(round) {
@@ -1007,6 +1331,18 @@ describe('POST /api/chat lifecycle hooks', () => {
       messages: [{ role: 'user', content: 'Inspect the invoice logs.' }],
     } })).chunks);
     expect(events.filter(e => e.type === 'content').map(e => e.content)).toEqual(['BLOCKED: No diagnostic logs were available.']);
+  });
+
+  it('blocks oversized inline attachments before provider submission rather than answering without them', async () => {
+    llm.vision = true;
+    try {
+      const response = await app.invoke('POST', '/api/chat', { body: { messages: [
+        { role: 'user', content: 'Describe this image.', images: [{ mime: 'image/png', base64: 'A'.repeat(16 * 1024 * 1024) }] },
+      ] } });
+      expect(llm.create).not.toHaveBeenCalled();
+      expect(parseSse(response.chunks)).toContainEqual(expect.objectContaining({ type: 'task_result',
+        status: 'BLOCKED', content: expect.stringContaining('Reattach fewer or smaller images') }));
+    } finally { llm.vision = false; }
   });
 
   it('omits invalid screenshot data without losing valid images or resending historical bytes', async () => {
@@ -1060,6 +1396,67 @@ describe('POST /api/chat lifecycle hooks', () => {
     expect(events.filter(event => event.type === 'content').map(event => event.content))
       .toEqual([expect.stringMatching(/^BLOCKED:/)]);
     expect(events).toContainEqual(expect.objectContaining({ type: 'task_result', status: 'BLOCKED' }));
+  });
+
+  it('does not accept parsed test output as execution or clear a failed structured test with it', async () => {
+    llm.supportsTools = true;
+    write(path.join(workspaceRoot, 'invoice.test.cjs'), "throw Error('wrong total');");
+    const command = 'node --test invoice.test.cjs';
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_test_results', { command }, 'failed'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_test_results', { command, output: 'Tests: 58 passed' }, 'pasted'))
+      .mockImplementation(() => mockStopStream('All tests passed.'));
+    const events = parseSse((await app.invoke('POST', '/api/chat', { body: { taskCwd: workspaceRoot,
+      messages: [{ role: 'user', content: 'Check the invoice tests.' }],
+    } })).chunks);
+    expect(events.find(e => e.type === 'tool_activity_result' && e.callId === 'failed')?.status).toBe('failed');
+    expect(events).toContainEqual(expect.objectContaining({ type: 'task_result', status: 'BLOCKED',
+      content: expect.stringContaining(command) }));
+  });
+
+  it.each([true, false])('only reconciles a missing checksum preflight after the corrected chain runs (corrected: %s)', async corrected => {
+    llm.supportsTools = true;
+    const cwd = path.join(workspaceRoot, 'server');
+    write(path.join(cwd, 'aiService.js'), 'module.exports = 1;');
+    write(path.join(cwd, 'routes/superAdmin.js'), 'module.exports = 2;');
+    write(path.join(cwd, 'package.json'), JSON.stringify({ scripts: { test: 'node --test feature.test.cjs' } }));
+    write(path.join(cwd, 'feature.test.cjs'), "require('node:assert').equal(require('./aiService'), 1);");
+    const failed = 'sha256sum server/aiService.js server/routes/superAdmin.js && npm test -- --runInBand';
+    const retry = corrected ? 'sha256sum aiService.js routes/superAdmin.js && npm test' : 'npm test';
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_shell_exec', { cwd, command: failed }, 'bad-path'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_shell_exec', { cwd, command: retry }, 'retry'))
+      .mockImplementation(() => mockStopStream('DONE: Checked the package.'));
+    const events = parseSse((await app.invoke('POST', '/api/chat', { body: { taskCwd: workspaceRoot, autonomousMode: true,
+      messages: [{ role: 'user', content: 'Check the deployment.' }],
+    } })).chunks);
+    expect(events.filter(e => e.type === 'tool_activity_result').map(e => e.status)).toEqual(['failed', 'completed']);
+    expect(events.find(e => e.type === 'task_result')).toMatchObject({ status: corrected ? 'DONE' : 'BLOCKED' });
+  });
+
+  it('repairs a rejected deployment plan with a current wrapper check without re-registering dependencies', async () => {
+    vi.stubEnv('FAUNA_SMART_AGENT_V2', '1');
+    onTestFinished(() => vi.unstubAllEnvs());
+    llm.supportsTools = true;
+    write(path.join(workspaceRoot, 'package.json'), JSON.stringify({ scripts: {
+      'verify:deployment': 'node --check server/aiService.js && npm test', test: 'npm --prefix server test',
+    } }));
+    write(path.join(workspaceRoot, 'server/package.json'), JSON.stringify({ scripts: { test: 'node --test tests/*.test.js' } }));
+    write(path.join(workspaceRoot, 'server/aiService.js'), 'module.exports = 1;');
+    write(path.join(workspaceRoot, 'server/tests/aiService.test.js'), "require('node:assert').equal(require('../aiService'), 1);");
+    const id = 'deployment-validation';
+    const files = ['server/aiService.js', 'server/tests/aiService.test.js'];
+    const items = [{ id: 1, title: 'Check deployment', status: 'completed' }];
+    const plan = (callId, update) => mockToolCallStream('fauna_plan', { items, workItems: [{ id, ...update }] }, callId);
+    llm.create.mockResolvedValueOnce(plan('register', { title: 'Check local behavior', status: 'pending', files }))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_shell_exec', { command: 'npm run verify:deployment' }, 'suite'))
+      .mockResolvedValueOnce(plan('rejected', { status: 'verified', files: [], evidenceIds: ['suite'] }))
+      .mockResolvedValueOnce(plan('repair', { status: 'verified', evidenceIds: ['suite'] }))
+      .mockImplementation(() => mockStopStream('DONE: Local deployment tests passed.'));
+    const events = parseSse((await app.invoke('POST', '/api/chat', { body: { taskCwd: workspaceRoot, autonomousMode: true,
+      messages: [{ role: 'user', content: 'Check the deployment tests.' }],
+    } })).chunks);
+    expect(events.find(e => e.type === 'tool_activity_result' && e.callId === 'rejected')?.status).toBe('failed');
+    expect(events.find(e => e.type === 'task_result')).toMatchObject({ status: 'DONE', checkStatus: 'coverage',
+      verification: { coverage: { items: [{ id, files, evidenceIds: ['suite'] }] } } });
   });
 
   it('does not clear a failed behavioral check with a different successful command', async () => {
@@ -1477,6 +1874,35 @@ describe('POST /api/chat lifecycle hooks', () => {
     steps: [{ action: 'click', selector: '#submit' },
       { action: 'assert', selector: '#outcome', property: 'text', expected: 'After' }],
   };
+
+  it('accepts an exact invoice cell failure and replay without manufacturing a click', async () => {
+    llm.supportsTools = true;
+    const url = 'http://127.0.0.1:43127/invoice';
+    const file = path.join(workspaceRoot, 'invoice.cjs');
+    write(file, 'module.exports = 0;');
+    const assertion = { action: 'assert', selector: '#invoice-24 .amount', property: 'text', expected: '150,000' };
+    const args = { action: 'verify', mode: 'display', url, steps: [assertion] };
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_browser', args, 'before'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_write_file', { path: file, content: 'module.exports = 150000;' }, 'fix'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_shell_exec', { command: 'node --check invoice.cjs' }, 'check'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_browser', args, 'after'))
+      .mockImplementation(() => mockStopStream('The invoice amount now displays 150,000.'));
+    const readings = [];
+    const res = await app.invoke('POST', '/api/chat', {
+      body: { taskCwd: workspaceRoot, messages: [{ role: 'user', content: 'Created an invoice of 150k but it shows 0 in the amount ' + url }] },
+      onEvent(event) {
+        if (event.type !== 'client_tool_pending') return;
+        const ok = fs.readFileSync(file, 'utf8').includes('150000');
+        const actual = ok ? '150,000' : '0';
+        readings.push(actual);
+        const result = { ...browserEvidence, tabId: 'invoice', startUrl: url, url, mode: 'display', ok,
+          checks: [{ ...assertion, matched: 1, visible: true, actual, ok }], steps: [{ action: 'assert', ok }] };
+        void app.invoke('POST', '/api/client-tool-result', { body: { callId: event.callId, result } });
+      },
+    });
+    expect(readings).toEqual(['0', '150,000']);
+    expect(parseSse(res.chunks).find(event => event.type === 'task_result')).toMatchObject({ status: 'DONE', checkStatus: 'browser' });
+  });
 
   it('bridges independent Factory browser journeys through the attached native renderer and cleans up cancellation', async () => {
     let browser;

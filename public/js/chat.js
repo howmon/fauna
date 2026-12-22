@@ -842,7 +842,11 @@ async function sendMessage(opts) {
     if (conv._preparingDraft === input.value) return;
     var queue = conv._messageQueue ||= [];
     if (!queue.length) conv._queuePaused = false;
-    queue.push({ text, attachments, execution: captureExecution(conv, attachments) });
+    var item = { text, attachments, execution: captureExecution(conv, attachments),
+      queueId: 'queued-' + crypto.getRandomValues(new Uint32Array(4)).join('-'),
+      position: Math.max(Date.now(), (queue.at(-1)?.position || 0) + 1) };
+    queue.push(item);
+    saveQueuedItem(conv, item);
     input.value = '';
     clearAttachments({ preservePersistent: true, sent: attachments });
     resizeTextarea(input);
@@ -852,6 +856,55 @@ async function sendMessage(opts) {
     return;
   }
   return dispatchConversationMessage(conv, opts);
+}
+
+function queuePrefix(conv) {
+  return 'fauna-queue-v1:' + JSON.stringify([conv.projectId || null, conv.id]) + ':';
+}
+
+function saveQueuedItem(conv, item) {
+  try {
+    // Never persist agent permissions, prompt snapshots or attachment contents.
+    localStorage.setItem(queuePrefix(conv) + item.queueId, JSON.stringify({
+      text: item.text, position: item.position, attachments: item.attachments.map(a => ({ name: a.name || 'Attachment' })),
+      steerRunId: item.steerRunId, steerId: item.steerId
+    }));
+    item.saved = true;
+  } catch (error) {
+    console.warn('[chat] queue storage unavailable:', error.message);
+    showToast('Queued in this window only. Local storage is unavailable.');
+  }
+}
+
+function forgetQueuedItem(conv, item) {
+  if (!item?.saved) return;
+  try {
+    localStorage.removeItem(queuePrefix(conv) + item.queueId);
+  } catch (error) {
+    console.warn('[chat] queue removal failed:', error.message);
+    showToast('Could not remove the saved queue entry. Check it before resuming.');
+  }
+}
+
+function restoreMessageQueue(conv) {
+  if (conv._messageQueue) return;
+  var prefix = queuePrefix(conv);
+  try {
+    var queue = Object.keys(localStorage).filter(key => key.startsWith(prefix)).map(key => {
+      var entry = JSON.parse(localStorage.getItem(key));
+      var queueId = key.slice(prefix.length);
+      if (!/^queued-\d+-\d+-\d+-\d+$/.test(queueId) || typeof entry.text !== 'string'
+          || !Number.isSafeInteger(entry.position) || !Array.isArray(entry.attachments)) throw new Error('Invalid saved queue entry');
+      return { queueId, position: entry.position, text: entry.text, saved: true, restored: true,
+        attachments: entry.attachments.map(a => ({ name: a.name })), steerId: entry.steerId, steerRunId: entry.steerRunId };
+    });
+    if (!queue.length) return;
+    conv._messageQueue = queue.sort((a, b) => a.position - b.position);
+    conv._queuePaused = true;
+  } catch (error) {
+    console.warn('[chat] queue restore failed:', error.message);
+    showToast('Could not restore saved messages for this conversation.');
+  }
 }
 
 function renderMessageQueue(conv) {
@@ -864,6 +917,8 @@ function renderMessageQueue(conv) {
     var row = document.createElement('div');
     var label = document.createElement('span');
     var status = item.steering ? 'Steering' : conv._queuePaused ? 'Paused' : 'Queued';
+    if (item.restored && item.attachments.length) status = 'Reattach before sending';
+    else if (item.restored && item.steerId) status = 'Check steering before sending';
     label.textContent = status + ' · ' + [item.text, ...item.attachments.map(a => a.name)].filter(Boolean).join(' · ');
     label.title = label.textContent;
     row.appendChild(label);
@@ -875,15 +930,29 @@ function renderMessageQueue(conv) {
       row.appendChild(button);
     }
     if (!item.steering && !item.dispatching) {
-      if (conv._queuePaused && index === 0) action('Resume queue', function() {
+      if (item.restored && (item.attachments.length || item.steerId)) action('Move to draft', function() {
+        var input = document.getElementById('msg-input');
+        if (input.value || state.pendingAttachments.length) return showToast('Clear the current draft first.');
+        input.value = item.text;
+        resizeTextarea(input);
+        forgetQueuedItem(conv, item);
+        conv._messageQueue = queue.filter(entry => entry !== item);
+        renderMessageQueue(conv);
+        showToast(item.steerId ? 'Check whether steering was applied before sending.' : 'Reattach the original files before sending.');
+      });
+      else if (conv._queuePaused && index === 0) action('Resume queue', function() {
+        for (var entry of queue) {
+          if (entry.restored && !entry.attachments.length) entry.execution = captureExecution(conv, []);
+        }
         conv._queuePaused = false;
         renderMessageQueue(conv);
         scheduleMessageQueue(conv);
       });
-      if (conv._streaming && conv._activeRunId && !conv._remoteRun && !conv._waitingForUserAction && !item.attachments.length) {
+      if (!item.restored && conv._streaming && conv._activeRunId && !conv._remoteRun && !conv._waitingForUserAction && !item.attachments.length) {
         action('Steer', function() { steerQueuedMessage(conv, item); });
       }
       action('Remove', function() {
+        forgetQueuedItem(conv, item);
         conv._messageQueue = queue.filter(entry => entry !== item);
         renderMessageQueue(conv);
       });
@@ -895,7 +964,12 @@ function renderMessageQueue(conv) {
 async function steerQueuedMessage(conv, item) {
   var runId = conv._activeRunId;
   if (!runId || !conv._streaming || item.steering || !conv._messageQueue?.includes(item)) return;
-  item.steering = runId + '-' + crypto.getRandomValues(new Uint32Array(3)).join('-');
+  if (item.steerRunId !== runId) {
+    item.steerRunId = runId;
+    item.steerId = runId + '-' + crypto.getRandomValues(new Uint32Array(3)).join('-');
+  }
+  item.steering = item.steerId;
+  saveQueuedItem(conv, item);
   renderMessageQueue(conv);
   try {
     var response = await fetch('/api/agent-runs/' + encodeURIComponent(runId) + '/controls', {
@@ -904,16 +978,17 @@ async function steerQueuedMessage(conv, item) {
     });
     if (!response.ok) throw new Error('HTTP ' + response.status);
   } catch (error) {
-    if (!conv._messageQueue?.includes(item)) return;
+    if (!conv._messageQueue?.includes(item) || item.steerRunId !== runId) return;
     delete item.steering;
-    showToast('Could not steer the run. Message remains queued. ' + error.message);
+    showToast('Steering not confirmed. Message remains queued. ' + error.message);
     renderMessageQueue(conv);
   }
 }
 
 function applyMessageSteer(conv, event) {
-  var item = conv._messageQueue?.find(entry => entry.steering && entry.steering === event.clientId);
+  var item = event.clientId && conv._messageQueue?.find(entry => entry.steerId === event.clientId);
   if (!item) return;
+  forgetQueuedItem(conv, item);
   conv._messageQueue = conv._messageQueue.filter(entry => entry !== item);
   conv.messages.push({ role: 'user', content: item.text, timestamp: Date.now(), turnId: conv._activeTurnId });
   saveConversations();
@@ -921,6 +996,32 @@ function applyMessageSteer(conv, event) {
   if (state.currentId === conv.id) {
     appendMessageDOM('user', item.text, [], true);
     showToast('Steering message applied.');
+  }
+}
+
+async function reconcileMessageSteers(conv, runId, ownsRun) {
+  var pending = conv._messageQueue?.filter(item => item.steerRunId === runId && item.steerId);
+  if (!pending?.length) return;
+  try {
+    var response = await fetch('/api/agent-runs/' + encodeURIComponent(runId), { signal: AbortSignal.timeout(5000) });
+    if (!response.ok) throw new Error('HTTP ' + response.status);
+    var { run } = await response.json();
+    if (run?.id !== runId || run.conversationId !== conv.id || !Array.isArray(run.controls)) {
+      throw new Error('Missing or mismatched steering receipt');
+    }
+    if (!ownsRun()) return;
+    for (var item of pending) {
+      var receipt = run.controls.find(control => control.action === 'steer' && control.payload?.clientId === item.steerId);
+      if (receipt?.status === 'applied') applyMessageSteer(conv, receipt.payload);
+      else if (!['completed', 'failed', 'cancelled'].includes(run.status)) {
+        throw new Error('Run has not ended');
+      }
+    }
+  } catch (error) {
+    if (!ownsRun()) return;
+    conv._queuePaused = true;
+    console.warn('[chat] steering reconciliation failed:', error.message);
+    if (state.currentId === conv.id) showToast('Queue paused. Check whether steering was applied before resuming.');
   }
 }
 
@@ -935,6 +1036,11 @@ function scheduleMessageQueue(conv) {
     if ((typeof hasActiveShellWorkForCurrentConversation === 'function' && hasActiveShellWorkForCurrentConversation(conv.id))
         || (typeof hasPendingShellVerificationForCurrentConversation === 'function' && hasPendingShellVerificationForCurrentConversation(conv.id))) {
       scheduleMessageQueue(conv);
+      return;
+    }
+    if (item.restored && (!item.execution || item.attachments.length || item.steerId)) {
+      conv._queuePaused = true;
+      renderMessageQueue(conv);
       return;
     }
     if (item.execution.projectId !== (conv.projectId || null)) {
@@ -1121,6 +1227,14 @@ async function sendConversationMessage(conv, opts) {
   // Inject live system context when the message is about system tasks
   var sysContext = await gatherSystemContext(text, conv);
   if (opts.queued && conv._queuePaused) return;
+  if (opts.queued?.saved) {
+    var savedItem = JSON.parse(localStorage.getItem(queuePrefix(conv) + opts.queued.queueId));
+    if (!savedItem || savedItem.steerId !== opts.queued.steerId) {
+      conv._messageQueue = conv._messageQueue.filter(item => item !== opts.queued);
+      renderMessageQueue(conv);
+      return showToast('This queued message was already handled in another window.');
+    }
+  }
   if ((!opts.queued && state.currentId !== conv.id) || getConv(conv.id) !== conv || conv._streaming || execution.projectId !== (conv.projectId || null)) {
     showToast('Conversation changed. Your message was not sent.');
     return;
@@ -1199,7 +1313,7 @@ async function sendConversationMessage(conv, opts) {
   }
   delete conv._preparingDraft;
   if (state.currentId === conv.id) forceScrollBottom();
-  await streamResponse(conv, execution);
+  await streamResponse(conv, execution, opts.queued);
 }
 
 // ── Multi-chip composition ────────────────────────────────────────────────
@@ -1495,7 +1609,7 @@ async function runMultiChipComposition(agentNames, userMessage, conv, attachment
   }
 }
 
-async function streamResponse(conv, execution) {
+async function streamResponse(conv, execution, queuedItem) {
   var convId = conv.id;
   if (getConv(convId) !== conv) return dbg('Skipped stream for removed conversation', 'warn');
   if (conv._streaming) return dbg('Skipped duplicate stream for conversation ' + convId, 'warn');
@@ -1509,9 +1623,9 @@ async function streamResponse(conv, execution) {
   conv._streamingStart = Date.now();
   conv._cancelled = false;
   conv._abortController = new AbortController();
-  conv._activeRunId = (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function')
+  conv._activeRunId = queuedItem?.queueId || ((typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function')
     ? 'run-' + crypto.randomUUID()
-    : 'run-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
+    : 'run-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10));
   var runController = conv._abortController;
   execution.runId = conv._activeRunId;
   if (isActive()) setBusy(true);
@@ -1793,8 +1907,10 @@ async function streamResponse(conv, execution) {
 
   function _updateLiveToolActivityResult(evt) {
     var entry = evt.callId && _activityEntryByCallId[evt.callId];
-    if (!entry || !entry.step) return;
+    if (!entry) return;
+    if (evt.browserResult && entry.activity?.toolName === 'fauna_browser') entry.activity.browserResult = evt.browserResult;
     entry.resultSummary = String(evt.summary || '');
+    if (!entry.step) return;
     entry.progress = '';
     updateActivityStepDetail(entry.step, _activityEntryDetail(entry));
     entry.step.entry.dataset.completed = '1';
@@ -2320,11 +2436,20 @@ async function streamResponse(conv, execution) {
           _touchStreamActivity();
 
           if (evt.type === 'run_started' && evt.runId) {
+            if (queuedItem?.queueId === evt.runId) forgetQueuedItem(conv, queuedItem);
             conv._activeRunId = evt.runId;
             conv.lastRunId = evt.runId;
             renderMessageQueue(conv);
           }
           if (evt.type === 'steer_applied') applyMessageSteer(conv, evt);
+          if (evt.type === 'error' && ['conversation_busy', 'duplicate_run', 'run_creation_failed', 'action_outcome_unknown'].includes(evt.code)) {
+            if (conv._messageQueue?.length) conv._queuePaused = true;
+            if (queuedItem && evt.code === 'duplicate_run') forgetQueuedItem(conv, queuedItem);
+            else if (queuedItem) {
+              conv._messageQueue.unshift(queuedItem);
+              conv._queuePaused = true;
+            }
+          }
 
           // Close any open shell-output fence before non-output events
           if (evt.type !== 'tool_output' && buffer.includes('```shell-output\n')) {
@@ -2476,6 +2601,9 @@ async function streamResponse(conv, execution) {
               }
             })(evt);
           }
+          if (evt.type === 'tool_permission_resolved' && conv._permissionCallId === evt.callId) {
+            conv._closePermission?.();
+          }
           if (evt.type === 'tool_permission_request') {
             // Legacy mode (no callId): server emits as a passive notice and auto-allows.
             // RPC mode (callId present, FAUNA_PROMPT_PERMISSION=1): show a modal and POST
@@ -2490,7 +2618,6 @@ async function streamResponse(conv, execution) {
                 box.style.cssText = 'max-width:520px;background:#1e1e1e;color:#e6e6e6;border:1px solid #555;border-radius:8px;padding:18px 20px;box-shadow:0 10px 30px rgba(0,0,0,0.5);';
                 var argsPreview = '';
                 try { argsPreview = JSON.stringify(ev.args || {}, null, 2); } catch (_) { argsPreview = String(ev.args || ''); }
-                if (argsPreview.length > 1200) argsPreview = argsPreview.slice(0, 1200) + '\n…(truncated)';
                 box.innerHTML =
                   '<div style="font-size:14px;font-weight:600;margin-bottom:6px;">Tool permission requested</div>' +
                   '<div style="font-size:13px;margin-bottom:10px;opacity:0.85;">' +
@@ -2501,28 +2628,52 @@ async function streamResponse(conv, execution) {
                   argsPreview.replace(/[<>&]/g, function(c){ return c==='<'?'&lt;':c==='>'?'&gt;':'&amp;'; }) +
                   '</pre>' +
                   '<div style="display:flex;gap:8px;justify-content:flex-end;">' +
+                  (ev.durable ? '<button data-act="later" class="settings-row-btn">Review later</button>' : '') +
                   '<button data-act="deny"  style="padding:6px 14px;border-radius:4px;border:1px solid #888;background:#2a2a2a;color:#eee;cursor:pointer;">Deny</button>' +
                   '<button data-act="allow" style="padding:6px 14px;border-radius:4px;border:1px solid #4a90e2;background:#4a90e2;color:#fff;cursor:pointer;font-weight:600;">Allow</button>' +
                   '</div>';
                 bd.appendChild(box);
                 var decided = false;
+                function closePermission() {
+                  bd.remove();
+                  if (conv._permissionCallId !== ev.callId) return;
+                  delete conv._permissionCallId;
+                  delete conv._closePermission;
+                  delete conv._deferPermission;
+                  delete conv._denyPermission;
+                }
+                function deferPermission() {
+                  bd.remove();
+                  showToast('Permission pending for ' + conv.title + '. Review it in Developer tools → Runs.');
+                }
                 function reply(decision) {
                   if (decided) return;
                   decided = true;
-                  delete conv._denyPermission;
-                  try { bd.remove(); } catch (_) {}
+                  closePermission();
                   fetch('/api/tool-permission-result', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ callId: ev.callId, decision: decision }),
-                  }).catch(function(e) { dbg('tool-permission-result post failed: ' + e.message, 'err'); });
+                  }).then(function(response) {
+                    if (!response.ok) throw new Error('HTTP ' + response.status);
+                  }).catch(function(e) {
+                    dbg('tool-permission-result post failed: ' + e.message, 'err');
+                    showToast('Permission decision not confirmed. Check Runs.');
+                  });
+                }
+                conv._permissionCallId = ev.callId;
+                conv._closePermission = closePermission;
+                conv._denyPermission = function() { reply('deny'); };
+                if (ev.durable) {
+                  conv._deferPermission = deferPermission;
+                  box.querySelector('[data-act="later"]').addEventListener('click', deferPermission);
                 }
                 if (!isActive()) {
+                  if (ev.durable) return deferPermission();
                   reply('deny');
                   showToast('Permission declined for background chat: ' + conv.title);
                   return;
                 }
-                conv._denyPermission = function() { reply('deny'); };
                 box.querySelector('[data-act="allow"]').addEventListener('click', function(){ reply(isActive() ? 'allow' : 'deny'); });
                 box.querySelector('[data-act="deny"]').addEventListener('click',  function(){ reply('deny');  });
                 bd.addEventListener('click', function(e){ if (e.target === bd) reply('deny'); });
@@ -2731,6 +2882,10 @@ async function streamResponse(conv, execution) {
               var envelope = missedEvents[recoveryIndex];
               lastRunEventId = Math.max(lastRunEventId, Number(envelope.id) || 0);
               var recoveredEvent = envelope.data || {};
+              if (recoveredEvent.type === 'tool_permission_resolved' && conv._permissionCallId === recoveredEvent.callId) {
+                conv._closePermission?.();
+              }
+              if (recoveredEvent.type === 'run_started' && queuedItem?.queueId === recoveredEvent.runId) forgetQueuedItem(conv, queuedItem);
               if (recoveredEvent.type === 'steer_applied') applyMessageSteer(conv, recoveredEvent);
               if (recoveredEvent.type === 'content') buffer += recoveredEvent.content || '';
               if (recoveredEvent.type === 'task_result') _taskOutcome = { status: recoveredEvent.status, checkStatus: recoveredEvent.checkStatus };
@@ -3117,6 +3272,9 @@ async function streamResponse(conv, execution) {
     if (!conv._streaming) delete msgEl.dataset.streamingLive;
     if (typeof trackConversationMessageDOM === 'function') trackConversationMessageDOM(convId, aiMsg, msgEl);
     if (typeof releaseInactiveConversationDoms === 'function') releaseInactiveConversationDoms();
+    if (ownsRun() && conv._messageQueue?.some(item => item.steerRunId === execution.runId)) {
+      await reconcileMessageSteers(conv, execution.runId, ownsRun);
+    }
     if (ownsRun()) {
       conv._messageQueue?.forEach(item => { delete item.steering; });
       renderMessageQueue(conv);

@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 
 const digest = value => crypto.createHash('sha256').update(value).digest('hex').slice(0, 24);
-export const OUTPUT_FILE_RE = /^(?:(?<project>[a-f0-9]{24})-(?<conversation>[a-f0-9]{24})-(?<run>[a-f0-9]{24})-)?(?<hash>[a-f0-9]{12})\.txt$/;
+export const OUTPUT_FILE_RE = /^(?:(?<project>[a-f0-9]{24})-(?<conversation>[a-f0-9]{24})-(?<run>[a-f0-9]{24})-(?:[a-f0-9]{24}-)?)?(?<hash>[a-f0-9]{12})\.txt$/;
 
 export function normalizeOutputScope(scope) {
   if (scope == null) return null;
@@ -15,13 +15,15 @@ export function normalizeOutputScope(scope) {
   return { projectId: scope.projectId, conversationId: scope.conversationId || null, runId: scope.runId };
 }
 
-export function outputFileName(hash, scope) {
+export function outputFileName(hash, scope, observation) {
   if (typeof hash !== 'string' || !/^[a-f0-9]{12}$/i.test(hash)) {
     throw new TypeError('Expected a 12-character hexadecimal output hash.');
   }
   const normalized = normalizeOutputScope(scope);
   const prefix = normalized ? [normalized.projectId, normalized.conversationId || '', normalized.runId].map(digest).join('-') + '-' : '';
-  return `${prefix}${hash.toLowerCase()}.txt`;
+  const key = normalized && observation?.callId
+    ? digest(JSON.stringify([observation.callId, observation.stepId])) + '-' : '';
+  return `${prefix}${key}${hash.toLowerCase()}.txt`;
 }
 
 export function matchesOutputScope(name, scope, visibility = 'conversation') {

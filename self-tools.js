@@ -40,6 +40,7 @@ import { buildCatalog, routeSkill, attachEmbeddings } from './lib/skill-catalog.
 import { routeEngineeringFlow } from './lib/engineering-flow.js';
 import { recordRoutingDecision, recordRoutingOutcome } from './lib/routing-evidence.js';
 import { validateTicketPlan } from './lib/ticket-plan.js';
+import { planFrontier, validatePlanDependencies } from './lib/task-plan.js';
 import { validateCodeReviewReport } from './lib/code-review-report.js';
 import { validateDiagnosisReport } from './lib/diagnosis-report.js';
 import { buildEngineeringContract } from './lib/engineering-contract.js';
@@ -140,7 +141,7 @@ export function getActivePlanForConv(convId) {
   if (!convId) return null;
   const state = _activePlansByConv.get(convId);
   if (!state || !Array.isArray(state.items) || !state.items.length) return null;
-  return { items: state.items, explanation: state.explanation || '' };
+  return { items: state.items, explanation: state.explanation || '', goal: state.goal };
 }
 
 const HOME = os.homedir();
@@ -166,7 +167,7 @@ const _WORKSPACE_SCOPED_TOOLS = new Set([
   'fauna_read_file', 'fauna_write_file', 'fauna_write_files', 'fauna_write_offloaded',
   'fauna_replace_string', 'fauna_apply_patch', 'fauna_file_search', 'fauna_grep',
   'fauna_workspace_search', 'fauna_language_diagnostics', 'fauna_symbols',
-  'fauna_definition', 'fauna_references', 'fauna_rename_symbol', 'fauna_shell_exec',
+  'fauna_definition', 'fauna_references', 'fauna_rename_symbol', 'fauna_shell_exec', 'fauna_test_results',
 ]);
 
 export function scopeSelfToolArgs(toolName, args, cwd) {
@@ -1789,7 +1790,7 @@ export const SELF_TOOL_DEFS = [
     type: 'function',
     function: {
       name: 'fauna_test_results',
-      description: 'Run a test command or parse supplied test output into structured failures and summary data. Supports Vitest/Jest-like, pytest, and go test output patterns.',
+      description: 'Run a test command or parse supplied test output. Only directly executed supported checks can provide host work-item evidence; supplied output is never proof.',
       parameters: {
         type: 'object',
         properties: {
@@ -2319,7 +2320,7 @@ export const SELF_TOOL_DEFS = [
         properties: {
           action: {
             type: 'string',
-            description: 'Core actions: navigate, back, forward, reload, click, type, extract, evaluate, screenshot, scroll, wait, new-tab, switch-tab, close-tab, list-tabs, console-logs, verify. Isolated target also supports fill-form, hover, drag, select, press, network, clear-console, handle-dialog, file-upload. For isolated interactions, take a fresh extract snapshot after opening a menu or popover and use its ref. verify executes an internal UI journey and checks DOM outcomes and console errors. Compatibility aliases: eval, fill, tab-new, tab-switch, tab-close, tab-list.',
+            description: 'Core actions: navigate, back, forward, reload, click, type, select, hover, snapshot, extract, evaluate, screenshot, scroll, wait, new-tab, switch-tab, close-tab, list-tabs, console-logs, verify. Internal snapshot lists controls, selectors, refs, options and table cells; narrow with selector. Use it before interacting, not guessed selectors. Internal select supports native selects and linked ARIA comboboxes by exact label. Isolated target also supports fill-form, drag, press, network, clear-console, handle-dialog, file-upload. For isolated interactions, take a fresh extract snapshot after opening a menu or popover and use its ref. Compatibility aliases: eval, fill, tab-new, tab-switch, tab-close, tab-list.',
           },
           target: { type: 'string', enum: ['internal', 'isolated', 'extension'], description: 'Explicit browser ownership boundary. Defaults to internal. Use isolated for Playwright automation and extension only for an attached user browser tab.' },
           url: { type: 'string', description: 'URL for navigate / new-tab.' },
@@ -2328,7 +2329,8 @@ export const SELF_TOOL_DEFS = [
           js: { type: 'string', description: 'JavaScript to run for the evaluate action.' },
           tabId: { type: 'string', description: 'Tab id for switch-tab / close-tab.' },
           waitMs: { type: 'number', description: 'Milliseconds to wait for the wait action.' },
-          ref: { type: 'string', description: 'Structured snapshot reference for isolated click/type/hover/select actions.' },
+          ref: { type: 'string', description: 'Fresh snapshot reference for standalone internal or isolated click/type/hover/select. For verify use CSS selectors, since verification reloads the page.' },
+          mode: { type: 'string', enum: ['journey', 'display'], description: 'For verify: default journey requires interaction. For an existing displayed value use display with only exact visible single-element text/value assertions. Never substitutes for testing an interaction.' },
           label: { type: 'string', description: 'Human-readable element or field description for isolated interactions.' },
           key: { type: 'string', description: 'Key for the isolated press action.' },
           value: { type: 'string', description: 'Value for isolated type/select actions.' },
@@ -3197,7 +3199,9 @@ export const SELF_TOOL_DEFS = [
             items: {
               type: 'object',
               properties: {
-                id: { type: 'number', description: 'Sequential 1-based id.' },
+                id: { type: 'integer', minimum: 1, description: 'Stable 1-based step ID. Keep IDs when extending the plan.' },
+                dependsOn: { type: 'array', items: { type: 'integer', minimum: 1 },
+                  description: 'Direct prerequisite step IDs. Start or complete this step only after they are completed. Omit for independent steps.' },
                 title: { type: 'string', description: 'Concise action-oriented label (3-7 words).' },
                 status: { type: 'string', enum: ['not-started', 'in-progress', 'completed', 'cancelled'] },
               },
@@ -3207,21 +3211,22 @@ export const SELF_TOOL_DEFS = [
           explanation: { type: 'string', description: 'Optional rationale for plan changes (added items, reorders, status flips). Required when you cancel an item.' },
           workItems: {
             type: 'array',
-            description: 'Register/update concrete requirements separately from checklist steps. Register relevant source, test, provider and token files BEFORE running checks. IDs/titles/classification/verification targets cannot be replaced; omitted items remain tracked. Verified items require current host evidence IDs returned by checks, not model-authored proof. Coverage mapping remains an assistant assessment.',
+            description: 'Register new requirements with id, title, status and task-root-relative files BEFORE checks. For updates send only id, status and current host evidenceIds; omit title and files to preserve them. Never replace requirements or weaken verification. Omitted items remain tracked. Coverage mapping remains an assistant assessment.',
             items: {
               type: 'object',
               properties: {
                 id: { type: 'string' },
                 title: { type: 'string' },
                 status: { type: 'string', enum: ['pending', 'implemented', 'verified', 'deferred', 'blocked'] },
-                kind: { type: 'string', enum: ['required', 'duplicate', 'already-resolved', 'suggestion'] },
+                kind: { type: 'string', enum: ['required', 'duplicate', 'already-resolved', 'suggestion'],
+                  description: 'For already-resolved feedback, verify existing behavior and cite only current host check IDs. A reason alone is not proof.' },
                 verification: { type: 'string', enum: ['behavior', 'static', 'browser'], description: 'Defaults to behavior: run a direct supported test runner (node --test file.test.mjs, vitest run, Jest, pytest, etc.). Inline node -e probes are not test-runner evidence; place assertions in a focused test file. Browser requires the native journey; static/syntax checks cannot prove behavior.' },
                 files: { type: 'array', items: { type: 'string' } },
                 evidenceIds: { type: 'array', items: { type: 'string' } },
                 reason: { type: 'string' },
                 relatedTo: { type: 'string', description: 'Required-item ID covered by a duplicate comment.' },
               },
-              required: ['id', 'title', 'status', 'files'],
+              required: ['id', 'status'],
             },
           },
         },
@@ -3801,6 +3806,9 @@ export const SELF_TOOL_DEFS = [
           offset: { type: 'integer', minimum: 0, description: 'UTF-8 byte offset; start at 0, then use the returned nextOffset.' },
           limit: { type: 'integer', minimum: 4, maximum: OUTPUT_PAGE_MAX_BYTES, description: 'Maximum bytes per page. Defaults to 4096. Pages never split a UTF-8 character.' },
           sourceId: { type: 'string', description: 'Exact source ID from fauna_search_outputs.' },
+          sourceRunId: { type: 'string', description: 'Require this original run ID within the selected scope.' },
+          stepId: { type: 'integer', minimum: 1, description: 'Require this active checklist step at observation time.' },
+          callId: { type: 'string', description: 'Require this original tool call ID. Recalled data is not a new check.' },
           scope: { type: 'string', enum: ['run', 'conversation', 'project'], description: 'Search boundary inside the active project; defaults to conversation.' },
         },
         required: ['hash'],
@@ -4392,7 +4400,7 @@ export async function executeSelfTool(toolName, args, context = {}) {
         : trustedBrowserArgs;
       return context.callClientTool('browser', browserArgs, { timeoutMs: 60000 }).then(
         function(result) {
-          if (typeof result === 'string' && result.length > 8000) {
+          if (typeof result === 'string' && result.length > 8000 && !['snapshot', 'verify', 'extract', 'select'].includes(args.action)) {
             return result.slice(0, 8000) + '\n…[truncated ' + (result.length - 8000) + ' chars]';
           }
           return typeof result === 'string' ? result : JSON.stringify(result);
@@ -4507,7 +4515,8 @@ export async function executeSelfTool(toolName, args, context = {}) {
 
     case 'fauna_test_results':
       if (args.output) return JSON.stringify({ ok: true, ...parseTestResults(args.output) });
-      return JSON.stringify(await runTestResults({ cwd: args.cwd || context.cwd || process.cwd(), command: args.command, timeoutMs: args.timeoutMs, runShell: context.runShell }));
+      return JSON.stringify(await runTestResults({ cwd: args.cwd || context.cwd || process.cwd(), command: args.command,
+        timeoutMs: args.timeoutMs, runShell: context.runShell, structured: context.structuredTestResults }));
 
     case 'fauna_get_agent_instructions': {
       const name = String(args.name || context.activeAgentName || '').replace(/[^a-zA-Z0-9_-]/g, '');
@@ -5668,13 +5677,18 @@ ${cardsHtml}
     // ── Plan (TODOs) ──
     case 'fauna_plan': {
       const items = Array.isArray(args.items) ? args.items : [];
-      if (!items.length) return JSON.stringify({ ok: false, error: 'items required (non-empty array)' });
+      if (!items.length) return JSON.stringify({ ok: false, refused: true, error: 'items required (non-empty array)' });
+      if (items.length > 256) return JSON.stringify({ ok: false, refused: true, error: 'At most 256 plan steps are supported.' });
       const norm = [];
       const errors = [];
       let inProgress = 0;
       for (let i = 0; i < items.length; i++) {
         const it = items[i] || {};
-        const id = Number.isFinite(it.id) ? it.id : i + 1;
+        const id = it.id === undefined ? i + 1 : it.id;
+        if (!Number.isSafeInteger(id) || id < 1) errors.push(`item ${i + 1}: invalid step ID`);
+        if (it.dependsOn !== undefined && (!Array.isArray(it.dependsOn) || it.dependsOn.some(dep => !Number.isSafeInteger(dep) || dep < 1))) {
+          errors.push(`item ${i + 1}: dependsOn must contain positive step IDs`);
+        }
         const title = String(it.title || '').trim();
         const status = String(it.status || 'not-started');
         if (!title) errors.push(`item ${i + 1}: missing title`);
@@ -5682,10 +5696,10 @@ ${cardsHtml}
           errors.push(`item ${i + 1}: invalid status "${status}"`);
         }
         if (status === 'in-progress') inProgress++;
-        norm.push({ id, title, status });
+        norm.push({ id, title, status, ...(Array.isArray(it.dependsOn) ? { dependsOn: [...it.dependsOn] } : {}) });
       }
       if (inProgress > 1) errors.push(`exactly one item may be in_progress at a time (found ${inProgress})`);
-      if (errors.length) return JSON.stringify({ ok: false, error: errors.join('; '), plan: norm });
+      if (errors.length) return JSON.stringify({ ok: false, refused: true, error: errors.join('; '), plan: norm });
       // Soft check: every plan must end with a verification/testing step.
       // We don't reject — just surface a hint back to the model so it adds one.
       const VERIFY_RE = /\b(verif|test|confirm|validat|smoke|e2e|qa|check|prove)/i;
@@ -5699,7 +5713,7 @@ ${cardsHtml}
       // must either (a) flip statuses on the SAME items or (b) extend the
       // existing list by appending new ones — never replace it with a
       // disjoint shorter list because a step failed.
-      try {
+      {
         // Per-conversation persistence so the guard survives the client's
         // plan auto-continue mechanism, which posts a fresh /api/chat
         // request (and thus a fresh selfToolContext) each hop. Without
@@ -5708,11 +5722,17 @@ ${cardsHtml}
         const convId = context && context.convId;
         if (convId && context._activePlanState === undefined) {
           const stored = _activePlansByConv.get(convId);
-          if (stored) context._activePlanState = stored;
+          if (stored && stored.goal === context.taskGoal) context._activePlanState = stored;
         }
         const prev = context && context._activePlanState;
-        if (prev && Array.isArray(prev.items)
-          && prev.items.some(item => !['completed', 'cancelled'].includes(item.status))) {
+        const active = Array.isArray(prev?.items) && prev.items.some(item => !['completed', 'cancelled'].includes(item.status));
+        const dependencyError = validatePlanDependencies(norm, active ? prev.items : null);
+        if (dependencyError) return JSON.stringify({ ok: false, refused: true, error: dependencyError, activePlan: prev?.items });
+        if (norm.some(item => item.dependsOn?.length) && !String(args.explanation || '').trim()
+          && norm.some(item => item.status === 'cancelled' && !prev?.items?.some(old => old.id === item.id && old.status === 'cancelled'))) {
+          return JSON.stringify({ ok: false, refused: true, error: 'Explain why each cancelled step is no longer needed.' });
+        }
+        if (active) {
           const norm_ = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
           const prevTitles = new Set(prev.items.map(it => norm_(it.title)));
           const newTitles  = norm.map(it => norm_(it.title));
@@ -5731,7 +5751,7 @@ ${cardsHtml}
             });
           }
         }
-      } catch (_) { /* non-fatal */ }
+      }
       let coverage;
       if (args.workItems !== undefined) {
         if (typeof context.updateTaskCoverage !== 'function') {
@@ -5762,7 +5782,7 @@ ${cardsHtml}
       const _convForEmit = (context && context.convId) || null;
       const _planSig = JSON.stringify({
         e: String(args.explanation || ''),
-        i: norm.map(it => ({ id: it.id, t: it.title, s: it.status })),
+        i: norm,
       });
       const _prevSig = _convForEmit ? _lastPlanEmitSigByConv.get(_convForEmit) : null;
       const _planChanged = _planSig !== _prevSig;
@@ -5786,6 +5806,7 @@ ${cardsHtml}
       return JSON.stringify({
         ok: true,
         items: norm,
+        ...planFrontier(norm),
         ...(coverage ? { coverage } : {}),
         summary: `${done}/${total} complete${cur ? `; current: ${cur.title}` : ''}`,
         hint: verifyHint || undefined,
@@ -6592,9 +6613,10 @@ ${cardsHtml}
     case 'fauna_retrieve_output': {
       try {
         const page = await retrieveOutputPage(args.hash, { offset: args.offset, limit: args.limit,
+          sourceRunId: args.sourceRunId, stepId: args.stepId, callId: args.callId,
           scope: context.outputScope, visibility: args.scope, sourceId: args.sourceId });
         if (page == null) {
-          return JSON.stringify({ ok: false, error: `No offloaded output found for hash "${args.hash}". It may have expired or never been stashed.` });
+          return JSON.stringify({ ok: false, code: 'not_found', error: `No offloaded output found for hash "${args.hash}" with these selectors. It may have expired or never been stashed.` });
         }
         return JSON.stringify({ ok: true, ...page });
       } catch (error) {

@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createTaskCoverage } from '../server/lib/task-coverage.js';
+import { correctedPreflight, deploymentObservation, validationCommandKeys } from '../lib/verification-command.js';
 
 describe('host-observed requirement coverage', () => {
   let root, coverage;
@@ -20,6 +21,86 @@ describe('host-observed requirement coverage', () => {
     ledger.recordCheck({ id, command, cwd: root, result, files: ledger.capture() });
   const verify = (ledger, evidenceIds = ['test']) =>
     ledger.update([{ ...requirement, status: 'verified', evidenceIds }]);
+
+  it('compares registered claims with only fresh host citations without changing the existing decision', () => {
+    observe(coverage);
+    expect(verify(coverage, ['invented', 'test', 'test']).ok).toBe(true);
+    expect(coverage.update([{ id: 'prior', title: 'Already fixed', kind: 'already-resolved',
+      reason: 'Reported as resolved', files: ['library.mjs'] }]).ok).toBe(true);
+    expect(coverage.report()).not.toHaveProperty('shadowAssessment');
+    expect(coverage.report({ shadow: true })).toMatchObject({ complete: true, shadowAssessment: {
+      supported: false, differsFromCoverage: true, outcomes: [
+        { id: 'fragments', status: 'satisfied', evidenceIds: ['test'] },
+        { id: 'prior', status: 'unknown', reason: 'missing_evidence', evidenceIds: [] },
+      ],
+    } });
+    fs.writeFileSync(path.join(root, 'library.mjs'), 'export const value = 3;\n');
+    expect(coverage.report({ shadow: true }).shadowAssessment.outcomes[0]).toMatchObject({
+      status: 'unknown', reason: 'stale_evidence', evidenceIds: [],
+    });
+  });
+
+  it('requires proof for already-resolved feedback and repairs mixed citations without re-execution', () => {
+    const strict = createTaskCoverage({ root, enforceAssessment: true });
+    const prior = { ...requirement, kind: 'already-resolved', reason: 'Already implemented' };
+    expect(strict.update([prior]).coverage).toMatchObject({
+      complete: false, workflowComplete: false, unresolved: [prior.id],
+    });
+    observe(strict);
+    const cite = evidenceIds => strict.update([{ ...prior, status: 'verified', evidenceIds }]);
+    expect(cite(['test', 'invented'])).toMatchObject({ ok: false, error: expect.stringContaining('only current evidence IDs: test') });
+    expect(cite(['test']).coverage).toMatchObject({ complete: true, workflowComplete: true });
+    const resumed = createTaskCoverage({ root, enforceAssessment: true, previous: strict.snapshot() });
+    expect(resumed.report().unresolved).toEqual([prior.id]);
+    observe(strict, 'retry', 'node --test library.test.mjs', { ok: false, exitCode: 1 });
+    expect(strict.report({ shadow: true })).toMatchObject({ complete: false,
+      shadowAssessment: { enforced: true, outcomes: [{ status: 'unknown', reason: 'stale_evidence' }] } });
+  });
+
+  it('resolves a package-qualified registration without weakening dependency or freshness checks', () => {
+    const dir = path.join(root, 'server');
+    fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(dir, 'feature.js'), 'module.exports = 1;');
+    const ledger = createTaskCoverage({ root: dir });
+    const item = { id: 'deployment-validation', title: 'Verify behavior', files: ['server/feature.js'] };
+    expect(ledger.update([item]).coverage.items[0].files).toEqual(['feature.js']);
+    ledger.recordCheck({ id: 'test', command: 'node --test', result: passed });
+    expect(ledger.update([{ id: item.id, files: [] }])).toMatchObject({ ok: false,
+      registered: [{ files: ['feature.js'], eligibleIds: ['test'] }] });
+    expect(ledger.update([{ id: item.id, status: 'verified', evidenceIds: ['test'] }]).coverage.complete).toBe(true);
+    fs.unlinkSync(path.join(dir, 'feature.js'));
+    expect(ledger.report().complete).toBe(false);
+  });
+
+  it('recognizes the fail-fast deployment test wrapper, not masked failures or stale package scripts', () => {
+    const pkg = path.join(root, 'package.json');
+    const nested = path.join(root, 'server', 'package.json');
+    fs.mkdirSync(path.dirname(nested));
+    fs.writeFileSync(nested, JSON.stringify({ scripts: { test: 'node --test tests/*.test.js' } }));
+    const wrapper = script => fs.writeFileSync(pkg, JSON.stringify({ scripts: {
+      'verify:deployment': script, test: 'npm --prefix server test',
+    } }));
+    fs.writeFileSync(path.join(root, 'server', 'feature.js'), 'module.exports = 1;');
+    coverage.update([{ ...requirement, files: ['library.mjs', 'server/feature.js'] }]);
+    const check = id => observe(coverage, id, 'npm run verify:deployment', { ...passed, stdout: 'ℹ pass 35' });
+    wrapper('git diff --check || npm test');
+    expect(check('masked').ok).toBe(false);
+    wrapper('git diff --check && node --check library.mjs && npm test');
+    expect(check('suite')).toMatchObject({ kind: 'behavior', ok: true });
+    expect(coverage.update([{ id: requirement.id, status: 'verified', evidenceIds: ['suite'] }]).ok).toBe(true);
+    fs.writeFileSync(nested, '{}');
+    expect(coverage.report().complete).toBe(false);
+  });
+
+  it('keeps command reports separate from test proof and does not cache a chain as a bare test', () => {
+    const result = { ...passed, stdout: 'pm2=online pid=123\nlocal=200 public=503\nhashes=match' };
+    expect(deploymentObservation('ssh host check', result)).toEqual({
+      source: 'command-output', service: 'online', local: 200, public: 503, artifacts: 'match',
+    });
+    expect(deploymentObservation('ssh host check', { ...result, exitCode: 1 })).toBeNull();
+    expect(validationCommandKeys('sha256sum library.mjs && npm test', root)).not.toEqual(validationCommandKeys('npm test', root));
+    expect(correctedPreflight('sha256sum library.mjs && npm test', root, { exitCode: 1, stderr: 'Assertion failed' })).toBeNull();
+  });
 
   it('accepts direct Laravel tests but not empty, compound or failed runs', () => {
     const command = 'php artisan test tests/Feature/InvoiceServiceChargeTest.php';
@@ -122,6 +203,9 @@ describe('host-observed requirement coverage', () => {
     observe(coverage);
     verify(coverage);
     expect(coverage.report().complete).toBe(true);
+    expect(coverage.report({ shadow: true }).shadowAssessment.outcomes[1]).toMatchObject({
+      id: 'duplicate', status: 'satisfied', reason: 'verified_duplicate', evidenceIds: ['test'],
+    });
   });
 
   it('rejects outside-workspace dependencies, unrelated execution and model-shaped browser proof', () => {
@@ -160,12 +244,16 @@ describe('host-observed requirement coverage', () => {
     expect(staged.update([{ ...requirement, status: 'blocked', reason: 'The user postponed this fix.' }]).ok).toBe(true);
     expect(staged.report()).toMatchObject({ complete: true, workflowComplete: false,
       deferredByUser: ['fragments'], items: [{ scope: 'deferred-by-user', checksCurrent: false }] });
+    expect(staged.report({ shadow: true }).shadowAssessment.outcomes[0].status).toBe('excluded');
     fs.writeFileSync(path.join(root, 'library.mjs'), 'export const changed = true;');
     expect(staged.report()).toMatchObject({ complete: false,
       constraintViolations: [{ id: 'fragments' }] });
     observe(staged);
     verify(staged);
     expect(staged.report().complete).toBe(false);
+    expect(staged.report({ shadow: true }).shadowAssessment.outcomes[0]).toMatchObject({
+      status: 'unmet', reason: 'constraint_violation', evidenceIds: [],
+    });
   });
 
   it('retains user deferrals across continuations and activates them only on a later explicit implementation request', () => {

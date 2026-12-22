@@ -28,6 +28,7 @@ export function descriptorFromTool(definition, metadata = {}) {
     name: tool.name,
     summary: tool.summary,
     schemaRef: metadata.schemaRef || tool.name,
+    schemaVersion: crypto.createHash('sha256').update(JSON.stringify(tool.schema)).digest('hex').slice(0, 16),
     cluster: metadata.cluster || 'custom',
     aliases: Object.freeze(metadata.aliases || []),
     deferred: metadata.deferred ?? !CORE_NAMES.has(tool.name),
@@ -46,7 +47,7 @@ export class ToolCatalog {
       .map(definition => descriptorFromTool(definition, metadata[normalizedDefinition(definition).name] || {}))
       .filter(descriptor => descriptor.name);
     this.byName = new Map(this.descriptors.map(descriptor => [descriptor.name, descriptor]));
-    this.version = crypto.createHash('sha256').update(this.descriptors.map(item => `${item.name}:${item.summary}`).join('\n')).digest('hex').slice(0, 16);
+    this.version = crypto.createHash('sha256').update(this.descriptors.map(item => `${item.name}:${item.schemaVersion}:${item.summary}`).join('\n')).digest('hex').slice(0, 16);
   }
 
   visible(policyAllows = () => true) {

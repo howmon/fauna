@@ -4,8 +4,59 @@ import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
 import { pathToFileURL } from 'node:url';
-import { chromium } from 'playwright-core';
+import { chromium, _electron } from 'playwright-core';
 import { passedBrowserVerification } from '../lib/browser-verification.js';
+
+it.runIf(process.platform === 'darwin')('waits for an attached Electron guest and a delayed invoice control', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'fauna-electron-dom-'));
+  let app;
+  try {
+    const file = path.join(root, 'invoice.html');
+    fs.writeFileSync(file, `<output id="amount">0</output><script>
+      setTimeout(() => document.body.insertAdjacentHTML('beforeend', '<select id="unit"><option>0</option></select>'), 250);
+      setTimeout(() => {
+        document.querySelector('#unit').add(new Option('North', '150000'));
+        document.querySelector('#unit').onchange = event => document.querySelector('#amount').textContent = event.target.value;
+      }, 650);
+    </script>`);
+    app = await _electron.launch({ args: [path.resolve('tests/fixtures/conversation-viewport-electron.cjs')] });
+    await app.firstWindow();
+    const created = app.waitForEvent('window');
+    await app.evaluate(async ({ BrowserWindow }, url) => {
+      const win = new BrowserWindow({ show: false, webPreferences: { webviewTag: true, backgroundThrottling: false } });
+      await win.loadURL(url);
+    }, pathToFileURL(file).href);
+    const page = await created;
+    const source = fs.readFileSync(new URL('../public/js/browser.js', import.meta.url), 'utf8');
+    await page.addScriptTag({ content: `
+      var _domReadyWebviews = new WeakSet(), state = { currentId: 'one' };
+      var wv = document.createElement('webview'), tab = { id: 'invoice', wv, consoleLogs: [] };
+      function getActiveWebview() { return wv; }
+      function getConv() { return {}; }
+      function _getConvTabs() { return [tab]; }
+      function openBrowserPane() {}
+      function _ensureBrowserTab() {}
+      ${source.slice(source.indexOf('function browserNavigateTo('), source.indexOf('function browserGo('))}
+      wv.addEventListener('dom-ready', () => _domReadyWebviews.add(wv));
+      wv.addEventListener('did-start-loading', () => _domReadyWebviews.delete(wv));
+      ${source.slice(source.indexOf('function _waitForDomReady'), source.indexOf('function _mapBrowserActionToExtAction'))}
+      ${source.slice(source.indexOf('async function executeBrowserAction('), source.indexOf("\nif (typeof window !== 'undefined' && window.faunaApp?.onBrowserTool)"))}
+    ` });
+    const result = await page.evaluate(async url => {
+      document.body.insertAdjacentHTML('beforeend', '<input id="browser-url-input">');
+      wv.src = 'about:blank';
+      document.body.appendChild(wv);
+      return executeBrowserAction({ action: 'verify', url, steps: [
+        { action: 'select', selector: '#unit', value: 'North' },
+        { action: 'assert', selector: '#amount', property: 'text', expected: '150000' },
+      ] }, 'one');
+    }, pathToFileURL(file).href);
+    expect(passedBrowserVerification(result), JSON.stringify(result)).toBe(true);
+  } finally {
+    await app?.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}, 30000);
 
 it('runs Fauna journey code against a real rendered theme fixture, detecting missing providers before accepting the fix', async context => {
   const executablePath = [
@@ -27,16 +78,18 @@ it('runs Fauna journey code against a real rendered theme fixture, detecting mis
       document.querySelector('#submit').onclick=()=>document.querySelector('#marker').textContent='After';</script>`);
     browser = await chromium.launch({ executablePath, headless: true });
     const page = await browser.newPage();
-    const wv = { getURL: () => page.url() }, tab = { wv, consoleLogs: [] };
+    const wv = { getURL: () => page.url() }, tab = { id: 'live', wv, consoleLogs: [] };
     page.on('console', message => { if (message.type() === 'error') tab.consoleLogs.push({ level: 'error', text: message.text() }); });
     page.on('pageerror', error => tab.consoleLogs.push({ level: 'error', text: error.message }));
     const sandbox = vm.createContext({
       getActiveWebview: () => wv, _getConvTabs: () => [tab], openBrowserPane() {}, getConv: () => ({}),
-      wvExec: async (_wv, code) => page.evaluate(code), setTimeout, Date,
+      wvExec: async (_wv, code) => page.evaluate(code), setTimeout, Date, URL,
+      _waitForDomReady: async () => {},
+      _normalizeBrowserAction: action => ({ target: 'internal', ...action }),
       executeBrowserAction: async action => {
         if (action.action === 'navigate') await page.goto(action.url);
         else if (action.action === 'click') await page.locator(action.selector).click();
-        else if (action.action === 'select') await page.locator(action.selector).selectOption(action.value);
+        else if (action.action === 'select') return sandbox._selectBrowserOption(wv, action);
         else throw new Error('Unsupported fixture action');
         return { ok: true };
       },
@@ -45,6 +98,8 @@ it('runs Fauna journey code against a real rendered theme fixture, detecting mis
     const start = source.indexOf('var _browserJourneys =');
     const end = source.indexOf("\nif (typeof window !== 'undefined' && window.faunaApp?.onBrowserTool)", start);
     vm.runInContext(source.slice(start, end), sandbox);
+    vm.runInContext(source.slice(source.indexOf('async function executeBrowserAction('), start)
+      .replace('async function executeBrowserAction(', 'async function internalAction('), sandbox);
     const journey = {
       action: 'verify', url: pathToFileURL(file).href, steps: [
         { action: 'click', selector: '#submit' },
@@ -72,6 +127,42 @@ it('runs Fauna journey code against a real rendered theme fixture, detecting mis
     expect(passedBrowserVerification(invoice)).toBe(true);
     invoice.checks[0].actual = '0';
     expect(passedBrowserVerification(invoice)).toBe(false);
+    const display = { url: journey.url, mode: 'display', steps: [
+      { action: 'assert', selector: '#amount', property: 'text', expected: '0' },
+    ] };
+    const observed = await sandbox._verifyBrowserJourney(display, 'a');
+    expect(passedBrowserVerification(observed)).toBe(false);
+    expect(passedBrowserVerification(observed, { allowDisplay: true })).toBe(true);
+    await page.evaluate(() => {
+      document.body.insertAdjacentHTML('beforeend', `<input type="password" value="private">
+        <button role="combobox" aria-controls="units" id="custom">Unit</button>
+        <div id="units"></div>`);
+      document.querySelector('#custom').onclick = () => setTimeout(() => {
+        document.querySelector('#units').innerHTML = '<div role="option">North</div>';
+        document.querySelector('[role=option]').onclick = () => document.querySelector('#amount').textContent = '150000';
+      }, 250);
+    });
+    const run = action => sandbox.internalAction(action, 'a');
+    const snapshot = await run({ action: 'snapshot' });
+    expect(JSON.stringify(snapshot)).not.toContain('private');
+    const unit = snapshot.elements.find(el => el.selector === '#unit');
+    expect(unit.options.map(o => o.value)).toEqual(['0', '150000']);
+    expect((await run({ action: 'select', ref: unit.ref, value: '150000' })).ok).toBe(true);
+    await page.evaluate(() => {
+      const el = document.querySelector('#unit');
+      el.replaceWith(el.cloneNode(true));
+      document.querySelector('#amount').textContent = '0';
+    });
+    expect(await run({ action: 'select', ref: unit.ref, value: '150000' })).toMatchObject({
+      ok: false, code: 'stale_ref', snapshot: { ok: true },
+    });
+    expect(await page.locator('#amount').innerText()).toBe('0');
+    expect((await run({ action: 'select', selector: '#custom', value: 'North' })).ok).toBe(true);
+    expect((await run({ action: 'extract', selector: '#amount' })).text).toBe('150000');
+    sandbox.executeBrowserAction = async () => ({ ok: true });
+    wv.getURL = () => 'http://localhost/login';
+    expect(await sandbox._verifyBrowserJourney({ ...display, url: 'http://localhost/invoice' }, 'a'))
+      .toMatchObject({ ok: false, code: 'authentication_required', checks: [] });
   } finally {
     if (browser) await browser.close();
     fs.rmSync(root, { recursive: true, force: true });

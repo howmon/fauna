@@ -3,10 +3,27 @@ import {
   estimateTokens,
   pickBudget,
   computeBudget,
+  checkRequestBudget,
   measureMessages,
   primeTokenizer,
   _internals,
 } from '../server/lib/token-budget.js';
+
+describe('final request budget', () => {
+  it('counts UTF-8, escaped JSON, image URLs and dynamically selected schemas separately from output reserve', () => {
+    const url = 'data:image/png;base64,AAAA';
+    const params = { model: 'gpt-4o', max_completion_tokens: 1024,
+      messages: [{ role: 'user', content: [{ type: 'text', text: '漢字\n"' }, { type: 'image_url', image_url: { url } }] }],
+      tools: [{ type: 'function', function: { name: 'lookup' } }] };
+    const bytes = Buffer.byteLength(JSON.stringify(params));
+    expect(checkRequestBudget(params, { maxBytes: bytes, maxImageBytes: url.length })).toEqual({
+      requestBytes: bytes, imageBytes: url.length, reservedOutput: 1024,
+    });
+    expect(() => checkRequestBudget(params, { maxBytes: bytes - 1 })).toThrow(/request byte/);
+    expect(() => checkRequestBudget(params, { maxImageBytes: url.length - 1 })).toThrow(/image byte/);
+    expect(() => checkRequestBudget({ ...params, max_completion_tokens: 128000 })).toThrow(/context window/);
+  });
+});
 
 describe('token-budget: estimateTokens', () => {
   it('returns 0 for null/undefined/empty', () => {

@@ -70,7 +70,7 @@ import { extractFacts as extractMemoryFacts } from '../lib/memory-extractor.js';
 import { extractCorrections } from '../lib/failure-learning.js';
 import { buildAgentPolicy, discoverCustomizations, expandToolAliases, filterToolsByPolicy, resolveToolPolicy } from '../../lib/customization-registry.js';
 import { getProjectSystemContext, buildContextPayload, getProject, appendAutonomousRunLog, resolveProjectSourceRoot, setWorkItemBrowserVerification, setWorkItemVerification } from '../../project-manager.js';
-import { estimateTokens, computeBudget } from '../lib/token-budget.js';
+import { estimateTokens, computeBudget, checkRequestBudget } from '../lib/token-budget.js';
 import { buildDeterministicHistorySummary, summarizeHistory } from '../lib/summarize-history.js';
 import {
   createPromptMeter,
@@ -93,6 +93,8 @@ import { PromptBudgetManager } from '../lib/prompt-budget-manager.js';
 import { deriveValidationRequirements, observeWorkspaceEffect, snapshotWorkspace } from '../lib/tool-effects.js';
 import { ValidationState } from '../lib/validation-state.js';
 import { createTurnLedger } from '../lib/turn-ledger.js';
+import { planFrontier, planRecovery } from '../../lib/task-plan.js';
+import { makeIdMutex } from '../lib/conversation-store.js';
 import { smartAgentArchitectureEnabled } from '../lib/smart-agent-config.js';
 import { createResearchService } from '../lib/research/research-service.js';
 import { normalizeInteractiveAuthCommand } from '../lib/interactive-auth.js';
@@ -100,12 +102,12 @@ import { ChatTracer } from '../../lib/run-ledger.js';
 import { buildDesignTaskContext } from '../../design-prompts.js';
 import { formatImageAssetContext, persistConversationImageAssets } from '../lib/attachment-assets.js';
 import { projectCapabilities } from '../lib/capability-projection.js';
-import { detectAutoVerifyCommand, resolveBrowserExtensionRoot, resolveVerificationRoot, validationCommandKeys } from '../../lib/verification-command.js';
+import { correctedPreflight, deploymentObservation, detectAutoVerifyCommand, resolveBrowserExtensionRoot, resolveVerificationRoot, validationCommandKeys } from '../../lib/verification-command.js';
 import { ACTION_APPROVALS, buildTaskRequirements, isImplementationIntent, isLocalDisplayDefect, orchestrationApproval, TASK_FIDELITY_RULES } from '../lib/task-requirements.js';
 import { createDefectEvidence } from '../lib/defect-evidence.js';
 import { coverageContext, createTurnRecovery, EDIT_ACTION } from '../lib/turn-recovery.js';
 import { executionRecoveryHint } from '../lib/execution-recovery.js';
-import { isUiChange, passedBrowserVerification } from '../../lib/browser-verification.js';
+import { isUiChange, passedBrowserVerification as validBrowserEvidence } from '../../lib/browser-verification.js';
 import { browserWebEvidence } from '../../lib/web-evidence.js';
 import { SessionActionLimiter, formatActionLimit } from '../lib/session-action-limiter.js';
 import { ActionResultCache } from '../lib/action-result-cache.js';
@@ -221,6 +223,17 @@ export function extractEmbeddedUserAction(rawResult, toolName) {
 
 export function detectRequiredUserAction(toolName, args = {}, result = '') {
   const output = String(result || '');
+  if (toolName === 'fauna_browser' && ['navigate', 'verify', 'click'].includes(args.action)
+    && output.includes('authentication_required')) {
+    let response;
+    try { response = JSON.parse(output); } catch { response = null; }
+    if (response?.ok === false && response.code === 'authentication_required') {
+      return { id: 'browser-sign-in', kind: 'browser-auth', toolName, title: 'Sign in to continue',
+        prompt: 'The requested page redirected to sign-in. Sign in directly in the Fauna browser, then continue.',
+        options: [{ id: 'continue', label: 'Continue', response: 'Continue the unfinished task.' },
+          { id: 'stop', label: 'Stop', response: 'Stop this task.' }] };
+    }
+  }
   const command = String(args?.command || args?.input || '');
   const browserUrlPattern = /https?:\/\/[^\s<>'"]+/i;
   const deviceUrlPattern = /https?:\/\/(?:login\.microsoft(?:online)?\.com|microsoft\.com)\/(?:device|devicelogin)\b/i;
@@ -362,6 +375,17 @@ function nativeBrowserWindow(windows = []) {
 
 export function buildToolActivityDescriptor(toolName, args = {}) {
   const descriptor = { kind: 'tool', label: formatToolLabel(toolName, args), toolName };
+  if (toolName === 'fauna_browser') {
+    const shape = step => ({
+      action: /^[a-z-]{1,32}$/.test(step?.action) ? step.action : 'unknown',
+      ...(step?.selector ? { selector: /^[#.a-zA-Z][\w.#:>-]{0,80}$/.test(step.selector) ? step.selector : '[complex selector]' } : {}),
+      ...(/^(count|visible|value|text|style|attribute|rect)$/.test(step?.property) ? { property: step.property } : {}),
+    });
+    return { ...descriptor, browser: { ...shape(args),
+      target: ['isolated', 'extension'].includes(args.target) ? args.target : 'internal',
+      ...(args.mode === 'display' ? { mode: 'display' } : {}),
+      ...(Array.isArray(args.steps) ? { steps: args.steps.slice(0, 20).map(shape) } : {}) } };
+  }
   if (toolName === 'fauna_shell_exec') {
     return { ...descriptor, kind: 'shell', label: 'Ran shell command', command: scrubSecrets(String(args.command || '')).text, cwd: String(args.cwd || '') };
   }
@@ -458,13 +482,32 @@ export function buildToolActivityResult(toolName, args = {}, result) {
   if (typeof result === 'string') {
     try { parsed = JSON.parse(result); } catch (_) { parsed = null; }
   }
+  if (toolName === 'fauna_browser' && parsed && ['verify', 'snapshot', 'select', 'navigate'].includes(args.action)) {
+    const failed = parsed.ok === false || parsed.isError === true;
+    const checks = Array.isArray(parsed.checks) ? parsed.checks.slice(0, 20).map(check => ({
+      ok: check?.ok === true, matched: Number.isInteger(check?.matched) ? check.matched : undefined,
+      visible: check?.visible === true,
+      ...(['count', 'visible', 'rect'].includes(check?.property) && ['number', 'boolean'].includes(typeof check.actual)
+        && typeof check.actual === typeof check.expected ? { actual: check.actual, expected: check.expected } : {}),
+    })) : [];
+    const code = /^[a-z_]{1,48}$/.test(parsed.code) ? parsed.code : undefined;
+    const browserResult = { code, checks, consoleChecked: parsed.consoleChecked === true,
+      consoleErrors: Array.isArray(parsed.consoleErrors) ? parsed.consoleErrors.length : undefined,
+      matched: Number.isInteger(parsed.matched) ? parsed.matched : undefined, truncated: parsed.truncated === true };
+    const failure = parsed.error === 'Browser permission is disabled for this task'
+      ? parsed.error : (code || 'Browser action failed').replace(/_/g, ' ');
+    const summary = failed ? failure
+      : args.action === 'verify' ? `Checked ${checks.length} DOM assertions`
+        : args.action === 'snapshot' && browserResult.matched != null ? `Found ${browserResult.matched} elements` : 'Completed';
+    return { status: failed ? 'failed' : 'completed', summary, browserResult };
+  }
   if (parsed && (parsed.ok === false || parsed.isError === true)) {
     return { status: 'failed', summary: String(parsed.error || 'Tool failed').slice(0, 500) };
   }
   if (toolName === 'fauna_browser' && args.action === 'extract') {
     const webEvidence = browserWebEvidence(args, parsed);
     return {
-      status: 'completed', summary: webEvidence ? `Read ${webEvidence.url}` : 'No readable live page content',
+      status: 'completed', summary: webEvidence ? `Read ${new URL(webEvidence.url).origin}` : 'No readable live page content',
       ...(webEvidence ? { webEvidence } : {}),
     };
   }
@@ -890,17 +933,40 @@ export function registerChatRoute(app, {
     if (!pending) {
       return res.status(404).json({ ok: false, error: 'Unknown or expired callId' });
     }
-    permissionPendingCalls.delete(callId);
-    clearTimeout(pending.timer);
     const resolvedDecision = decision === 'allow' ? 'allow' : 'deny';
     if (pending.runId && runStore) {
-      try { runStore.resolvePause(pending.runId, callId, { decision: resolvedDecision }); } catch (_) {}
+      if (!runStore.resolvePause(pending.runId, callId, { decision: resolvedDecision })) {
+        return res.status(409).json({ ok: false, error: 'Permission request expired or no longer pending' });
+      }
+    } else {
+      pending.resolve(resolvedDecision);
     }
-    pending.resolve(resolvedDecision);
     res.json({ ok: true });
   });
 
+  const foregroundOwners = new Set();
+  const runExclusive = makeIdMutex();
   app.post('/api/chat', async (req, res) => {
+    const { conversationId, isDelegation, headlessTask } = req.body;
+    if (!conversationId || isDelegation || headlessTask) return handleChat(req, res);
+    if (foregroundOwners.has(conversationId)) {
+      res.writeHead(409, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
+      res.write(`data: ${JSON.stringify({ type: 'error', code: 'conversation_busy',
+        error: 'Another run is active in this conversation. Wait for it to finish before retrying.' })}\n\n`);
+      res.write('data: {"type":"done","finish_reason":"conversation_busy"}\n\n');
+      res.end();
+      return;
+    }
+    foregroundOwners.add(conversationId);
+    try {
+      await handleChat(req, res);
+    } finally {
+      // Disconnecting the renderer does not end a durable run.
+      foregroundOwners.delete(conversationId);
+    }
+  });
+
+  async function handleChat(req, res) {
     psAcquire();
     // Guard against the common Node.js pattern where both 'finish' (write-side
     // closed) and 'close' (socket closed) fire for every HTTP response.
@@ -1000,13 +1066,6 @@ export function registerChatRoute(app, {
       elapsedMs: Date.now() - efficiencyStartedAt,
     });
     const approval = !isDelegation && !noTools && !statusOnlyTurn && orchestrationApproval(messages);
-    if (approval === 'more') {
-      efficiency.approvals++;
-      sessionActionLimiter.allowMore(actionSessionId);
-    } else if (approval === 'session') {
-      efficiency.approvals++;
-      sessionActionLimiter.allowUnlimited(actionSessionId);
-    }
     const isCLI = clientContext === 'cli';
     const telegramManagement = resolveTelegramManagement(req);
     const telegramBrowserAllowed = resolveTelegramBrowser(req) === true;
@@ -1111,9 +1170,13 @@ export function registerChatRoute(app, {
     let verificationCwd = verificationProjectRoot;
     const changedVerificationFiles = new Set();
     let verificationRevision = 0;
+    const deploymentReports = [];
     const timedOutValidations = new Map();
     const successfulValidations = new Map();
     let taskCoverage = null;
+    const validationInputs = () => taskCoverage?.hasItems() ? JSON.stringify(taskCoverage.capture()) : null;
+    const reusableCheck = (entry, inputs) => entry?.revision === verificationRevision && entry.inputs === inputs;
+    let planRejection = '';
     let coverageRejection = '';
     let blockedResult = null;
 
@@ -1162,14 +1225,24 @@ export function registerChatRoute(app, {
       policy: effectiveToolPolicy || null,
     });
 
-    res.writeHead(200, {
+    const streamHeaders = {
       'Content-Type':    'text/event-stream',
       'Cache-Control':   'no-cache',
       'Connection':      'keep-alive',
       'X-Accel-Buffering': 'no',
       'Access-Control-Allow-Origin': 'http://localhost:3737',
-      ...(requestedRunId ? { 'X-Fauna-Run-Id': String(requestedRunId) } : {}),
-    });
+    };
+    const uncertain = previousRun?.interruption?.unsettled?.filter(action => action.intendedEffect !== 'read');
+    if (uncertain?.length && buildTaskRequirements(messages, null, previousRun.taskContext).state.continuation) {
+      const names = [...new Set(uncertain.map(action => action.toolName))].join(', ');
+      const error = `The previous run was interrupted during ${names}. Check what took effect, then describe what remains before retrying.`;
+      res.writeHead(409, streamHeaders);
+      res.write(`data: ${JSON.stringify({ type: 'error', code: 'action_outcome_unknown', error })}\n\n`);
+      res.write(`data: ${JSON.stringify({ type: 'task_result', status: 'BLOCKED', content: error })}\n\n`);
+      res.write('data: {"type":"done","finish_reason":"action_outcome_unknown"}\n\n');
+      res.end();
+      return;
+    }
 
     // Per-request file-edit tracking for Keep/Undo bar
     const _turnEdits = [];
@@ -1179,6 +1252,7 @@ export function registerChatRoute(app, {
       try {
         durableRun = runStore.create({
           id: requestedRunId || undefined,
+          runnerPid: process.pid,
           kind: isDelegation ? 'subagent' : (bodyHeadlessTask ? 'task' : 'chat'),
           conversationId: _reqConvId,
           projectId,
@@ -1187,9 +1261,33 @@ export function registerChatRoute(app, {
           model,
         });
       } catch (error) {
-        durableRun = requestedRunId ? runStore.get(String(requestedRunId)) : null;
-        if (!durableRun) console.warn('[chat] unable to create durable run:', error?.message || error);
+        const duplicate = error.code === 'duplicate_run';
+        // The task runner uses its task ID across multiple headless iterations.
+        const previous = duplicate && bodyHeadlessTask ? runStore.get(String(requestedRunId)) : null;
+        if (previous?.kind === 'task' && previous.projectId === projectId && previous.conversationId === _reqConvId) {
+          durableRun = previous;
+        } else {
+          if (!duplicate) console.error('[chat] unable to create durable run:', error.message);
+          const code = duplicate ? 'duplicate_run' : 'run_creation_failed';
+          const message = duplicate ? 'This run already exists. Check its progress in Runs instead of resending it.'
+            : 'Could not save the run. Execution did not start.';
+          res.writeHead(duplicate ? 409 : 500, streamHeaders);
+          res.write(`data: ${JSON.stringify({ type: 'error', code, error: message })}\n\n`);
+          res.write(`data: ${JSON.stringify({ type: 'done', finish_reason: code })}\n\n`);
+          res.end();
+          return;
+        }
       }
+    }
+    res.writeHead(200, { ...streamHeaders,
+      ...(requestedRunId ? { 'X-Fauna-Run-Id': String(requestedRunId) } : {}),
+    });
+    if (approval === 'more') {
+      efficiency.approvals++;
+      sessionActionLimiter.allowMore(actionSessionId);
+    } else if (approval === 'session') {
+      efficiency.approvals++;
+      sessionActionLimiter.allowUnlimited(actionSessionId);
     }
     const durableRunId = durableRun?.id || null;
     if (durableRunId && smartAgentV2) {
@@ -1205,18 +1303,20 @@ export function registerChatRoute(app, {
     const checkpointOutputs = [];
     const savedOutputs = new WeakMap();
     const planReceipts = new WeakMap();
-    const saveOutput = async (text, callId, toolName) => {
-      const hash = await stashOutput(text, { scope: outputScope, toolName, callId });
+    const pendingActions = new WeakSet();
+    const observationSteps = new WeakMap();
+    const saveOutput = async (text, callId, toolName, stepId) => {
+      const hash = await stashOutput(text, { scope: outputScope, toolName, callId, stepId });
       if (durableRunId) {
-        await pinOutput(hash, { scope: outputScope, owner: durableRunId });
-        runStore.append(durableRunId, 'evidence.stored', { hash, toolName, callId, chars: text.length });
+        await pinOutput(hash, { scope: outputScope, owner: durableRunId, callId, stepId });
+        runStore.append(durableRunId, 'evidence.stored', { hash, toolName, callId, stepId, chars: text.length });
       }
-      checkpointOutputs.push({ hash, runId: outputScope.runId });
+      checkpointOutputs.push({ hash, runId: outputScope.runId, callId, stepId });
       if (checkpointOutputs.length > 6) checkpointOutputs.shift();
       return hash;
     };
-    const saveProjection = async (content, id, name = 'live_context') => {
-      try { return await saveOutput(content, id, name); }
+    const saveProjection = async (content, id, name = 'live_context', source) => {
+      try { return await saveOutput(content, id, name, observationSteps.get(source)); }
       catch (error) {
         console.warn('[chat] Could not save compacted output:', scrubSecrets(error.message).text);
         return null;
@@ -1249,10 +1349,7 @@ export function registerChatRoute(app, {
         if (event.type === 'run.resumed') {
           const pending = permissionPendingCalls.get(event.data?.pauseId);
           const decision = event.data?.resolution?.decision;
-          if (pending && (decision === 'allow' || decision === 'deny')) {
-            clearTimeout(pending.timer);
-            permissionPendingCalls.delete(event.data.pauseId);
-            ownedPermissionCallIds.delete(event.data.pauseId);
+          if (pending?.runId === durableRunId && (decision === 'allow' || decision === 'deny')) {
             pending.resolve(decision);
           }
         }
@@ -1274,9 +1371,11 @@ export function registerChatRoute(app, {
       const lcs = prev[n];
       return { added: n - lcs, removed: m - lcs };
     };
+    let allowDisplay = false;
+    const passedBrowserVerification = result => validBrowserEvidence(result, { allowDisplay });
     const send = (obj) => {
       if (obj?.type === 'task_result' && taskCoverage?.hasItems()) {
-        const coverage = taskCoverage.report();
+        const coverage = taskCoverage.report({ shadow: smartAgentV2 });
         obj = { ...obj, verification: { ...obj.verification, coverage } };
         if (obj.status === 'DONE' && !coverage.complete) {
           obj = { ...obj, status: 'BLOCKED',
@@ -1285,6 +1384,7 @@ export function registerChatRoute(app, {
         if (durableRunId) runStore.update(durableRunId, { taskCoverage: taskCoverage.snapshot() });
       }
       if (obj?.type === 'task_result') {
+        if (deploymentReports.length) obj = { ...obj, verification: { ...obj.verification, deploymentReports: [...deploymentReports] } };
         if (obj.status === 'BLOCKED') blockedResult = obj;
         const proof = obj.verification;
         if (obj.status === 'DONE' && proof?.ok !== false) {
@@ -1643,6 +1743,8 @@ export function registerChatRoute(app, {
       // forcing it to re-derive that from the transcript.
       let activePlanCtx = '';
       let taskPlan = null;
+      const activeStepId = () => taskPlan?.items.find(item => item.status === 'in-progress')?.id;
+      let priorTools = [];
       let previousTaskCoverage = null;
       if (!isDelegation && !(isolateContext && noTools) && req.body?.conversationId
         && (taskRequirements.state.continuation || taskRequirements.state.refinement)) {
@@ -1651,6 +1753,9 @@ export function registerChatRoute(app, {
             run.id !== durableRunId && (run.projectId || null) === (projectId || null)
             && run.taskContext?.goal === taskRequirements.state.goal);
           taskPlan = previous?.taskPlan || null;
+          if (previous?.taskScope?.root === taskScope.root && previous.agentName === (agentName || null)) {
+            priorTools = previous.selectedTools || [];
+          }
           previousTaskCoverage = previous?.taskCoverage || null;
           if (previous?.checkpoint) activePlanCtx += formatRunCheckpoint(previous.checkpoint, {
             conversationId: req.body.conversationId, projectId, goal: taskRequirements.state.goal,
@@ -1662,7 +1767,7 @@ export function registerChatRoute(app, {
         }
       }
       if (previousTaskCoverage?.items?.length || hasUserFileDeferral(taskRequirements.state.currentRequest)) {
-        taskCoverage = createTaskCoverage({ root: verificationProjectRoot, previous: previousTaskCoverage,
+        taskCoverage = createTaskCoverage({ root: verificationProjectRoot, previous: previousTaskCoverage, enforceAssessment: smartAgentV2,
           currentRequest: taskRequirements.state.currentRequest });
       }
       const persistTaskCoverage = () => {
@@ -1684,7 +1789,7 @@ export function registerChatRoute(app, {
                                 : s === 'cancelled' ? '[-]'
                                 : '[ ]';
           const lines = _activePlan.items.slice(0, 30).map(it =>
-            `${_statusGlyph(it.status)} ${String(it.title || '').slice(0, 180)}`
+            `${_statusGlyph(it.status)} ${String(it.title || '').slice(0, 180)} (id: ${it.id}${it.dependsOn?.length ? '; dependsOn: ' + it.dependsOn.join(',') : ''})`
           ).join('\n');
           activePlanCtx +=
             '\n## Active Plan (from fauna_plan — DO NOT restate, just keep advancing it)\n' +
@@ -1854,7 +1959,8 @@ export function registerChatRoute(app, {
         ...(mcpTools || []),
         ..._anticipatedSelfTools,
       ]));
-      const budget         = computeBudget({ model, systemTokens, toolTokens });
+      const defaultMaxTokens = model.includes('claude') ? 32768 : 16384;
+      const budget = computeBudget({ model, systemTokens, toolTokens, reservedOutput: defaultMaxTokens });
       const smartPromptBudget = smartAgentV2 ? promptBudgetManager.allocate({
         profile: requestProfile.budgetProfile,
         system: fullSystem,
@@ -2051,7 +2157,10 @@ export function registerChatRoute(app, {
       for (let i = rest.length - 1; i >= 0; i--) {
         if (recent.length >= TURN_LIMIT) break;
         const t = estimateTokens(rest[i]);
-        if (bodyTokens + t > budget.bodyTokenLimit) break;
+        if (bodyTokens + t > budget.bodyTokenLimit) {
+          if (!recent.length) throw new Error('The latest message exceeds the available context. Reduce attachments or split the request.');
+          break;
+        }
         recent.unshift(rest[i]);
         bodyTokens += t;
       }
@@ -2354,6 +2463,7 @@ export function registerChatRoute(app, {
 
       const selfToolContext = {
         outputScope,
+        structuredTestResults: true,
         signal: upstreamAbort.signal,
         requestProfile,
         researchService,
@@ -2376,7 +2486,7 @@ export function registerChatRoute(app, {
         taskGoal: taskRequirements.state.goal,
         _activePlanState: taskPlan,
         updateTaskCoverage: (items) => {
-          taskCoverage ||= createTaskCoverage({ root: verificationProjectRoot,
+          taskCoverage ||= createTaskCoverage({ root: verificationProjectRoot, enforceAssessment: smartAgentV2,
             currentRequest: taskRequirements.state.currentRequest });
           const result = taskCoverage.update(items);
           coverageRejection = result.ok ? '' : result.error;
@@ -2458,10 +2568,12 @@ export function registerChatRoute(app, {
           const shellWorkDir = effectiveCwd || os.homedir();
           const launchProjectDir = commandWorkingDirectory(command, shellWorkDir);
           const validationKeys = validationCommandKeys(command, launchProjectDir);
+          const timeoutKeys = validationCommandKeys(command, launchProjectDir, { forTimeout: true });
           const reusableValidation = validationKeys.length === 1
             ? successfulValidations.get(validationKeys[0])
             : null;
-          if (reusableValidation?.revision === verificationRevision) {
+          const inputs = validationKeys.length ? validationInputs() : null;
+          if (reusableCheck(reusableValidation, inputs)) {
             efficiency.validationReuses++;
             const reused = { ...reusableValidation.result, reused: true,
               note: 'Same validation already passed for the current workspace revision.' };
@@ -2469,7 +2581,7 @@ export function registerChatRoute(app, {
               ? scrubSecrets(JSON.stringify(reused)).text
               : formatShellResultForLLM(reused);
           }
-          if (validationKeys.some(key => timedOutValidations.get(key) === verificationRevision)) {
+          if (timeoutKeys.some(key => timedOutValidations.get(key) === verificationRevision)) {
             return JSON.stringify({
               ok: false, code: 'VALIDATION_TIMEOUT_RETRY_BLOCKED', timedOut: true,
               error: 'This validation already timed out without intervening code changes. Do not repeat it unchanged; use a narrower check, fix the cause, or report the blocker.',
@@ -2578,11 +2690,12 @@ export function registerChatRoute(app, {
             command,
           );
           if (result.timedOut) {
-            for (const key of validationKeys) timedOutValidations.set(key, verificationRevision);
+            for (const key of timeoutKeys) timedOutValidations.set(key, verificationRevision);
           }
           for (const key of validationKeys) {
-            if (result.ok && result.exitCode === 0) successfulValidations.set(key, { revision: verificationRevision, result });
-            else successfulValidations.delete(key);
+            if (result.ok && result.exitCode === 0 && !result.killed && !result.timedOut) {
+              successfulValidations.set(key, { revision: verificationRevision, inputs, result });
+            } else successfulValidations.delete(key);
           }
           // Surface any presentable files this command created as entity cards.
           // Only on a clean exit so we don't card partial/failed output.
@@ -2671,31 +2784,45 @@ export function registerChatRoute(app, {
                 ]
               : String(user || '');
             messages.push({ role: 'user', content: userContent });
-            const resp = await client.chat.completions.create({
+            const request = {
               model: m || model,
               messages,
               max_tokens: maxTokens,
               temperature,
               stream: false,
-            }, { signal: upstreamAbort.signal });
+            };
+            checkRequestBudget(request);
+            const resp = await client.chat.completions.create(request, { signal: upstreamAbort.signal });
             return resp?.choices?.[0]?.message?.content || '';
           } catch (e) {
             return '[debate-error] ' + (e?.message || String(e));
           }
         },
       };
-      const activatedDeferredTools = new Set();
-      const catalogPolicyAllows = (name) => filterToolsByPolicy(
-        selfToolCatalog.definitions([name]),
-        effectiveToolPolicy,
-      ).length > 0;
+      const selectedTools = new Map();
+      const catalogPolicyAllows = (name) => registeredBuiltins.has(name)
+        && (name !== 'fauna_browser' || (browserEnabled && !projectBrowserDenied && !isOrchestratorTurn))
+        && (name !== 'fauna_shell_exec' || shellEnabled)
+        && filterToolsByPolicy(selfToolCatalog.definitions([name]), effectiveToolPolicy).length > 0;
+      const addCatalogTools = names => {
+        const existing = new Set((mcpTools || []).map(tool => tool.function?.name || tool.name));
+        for (const name of names) {
+          const descriptor = selfToolCatalog.byName.get(name);
+          if (!descriptor || !catalogPolicyAllows(name)) continue;
+          if (!existing.has(name)) {
+            mcpTools = [...(mcpTools || []), descriptor.definition];
+            existing.add(name);
+          }
+          if (descriptor.deferred) selectedTools.set(name, { name, schemaVersion: descriptor.schemaVersion, stepId: activeStepId() });
+        }
+        if (smartAgentV2 && durableRunId && selectedTools.size) {
+          runStore.update(durableRunId, { selectedTools: [...selectedTools.values()] });
+        }
+      };
       const activateCatalogTools = (query, limit, eligible = () => true) => {
         const policyAllows = name => eligible(name) && catalogPolicyAllows(name);
         const matches = searchToolCatalog(selfToolCatalog, query, { limit, policyAllows });
-        for (const match of matches) activatedDeferredTools.add(match.name);
-        const activeDefinitions = selfToolCatalog.definitions([...activatedDeferredTools], policyAllows);
-        const existing = new Set((mcpTools || []).map(tool => tool.function?.name || tool.name));
-        mcpTools = [...(mcpTools || []), ...activeDefinitions.filter(tool => !existing.has(tool.function?.name || tool.name))];
+        addCatalogTools(matches.map(match => match.name));
         return { status: 'ok', catalogVersion: selfToolCatalog.version, tools: matches };
       };
       selfToolContext.searchTools = (query, limit = 5) => activateCatalogTools(query, limit);
@@ -2734,6 +2861,8 @@ export function registerChatRoute(app, {
       }
 
       const registeredToolNames = new Set((mcpTools || []).map(tool => tool.function?.name || tool.name));
+      const registeredBuiltins = new Set((mcpTools || []).filter(tool =>
+        selfToolCatalog.byName.get(tool.function?.name)?.definition === tool).map(tool => tool.function.name));
       // ── Tool-schema gating ────────────────────────────────────────────
       // Filter fauna_* tools down to clusters the current turn actually
       // needs. Saves ~6-10k tokens on typical turns (the full 56-tool set
@@ -2754,6 +2883,20 @@ export function registerChatRoute(app, {
         }
       }
 
+      if (smartAgentV2 && !noTools && !isCLI && !isProjectSearch && !isOrchestratorTurn && priorTools.length) {
+        const decisions = priorTools.map(({ name, stepId, schemaVersion }) => {
+          const descriptor = selfToolCatalog.byName.get(name);
+          let reason = 'restored';
+          if (stepId !== activeStepId()) reason = 'different_step';
+          else if (!descriptor) reason = 'absent';
+          else if (!registeredBuiltins.has(name)) reason = 'unavailable';
+          else if (!catalogPolicyAllows(name)) reason = 'denied';
+          else if (schemaVersion !== descriptor.schemaVersion) reason = 'schema_changed';
+          return { name, stepId, reason };
+        });
+        addCatalogTools(decisions.filter(item => item.reason === 'restored').map(item => item.name));
+        if (durableRunId) runStore.append(durableRunId, 'capabilities.restore', { decisions });
+      }
       if (telegramManagement && !noTools && !isProjectSearch) {
         mcpTools = [...(mcpTools || []).filter(tool => (tool.function?.name || tool.name) !== 'fauna_manage'), TELEGRAM_MANAGEMENT_TOOL];
       }
@@ -2867,7 +3010,10 @@ export function registerChatRoute(app, {
       let imageWarningSent = false;
       let searchCount = 0;
       let redirectedSearch = false;
-      const discoveryTools = new Set(['fauna_grep', 'fauna_workspace_search', 'fauna_file_search', 'fauna_semantic_search']);
+      const discoveryTools = new Set(['fauna_grep', 'fauna_workspace_search', 'fauna_file_search', 'fauna_semantic_search',
+        'fauna_list_skills', 'fauna_get_skill', 'fauna_get_agent_instructions']);
+      const inspectionTools = new Set(['fauna_read_file', 'fauna_browser', 'fauna_shell_exec']);
+      const inspectionResults = new Set();
       // Template-signature repeat detector — runs alongside narrationRepeats and
       // catches the failure mode where preambles share an obvious canned shape
       // (e.g. "I've now confirmed … The hypothesis I'm testing … The specific
@@ -2984,6 +3130,19 @@ export function registerChatRoute(app, {
       let qaResultSummary = null;
       let codeMutationUsed = false;
       const failedValidations = new Map();
+      const preflightRetries = new Map();
+      const planFailures = new Map();
+      let lastRecoveryPlan = '';
+      const trackPlanCheck = (key, kind, callId, passed) => {
+        if (passed) {
+          planFailures.delete(key);
+          return;
+        }
+        if (!smartAgentV2 || !taskPlan?.items?.length) return;
+        const prior = planFailures.get(key);
+        const attempts = prior?.failedAt === verificationRevision ? prior.attempts + 1 : 1;
+        planFailures.set(key, { kind, callId, failedAt: verificationRevision, attempts });
+      };
       const validationKey = (command, cwd) => {
         const keys = validationCommandKeys(command, cwd);
         return keys.length === 1 ? keys[0] : path.resolve(cwd) + '\n' + command.trim();
@@ -3038,6 +3197,9 @@ export function registerChatRoute(app, {
       const displayDefect = !noTools && !isDelegation && !taskRequirements.readOnly && isLocalDisplayDefect(taskRequirements.intent);
       const defect = createDefectEvidence({ intent: taskRequirements.intent, root: verificationProjectRoot, displayDefect,
         sharedTab: _hasSharedBrowserTabContext, previous: resumedWork?.defect });
+      allowDisplay = defect.allowDisplay && req.body?.requireBrowserVerification !== true;
+      if (allowDisplay) allMessages.push({ role: 'system', content:
+        'For the reported display mismatch, navigate to the exact page and use fauna_browser snapshot to identify the correct row. Use verify with mode:"display" and a single visible element text/value assertion for the expected value before and after repair. Do not create another record or click unrelated controls.' });
       if (taskRequirements.state.historyOnly) allMessages.push({ role: 'system', content:
         'The user is following up on an earlier problem. Recover its context and inspect the current state. History is not fresh permission to repeat writes or external actions.' });
       if (defect.incident && !noTools && !statusOnlyTurn) allMessages.push({ role: 'system', content:
@@ -3152,6 +3314,7 @@ export function registerChatRoute(app, {
           if (FILE_OBSERVATION_TOOLS.has(key.split('|')[0])) toolCallsSeen.delete(key);
         }
         verificationRevision++;
+        deploymentReports.length = 0;
         if (taskCoverage?.hasItems()) {
           taskCoverage.invalidate();
           persistTaskCoverage();
@@ -3176,7 +3339,8 @@ export function registerChatRoute(app, {
         if (/(?:^|\s)(?:>|>>|1>|2>|&>)\s*[^\s]+/.test(text)) return false;
         return true;
       };
-      const _isValidationShellCommand = (command) => /(?:^|&&)\s*(?:\.\/node_modules\/\.bin\/|npx\s+)?(?:(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:test|lint|typecheck|check|build)|node\s+--(?:test|check)|tsc|eslint|vitest|jest|pytest|python\d*\s+-m\s+(?:pytest|unittest)|php\s+artisan\s+test|cargo\s+test|go\s+test|mvn\s+test|gradle\s+test)\b/i.test(String(command || ''));
+      const _isValidationShellCommand = (command) => command === 'npm run verify:deployment'
+        || /(?:^|&&)\s*(?:\.\/node_modules\/\.bin\/|npx\s+)?(?:(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:test|lint|typecheck|check|build)|node\s+--(?:test|check)|tsc|eslint|vitest|jest|pytest|python\d*\s+-m\s+(?:pytest|unittest)|php\s+artisan\s+test|cargo\s+test|go\s+test|mvn\s+test|gradle\s+test)\b/i.test(String(command || ''));
       const _isRuntimeVerificationTool = (toolName, args) => {
         if (toolName === 'fauna_browser') {
           return /^(?:extract|evaluate|eval|screenshot)$/i.test(String(args?.action || ''));
@@ -3384,16 +3548,29 @@ export function registerChatRoute(app, {
           }
           return await new Promise((resolve) => {
             const callId = 'tp_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 8);
-            const timer = setTimeout(() => {
+            const finish = decision => {
+              if (!permissionPendingCalls.has(callId)) return;
+              clearTimeout(timer);
+              upstreamAbort.signal.removeEventListener('abort', cancel);
               permissionPendingCalls.delete(callId);
               ownedPermissionCallIds.delete(callId);
-              if (durableRunId && runStore) {
-                try { runStore.resolvePause(durableRunId, callId, { decision: 'deny', reason: 'expired' }); } catch (_) {}
+              resolve(decision);
+              send({ type: 'tool_permission_resolved', callId, decision });
+            };
+            const deny = reason => {
+              try {
+                if (durableRunId) runStore.resolvePause(durableRunId, callId, { decision: 'deny', reason });
+              } catch (error) {
+                console.error('[chat] Could not record permission denial:', error.message);
+              } finally {
+                finish('deny');
               }
-              resolve('deny');
-            }, PERMISSION_TIMEOUT_MS);
-            permissionPendingCalls.set(callId, { resolve, timer, runId: durableRunId || undefined });
+            };
+            const cancel = () => deny('cancelled');
+            const timer = setTimeout(() => deny('expired'), PERMISSION_TIMEOUT_MS);
+            permissionPendingCalls.set(callId, { resolve: finish, timer, runId: durableRunId || undefined });
             ownedPermissionCallIds.add(callId);
+            upstreamAbort.signal.addEventListener('abort', cancel, { once: true });
             if (durableRunId && runStore) {
               try {
                 runStore.pause(durableRunId, {
@@ -3403,9 +3580,14 @@ export function registerChatRoute(app, {
                   payload: { toolName, args, category: info.category },
                   expiresAt: Date.now() + PERMISSION_TIMEOUT_MS,
                 });
-              } catch (_) {}
+              } catch (error) {
+                console.error('[chat] Could not persist tool permission:', error.message);
+                finish('deny');
+                return;
+              }
             }
-            send({ type: 'tool_permission_request', callId, name: toolName, args, label: info.label, category: info.category });
+            send({ type: 'tool_permission_request', callId, durable: !!durableRunId,
+              name: toolName, args, label: info.label, category: info.category });
           });
         },
       });
@@ -3520,7 +3702,7 @@ export function registerChatRoute(app, {
 
         const toolProjection = await projectLiveContext(allMessages, {
           maxToolTokens: LIVE_TOOL_TOKEN_BUDGET,
-          keys: resultKeys, saved: savedOutputs, receipts: planReceipts, save: saveProjection,
+          keys: resultKeys, saved: savedOutputs, receipts: planReceipts, save: saveProjection, pendingActions,
         });
         efficiency.duplicateTokensRemoved += toolProjection.duplicateTokens;
         efficiency.compactedTokens += toolProjection.beforeTokens - toolProjection.afterTokens;
@@ -3539,9 +3721,20 @@ export function registerChatRoute(app, {
         // o-series and gpt-5+ models require max_completion_tokens instead of max_tokens
         const useCompletionTokens = /^(o[1-9]|gpt-5)/.test(model);
         const correction = await recovery.project(saveProjection, toolProjection.messages);
+        if (planFailures.size && !toolsLockedForFinalResponse && !requiresUserActionThisTurn) {
+          const adjustment = planRecovery(taskPlan.items, planFailures, taskCoverage?.report({ shadow: true }), verificationRevision);
+          const signature = JSON.stringify(adjustment);
+          if (signature !== lastRecoveryPlan) {
+            send({ type: 'plan_recovery', ...adjustment });
+            lastRecoveryPlan = signature;
+          }
+          correction.push({ role: 'user', content: '[Host recovery plan; not new authorization] ' + signature });
+        } else if (!planFailures.size && lastRecoveryPlan) {
+          send({ type: 'plan_recovery', failedChecks: [], resolved: true });
+          lastRecoveryPlan = '';
+        }
         const params = { model, messages: toolProjection.messages.concat(correction), stream: true };
         // Claude models support much larger outputs — use 32K to avoid truncating artifacts
-        const defaultMaxTokens = model.includes('claude') ? 32768 : 16384;
         if (useCompletionTokens) { params.max_completion_tokens = defaultMaxTokens; }
         else { params.max_tokens = defaultMaxTokens; }
 
@@ -3644,11 +3837,12 @@ export function registerChatRoute(app, {
           });
         }
         applyModelRequestCompatibility(params, llmCapabilities);
+        const requestSize = checkRequestBudget(params);
 
         // ── Trace: model about to be called ─────────────────────────────
         const projection = meter.measure(params.messages, params.tools, correction.find(message => message.role === 'user'));
         efficiency.modelRounds++;
-        if (durableRunId) runStore.append(durableRunId, 'prompt.projection', { round: efficiency.modelRounds, ...projection });
+        if (durableRunId) runStore.append(durableRunId, 'prompt.projection', { round: efficiency.modelRounds, ...projection, ...requestSize });
         _traceModelSend(efficiency.modelRounds - 1, params.messages, params.tools);
 
         let stream;
@@ -3675,7 +3869,8 @@ export function registerChatRoute(app, {
         let reasoningStart = null;
         let emittedTextThisIteration = false;
         // A rejected candidate must never reach SSE, durable replay or the widget renderer.
-        const holdAnswer = !!(approval || autonomousMode || taskCoverage?.hasItems() || coverageRejection
+        const holdAnswer = !!(approval || autonomousMode || taskCoverage?.hasItems() || coverageRejection || planRejection
+          || taskPlan?.items.some(item => item.dependsOn?.length)
           || browserVerificationRequired || codeMutationUsed || continuedText
           || (params.tools?.length && !statusOnlyTurn && !isOrchestratorTurn));
         const sendContent = (text) => {
@@ -3846,6 +4041,7 @@ export function registerChatRoute(app, {
           continueLoop = false;
         } else if (finishReason === 'tool_calls' && pendingCalls.length > 0) {
           const calls = pendingCalls.filter(tc => tc && tc.function?.name);
+          const newInspections = new Set();
           if (!calls.length) { send({ type: 'done', finish_reason: finishReason }); continueLoop = false; break; }
           // Include the streamed preamble in the assistant turn so the model can
           // see its own previous narration next iteration. Without this, the
@@ -3911,6 +4107,11 @@ export function registerChatRoute(app, {
           // happens synchronously after the awaited work resolves, which JS's
           // single-threaded event loop serializes for us.
           const _executeOneCall = async (tc, args, toolName, callKey) => {
+            const stepId = activeStepId();
+            const executedTests = toolName === 'fauna_test_results' && !args.output;
+            const runsCommand = toolName === 'fauna_shell_exec' || executedTests;
+            const validationCommand = runsCommand && _isValidationShellCommand(args.command);
+            let correctedCommand;
             let coverageFiles = null;
             if (upstreamAbort.signal.aborted) throw new Error('Cancelled by user');
             // Send human-readable tool status to the client
@@ -3934,8 +4135,8 @@ export function registerChatRoute(app, {
             let actionRecord = turnLedger?.reserve({ toolName, args, intendedEffect });
             if (actionRecord) actionRecord = turnLedger.start(actionRecord);
             const shouldObserveWorkspace = smartAgentV2
-              && (toolName === 'fauna_shell_exec' || intendedEffect === 'workspace_write')
-              && !(toolName === 'fauna_shell_exec' && _isValidationShellCommand(args?.command))
+              && (runsCommand || intendedEffect === 'workspace_write')
+              && !validationCommand
               && taskScope?.root;
             const workspaceBefore = shouldObserveWorkspace
               ? await snapshotWorkspace(taskScope.root).catch(() => null)
@@ -3957,7 +4158,7 @@ export function registerChatRoute(app, {
             }, 1000);
             try {
               if (taskCoverage?.hasItems()
-                && ((toolName === 'fauna_shell_exec' && _isValidationShellCommand(args?.command))
+                && (validationCommand
                   || (toolName === 'fauna_browser' && args?.action === 'verify'))) {
                 coverageFiles = taskCoverage.capture();
               }
@@ -4162,7 +4363,7 @@ export function registerChatRoute(app, {
                   // the tool. Append the retrieval pointer when the stash sticks.
                   let hash = null;
                   try {
-                    hash = await saveOutput(compressed.original, tc.id, toolName);
+                    hash = await saveOutput(compressed.original, tc.id, toolName, stepId);
                   } catch (error) {
                     const reason = scrubSecrets(String(error.message)).text.slice(0, 500);
                     console.warn('[chat] Full tool output could not be saved:', reason);
@@ -4218,8 +4419,10 @@ export function registerChatRoute(app, {
                 }
               }
               let planReceipt;
-              if (toolName === 'fauna_plan' && !toolFailed) {
+              if (toolName === 'fauna_plan' && !postHooks.blocked) {
                 const planResult = JSON.parse(originalToolContent);
+                if (planResult.ok) planRejection = '';
+                else if (planResult.refused) planRejection = planResult.error;
                 if (planResult.ok && planResult.coverage && originalHash === undefined) {
                   planReceipt = JSON.stringify({ ...planResult, coverage: coverageContext(planResult.coverage) });
                 }
@@ -4264,7 +4467,7 @@ export function registerChatRoute(app, {
                 if (!codeMutationUsed && (toolName === 'fauna_speak' || toolName === 'fauna_podcast')) {
                   validationToolUsed = activityResult.artifacts?.some(artifact => artifact.durationSec > 0) === true;
                 }
-                if (toolName === 'fauna_shell_exec') {
+                if (runsCommand) {
                   if (!smartAgentV2 && !_isReadOnlyShellCommand(args?.command)) {
                     uiChangeDetected ||= isUiChange(args?.command, [args?.command || '']);
                     browserVerification = null;
@@ -4287,7 +4490,7 @@ export function registerChatRoute(app, {
                 if (_isRuntimeVerificationTool(toolName, args)) runtimeVerificationUsed = true;
               }
               if (!toolFailed && (MUTATING_TOOLS.has(toolName)
-                || (toolName === 'fauna_shell_exec' && !_isReadOnlyShellCommand(args?.command))
+                || (runsCommand && !_isReadOnlyShellCommand(args?.command))
                 || _isMutatingBrowserAction(toolName, args)
                 || (toolName === 'fauna_manage' && isTelegramManagementMutation(args.action)))) {
                 actionResultCache.invalidate(actionCacheScope, toolName);
@@ -4300,27 +4503,52 @@ export function registerChatRoute(app, {
                 }
                 persistBrowserVerification();
               }
-              if (coverageFiles || toolName === 'fauna_shell_exec' || toolName === 'fauna_browser' || toolName === 'fauna_read_file') {
+              if (coverageFiles || runsCommand || toolName === 'fauna_browser' || toolName === 'fauna_read_file') {
                 let observed;
                 try { observed = JSON.parse(originalToolContent); }
                 catch { observed = { ok: false, error: 'No structured execution result.' }; }
-                defect.observe(toolName, args, observed, toolFailed);
+                if (!toolFailed && runsCommand) {
+                  const report = deploymentObservation(args.command, observed);
+                  if (report) {
+                    deploymentReports.push({ callId: tc.id, ...report });
+                    toolContent += '\n[Deployment report] ' + JSON.stringify(report) +
+                      ' Report these signals separately from tests. They do not verify credentials or live application functionality.';
+                  }
+                }
+                if (validationCommand && toolFailed) {
+                  correctedCommand = correctedPreflight(args.command, args.cwd || verificationProjectRoot, observed);
+                  if (correctedCommand) toolContent += '\n[Host] The preflight failed before testing. Retry in the same directory: ' + correctedCommand;
+                }
+                defect.observe(executedTests ? 'fauna_shell_exec' : toolName, args, observed, toolFailed);
+                if (requiresImplementation && !codeMutationUsed && inspectionTools.has(toolName)
+                  && (!toolFailed || (toolName === 'fauna_shell_exec' && _isValidationShellCommand(args.command)
+                    && Number.isInteger(observed.exitCode)))) {
+                  const data = toolName === 'fauna_shell_exec'
+                    ? JSON.stringify([observed.exitCode, observed.stdout, observed.stderr]) : originalToolContent;
+                  const fingerprint = crypto.createHash('sha256').update(toolName).update(data).digest('hex');
+                  if (!inspectionResults.has(fingerprint)) {
+                    inspectionResults.add(fingerprint);
+                    newInspections.add(tc);
+                  }
+                }
                 if (coverageFiles) {
                   const evidence = taskCoverage.recordCheck({ id: tc.id, command: args.command || '',
                     cwd: commandWorkingDirectory(args.command, args.cwd || verificationProjectRoot),
                     result: toolFailed ? { ok: false } : observed,
-                    browser: toolName === 'fauna_browser', files: coverageFiles });
+                    browser: toolName === 'fauna_browser', allowDisplay, files: coverageFiles });
                   toolContent += '\n\n[Host work-item evidence] ' + JSON.stringify(evidence);
                   persistTaskCoverage();
                 }
               }
               send({ type: 'tool_activity_result', callId: tc.id, name: toolName, ...activityResult });
               const toolMessage = registerResult(tc.id, toolName, callKey, toolContent);
+              if (stepId !== undefined) observationSteps.set(toolMessage, stepId);
+              if (requiredAction) pendingActions.add(toolMessage);
               if (originalHash !== undefined) savedOutputs.set(toolMessage, originalHash);
               if (planReceipt) planReceipts.set(toolMessage, planReceipt);
               if (!toolFailed && !ACTION_BUDGET_EXEMPT_TOOLS.has(toolName) && !postHooks.blocked) {
                 const changed = MUTATING_TOOLS.has(toolName) || VALIDATION_TOOLS.has(toolName)
-                  || (toolName === 'fauna_shell_exec' && (!_isReadOnlyShellCommand(args.command) || _isValidationShellCommand(args.command)))
+                  || (runsCommand && (!_isReadOnlyShellCommand(args.command) || validationCommand))
                   || (toolName === 'fauna_browser' && passedBrowserVerification(browserVerification));
                 const observation = crypto.createHash('sha256').update(changed ? callKey : toolName);
                 if (!changed) observation.update(originalToolContent);
@@ -4368,13 +4596,28 @@ export function registerChatRoute(app, {
               allMessages.push({ role: 'tool', tool_call_id: tc.id, content: `Error: ${e.message}` });
               figma.log('✗ ' + toolName + ': ' + e.message, 'err');
             } finally {
-              if (toolName === 'fauna_shell_exec' && _isValidationShellCommand(args?.command)) {
+              if (validationCommand) {
                 const key = validationKey(args.command, args.cwd || verificationProjectRoot);
+                trackPlanCheck(key, 'shell', tc.id, !toolFailed);
                 if (toolFailed) {
+                  if (correctedCommand) preflightRetries.set(key, validationKey(correctedCommand, args.cwd || verificationProjectRoot));
+                  else preflightRetries.delete(key);
                   failedValidations.set(key, scrubSecrets(String(args.command)).text.slice(0, 300));
                   validationToolUsed = false;
                   qaRan = false;
-                } else failedValidations.delete(key);
+                } else {
+                  failedValidations.delete(key);
+                  preflightRetries.delete(key);
+                  for (const [failed, retry] of preflightRetries) {
+                    if (retry !== key) continue;
+                    failedValidations.delete(failed);
+                    planFailures.delete(failed);
+                    preflightRetries.delete(failed);
+                  }
+                }
+              }
+              if (toolName === 'fauna_browser' && args?.action === 'verify') {
+                trackPlanCheck('browser', 'browser', tc.id, !toolFailed && passedBrowserVerification(browserVerification));
               }
               if (toolName === 'fauna_browser' && args?.action === 'verify' && (toolFailed || !passedBrowserVerification(browserVerification))) {
                 browserVerificationRequired = true;
@@ -4460,7 +4703,13 @@ export function registerChatRoute(app, {
             const args = scopeSelfToolArgs(toolName,
               normalizeInteractiveAuthCommand(toolName, JSON.parse(tc.function.arguments || '{}')),
               scaffoldIntentCwd || verificationProjectRoot);
-            if ((defect.incident || taskCoverage?.hasItems()) && toolName === 'fauna_shell_exec' && _isValidationShellCommand(args?.command)) {
+            if (toolName === 'fauna_test_results' && !args.output) {
+              args.command ||= 'npm test';
+              args.cwd ||= verificationProjectRoot;
+            }
+            if (toolName === 'fauna_shell_exec' && (/\bssh\s/.test(args.command)
+              || ((defect.incident || taskCoverage?.hasItems() || /^(?:sha256sum|shasum -a 256) /.test(args.command))
+                && _isValidationShellCommand(args.command)))) {
               args.structured = true;
             }
             const callKey = toolName + '|' + JSON.stringify(args);
@@ -4477,7 +4726,8 @@ export function registerChatRoute(app, {
             }
             if (toolCallsSeen.has(callKey) && toolName !== 'fauna_workitem_verify'
               && toolName !== 'fauna_browser'
-              && !(toolName === 'fauna_plan' && args.workItems !== undefined)
+              && toolName !== 'fauna_plan'
+              && toolName !== 'fauna_test_results'
               && !(toolName === 'fauna_shell_exec' && _isValidationShellCommand(args?.command))) {
               registerResult(tc.id, toolName, callKey, toolCallsSeen.get(callKey));
               efficiency.exactCacheHits++;
@@ -4590,7 +4840,7 @@ export function registerChatRoute(app, {
                 allMessages.push({
                   role: 'tool',
                   tool_call_id: tc.id,
-                  content: 'Observe the current in-app page first with fauna_browser action "extract", then retry this browser action.',
+                  content: 'Observe the current in-app page first with fauna_browser action "snapshot". Use its actual controls and selectors before retrying.',
                 });
                 continue;
               }
@@ -4635,7 +4885,14 @@ export function registerChatRoute(app, {
               _parallelQueue.push(_executeOneCall(tc, args, toolName, callKey));
             } else {
               await _flushParallel();
-              await _executeOneCall(tc, args, toolName, callKey);
+              const execute = () => _executeOneCall(tc, args, toolName, callKey);
+              if (FILE_MUTATION_TOOLS.has(toolName) || toolName === 'fauna_shell_exec' || toolName === 'fauna_test_results') {
+                await runExclusive('workspace:' + verificationProjectRoot, execute);
+              } else if (toolName === 'fauna_browser' || toolName.startsWith('browser_')) {
+                await runExclusive('browser:' + (_reqConvId || 'desktop-default'), execute);
+              } else {
+                await execute();
+              }
             }
           }
           // Drain any remaining parallel-safe calls before moving on.
@@ -4643,10 +4900,11 @@ export function registerChatRoute(app, {
           if (requiresImplementation && !requiresUserActionThisTurn && !codeMutationUsed) {
             for (const call of calls) {
               const name = call.function.name;
-              if (discoveryTools.has(name)) searchCount++;
-              if (['fauna_read_file', 'fauna_browser', 'fauna_shell_exec'].includes(name)) {
+              if (newInspections.has(call)) {
                 searchCount = 0;
                 redirectedSearch = false;
+              } else if (discoveryTools.has(name) || inspectionTools.has(name)) {
+                searchCount++;
               }
             }
             if (searchCount >= 8 && !redirectedSearch) {
@@ -4655,7 +4913,7 @@ export function registerChatRoute(app, {
               allMessages.push({ role: 'system', content: 'Stop broad searches. Read a relevant source hit and reproduce the reported result with a focused check. If blocked, report the specific missing evidence.' });
             } else if (searchCount >= 8) {
               toolsLockedForFinalResponse = true;
-              finalResponseStopReason = 'Repeated searches did not advance the repair. No source read, reproduction or fix was recorded after redirection.';
+              finalResponseStopReason = 'Repeated searches or inspections did not advance the repair. No new source, reproduction or fix was observed after redirection.';
             }
           }
           if (requiresUserActionThisTurn) {
@@ -4681,6 +4939,7 @@ export function registerChatRoute(app, {
             silentBursts = 0;
           }
           const recoveryTool = !requiresUserActionThisTurn && !defect.incident && _writeIntentTurn && !mutatingToolUsed
+            && (!requiresImplementation || managementToolUsed || (inspectionResults.size > 0 && !redirectedSearch))
             && !mutationRecoveryAttempted && llmSupports.tools
             && (silentBursts >= 4 || narrationRepeats >= 2 || templateRepeats >= 2)
             ? (managementToolUsed && !codeMutationUsed
@@ -4769,6 +5028,9 @@ export function registerChatRoute(app, {
           const needsAction = promisedAt === toolCallCount || (taskRequirements.state.retry && !toolCallCount)
             || endsWithForwardPromise(assistantText);
           const failedValidation = failedValidations.values().next().value;
+          const pendingPlanItems = taskPlan && (autonomousMode || mutatingToolUsed || resumedWork
+            || taskPlan.items.some(item => item.dependsOn?.length))
+            ? taskPlan.items.filter(item => !['completed', 'cancelled'].includes(item.status)) : [];
           const needsValidation = codeMutationUsed || resumedWork?.changed || failedValidation;
           const defectIssue = holdAnswer && !requiresUserActionThisTurn && !statusOnlyTurn && !noTools
             && defect.review(assistantText, { completing: completionRequested, implementing: requiresImplementation,
@@ -4902,15 +5164,14 @@ export function registerChatRoute(app, {
           } else if (_writeIntentTurn && (!managementToolUsed || codeMutationUsed) && toolCallCount > 0 && !mutatingToolUsed && inspectionOnlyNudges < 2 && !/^\s*(?:BLOCKED|NEEDS-INPUT)\s*:/i.test(assistantText || '')) {
             retry('NO_MUTATION', EDIT_ACTION);
             // keep continueLoop = true
-          } else if (completionRequested && (autonomousMode || mutatingToolUsed || resumedWork)
-            && taskPlan?.items.some(item => !['completed', 'cancelled'].includes(item.status))
-            && !/^\s*(?:BLOCKED|NEEDS-INPUT)\s*:/i.test(assistantText || '')) {
-            const pending = taskPlan.items.filter(item => !['completed', 'cancelled'].includes(item.status));
+          } else if (completionRequested && (planRejection || pendingPlanItems.length)) {
+            const items = taskPlan?.items || [];
             if (recovery.count('PLAN') < 2) {
               retry('PLAN', 'The current checklist still has unresolved items. Verify and update; do not cancel required work.',
-                pending.map(item => [item.id, item.title || item.step]));
+                { pending: pendingPlanItems.map(item => [item.id, item.title || item.step]), ...planFrontier(items),
+                  rejected: planRejection || undefined });
             } else {
-              const error = 'Completion blocked: the task checklist still contains unresolved work.';
+              const error = 'Completion blocked: ' + (planRejection || 'the task checklist still contains unresolved work.');
               send({ type: 'error', code: 'task_plan_incomplete', error });
               send({ type: 'task_result', status: 'BLOCKED', content: error });
               send({ type: 'done', finish_reason: 'task_plan_incomplete' });
@@ -4919,7 +5180,8 @@ export function registerChatRoute(app, {
           } else if (completionRequested && (coverageRejection || (taskCoverage?.hasItems() && !taskCoverage.report().complete))) {
             const coverage = taskCoverage.report();
             if (recovery.count('COVERAGE') < 2) {
-              retry('COVERAGE', 'Verify pending workItems with current host evidence IDs. Preserve targets and constraints.',
+              retry('COVERAGE', 'Verify pending workItems with current host evidence IDs. Preserve targets and constraints.' +
+                (smartAgentV2 ? ' Already-resolved items also need proof. Reuse eligible check IDs when correcting citations; do not repeat edits.' : ''),
                 { ...coverageContext(coverage), rejected: coverageRejection || undefined });
             } else {
               const error = 'Completion blocked: unresolved work-item verification or user constraints: ' + (coverageRejection || coverage.unresolved.join(', '));
@@ -4936,7 +5198,7 @@ export function registerChatRoute(app, {
             const args = { command: verificationCommand, cwd: checkCwd };
             const keys = validationCommandKeys(verificationCommand, checkCwd);
             const priorCheck = keys.length === 1 ? successfulValidations.get(keys[0]) : null;
-            const reuseCheck = priorCheck?.revision === verificationRevision;
+            const reuseCheck = reusableCheck(priorCheck, validationInputs());
             if (reuseCheck) efficiency.validationReuses++;
             send({
               type: 'tool_call', name, callId, args, command: verificationCommand,
@@ -4982,7 +5244,9 @@ export function registerChatRoute(app, {
               });
             }
             validationToolUsed = qaRan;
-            if (qaRan) failedValidations.delete(validationKey(verificationCommand, checkCwd));
+            const checkKey = validationKey(verificationCommand, checkCwd);
+            trackPlanCheck(checkKey, 'qa', callId, qaRan);
+            if (qaRan) failedValidations.delete(checkKey);
             const details = { command: verificationCommand, cwd: checkCwd, revision: verificationRevision };
             const output = scrubSecrets(result).text;
             if (output.length > 1200) {
@@ -5050,7 +5314,9 @@ export function registerChatRoute(app, {
               send({ type: 'done', finish_reason: 'browser_verification_failed', verification: qaResultSummary });
               continueLoop = false;
             } else {
-              retry('BROWSER', 'UI changes REQUIRE live ad-hoc fauna_browser verify: replay affected journey in-app after edits. Assert DOM, real theme/style or rect for layout; check console. If unavailable report BLOCKED.');
+              retry('BROWSER', allowDisplay
+                ? 'Replay the original display verification on the same page and tab with the same exact text/value assertion. Inspect snapshot first if needed.'
+                : 'UI changes REQUIRE live ad-hoc fauna_browser verify: replay affected journey in-app after edits. Inspect snapshot first. Assert DOM, real theme/style or rect for layout; check console. If unavailable report BLOCKED.');
             }
           } else if (completionRequested && (autonomousMode || (params.tools?.length && (requiresImplementation || inspectionOnlyNudges > 0)))
             && _writeIntentTurn
@@ -5648,6 +5914,7 @@ export function registerChatRoute(app, {
         try {
           const checkpoint = buildRunCheckpoint(runStore.get(durableRunId), {
             observations: checkpointObservations, outputs: checkpointOutputs,
+            coverage: taskCoverage?.hasItems() ? taskCoverage.report({ shadow: true }) : null,
           });
           if (checkpoint) runStore.update(durableRunId, { checkpoint });
           const finalRun = runStore.get(durableRunId);
@@ -5677,5 +5944,5 @@ export function registerChatRoute(app, {
     }
 
     if (!res.writableEnded) res.end();
-  });
+  }
 }

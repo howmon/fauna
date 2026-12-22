@@ -135,7 +135,7 @@ export function projectStoredMessages(messages, {
 
 // Keep the canonical tool transcript intact. Only compact the provider copy,
 // retaining every call/result pair even for repeated identical observations.
-export async function projectLiveContext(messages, { keys, saved, save, maxToolTokens, receipts }) {
+export async function projectLiveContext(messages, { keys, saved, save, maxToolTokens, receipts, pendingActions }) {
   const projected = messages.map(message => message.role === 'tool'
     ? { ...message, content: receipts?.get(message) ?? message.content } : message);
   const seen = new Map();
@@ -144,7 +144,7 @@ export async function projectLiveContext(messages, { keys, saved, save, maxToolT
     const message = projected[i];
     if (message.role !== 'tool' || typeof message.content !== 'string' || message.content.length < 200) continue;
     const key = keys.get(messages[i]);
-    if (!key) continue;
+    if (!key || pendingActions?.has(messages[i])) continue;
     let results = seen.get(key);
     if (!results) seen.set(key, results = new Map());
     const latest = results.get(message.content);
@@ -162,6 +162,11 @@ export async function projectLiveContext(messages, { keys, saved, save, maxToolT
         || !message.content.startsWith(COMPACTED_TOOL_PREFIX)) continue;
       const id = message.tool_call_id;
       const source = messages[i];
+      if (pendingActions?.has(source)) {
+        message.content = source.content;
+        stats.compacted--;
+        continue;
+      }
       if (keys.get(source)?.startsWith('fauna_retrieve_output|')) {
         message.content = '[Page sample; repeat this retrieval with the same arguments]' +
           message.content.slice(message.content.indexOf(']') + 1);
@@ -169,10 +174,15 @@ export async function projectLiveContext(messages, { keys, saved, save, maxToolT
       }
       let hash = saved.get(source);
       if (!saved.has(source)) {
-        hash = await save(messages[i].content, id);
-        saved.set(source, hash);
+        hash = await save(messages[i].content, id, 'live_context', source);
+        if (hash) saved.set(source, hash);
       }
-      const pointer = hash ? `[Sample: fauna_retrieve_output hash="${hash}"]` : '[Sample only: original unavailable]';
+      if (!hash) {
+        message.content = source.content;
+        stats.compacted--;
+        continue;
+      }
+      const pointer = `[Sample: fauna_retrieve_output hash="${hash}"]`;
       message.content = pointer + message.content.slice(message.content.indexOf(']') + 1);
     }
   }

@@ -11,6 +11,16 @@ import {
 import { coverageContext, createTurnRecovery } from '../server/lib/turn-recovery.js';
 
 describe('model-only turn projection', () => {
+  it('keeps pending decisions intact even when a normal result would be archived', async () => {
+    const prompt = { role: 'tool', tool_call_id: 'approval', content: 'review details\n'.repeat(500) + 'Allow once?' };
+    const projection = await projectLiveContext([prompt], {
+      keys: new Map(), saved: new Map(), pendingActions: new WeakSet([prompt]), maxToolTokens: 100,
+      save: () => { throw new Error('Unexpected archival'); },
+    });
+    expect(projection.messages).toEqual([prompt]);
+    expect(projection.compacted).toBe(0);
+  });
+
   it('preserves changing failures and tool IDs, saves only once, and never mutates the transcript', async () => {
     const results = ['TypeError: wrong origin', 'Expected PDF, received HTML', 'Expected PDF, received HTML'];
     const messages = results.flatMap((error, i) => [
@@ -31,9 +41,13 @@ describe('model-only turn projection', () => {
     expect(first.messages[3]).toMatchObject({ tool_call_id: '1', content: expect.stringContaining('see tool call 2') });
     expect(first.messages[5].content).toContain(results[2]);
     expect(first.afterTokens).toBeLessThanOrEqual(600);
-    const failed = await projectLiveContext(messages, { ...options, saved: new Map(), save: async () => null });
-    expect(failed.messages[1].content).toContain('original unavailable');
-    expect(failed.messages[1].content).not.toContain('hash=');
+    const retryCache = new Map();
+    const failed = await projectLiveContext(messages, { ...options, saved: retryCache, save: async () => null });
+    expect(failed.messages[1]).toEqual(original[1]);
+    expect(failed.messages[5]).toEqual(original[5]);
+    expect(failed.compacted).toBe(0);
+    const recovered = await projectLiveContext(messages, { ...options, saved: retryCache });
+    expect(recovered.messages[1].content).toContain('fauna_retrieve_output');
     const page = messages[1];
     const retrieval = await projectLiveContext([page], { ...options, saved: new Map(),
       keys: new Map([[page, 'fauna_retrieve_output|{}']]), save: () => { throw new Error('Nested page storage'); } });

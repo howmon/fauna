@@ -842,6 +842,7 @@ export function startServer(port) {
     // Set FAUNA_BIND_HOST=0.0.0.0 to opt back into LAN exposure.
     const host = process.env.FAUNA_BIND_HOST || '127.0.0.1';
     const server = app.listen(port, host, () => {
+      _sharedRunStore.recoverInterruptedChats();
       console.log(`\n  ✦ Copilot Chat  →  http://127.0.0.1:${port}  (bind=${host})\n`);
       resolve(server);
     });

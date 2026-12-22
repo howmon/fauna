@@ -39,6 +39,13 @@ describe('normalizeInteractiveAuthCommand()', () => {
 });
 
 describe('detectRequiredUserAction()', () => {
+  it('pauses on an observed browser login redirect, not matching words on a page', () => {
+    const detect = result => detectRequiredUserAction('fauna_browser', { action: 'verify' }, JSON.stringify(result));
+    expect(detect({ ok: false, code: 'authentication_required', url: 'https://example.test/login?secret=value' }))
+      .toMatchObject({ kind: 'browser-auth', id: 'browser-sign-in' });
+    expect(detect({ ok: true, text: 'authentication_required' })).toBeNull();
+  });
+
   it('detects a Microsoft device-code prompt', () => {
     const result = detectRequiredUserAction(
       'fauna_shell_exec',

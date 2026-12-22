@@ -409,6 +409,8 @@ function captureExecution(conv, attachments) {
 function releaseConversationWork(conv) {
   if (!conv) return;
   clearTimeout(conv._queueTimer);
+  if (typeof restoreMessageQueue === 'function') restoreMessageQueue(conv);
+  if (typeof forgetQueuedItem === 'function') conv._messageQueue?.forEach(item => forgetQueuedItem(conv, item));
   delete conv._messageQueue;
   conv._cancelled = true;
   if (conv._abortController) conv._abortController.abort();
@@ -966,7 +968,8 @@ function loadConversation(id, opts) {
     if (outgoing) {
       outgoing._draft = input ? input.value : '';
       outgoing._attachments = state.pendingAttachments || [];
-      if (outgoing._denyPermission) outgoing._denyPermission();
+      if (outgoing._deferPermission) outgoing._deferPermission();
+      else if (outgoing._denyPermission) outgoing._denyPermission();
     }
     state.pendingAttachments = conv._attachments || [];
     delete conv._attachments;
@@ -985,6 +988,7 @@ function loadConversation(id, opts) {
   }
 
   state.currentId = id;
+  if (typeof restoreMessageQueue === 'function') restoreMessageQueue(conv);
   if (typeof renderMessageQueue === 'function') renderMessageQueue(conv);
   if (typeof _workspaceContext !== 'undefined') _workspaceContext = conv._workspace || null;
   if (conv._fileEdits && typeof showFileEditsBar === 'function') showFileEditsBar(conv._fileEdits, id);

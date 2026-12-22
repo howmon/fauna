@@ -92,6 +92,21 @@ describe('structured chat tool activity descriptors', () => {
     expect(buildToolActivityResult('fauna_podcast', {}, { ok: true, url: '/api/kokoro-audio/missing.mp3' }))
       .toMatchObject({ status: 'failed' });
   });
+  it('records browser failure shape without form values, URL parameters, raw DOM or console content', () => {
+    const args = { action: 'verify', url: 'https://example.test/?secret=PRIVATE', steps: [
+      { action: 'type', selector: '#password', text: 'PRIVATE' },
+      { action: 'assert', selector: '[data-value="PRIVATE"]', property: 'text', expected: 'PRIVATE' },
+    ] };
+    const activity = buildToolActivityDescriptor('fauna_browser', args);
+    const result = buildToolActivityResult('fauna_browser', args, {
+      ok: false, code: 'dom_mismatch', consoleErrors: ['PRIVATE'], error: 'PRIVATE',
+      checks: [{ ok: false, matched: 2, visible: true, property: 'text', actual: 'PRIVATE' }],
+    });
+    expect(activity.browser.steps[0]).toEqual({ action: 'type', selector: '#password' });
+    expect(result.browserResult).toMatchObject({ code: 'dom_mismatch', consoleErrors: 1, checks: [{ matched: 2, ok: false }] });
+    expect(JSON.stringify({ activity, result })).not.toContain('PRIVATE');
+  });
+
   it('emits live-web evidence only for successful readable HTTP page extraction, not navigation or screenshots', () => {
     const result = { ok: true, url: 'https://www.cnn.com/', text: 'Current coverage. https://www.cnn.com/world' };
     expect(buildToolActivityResult('fauna_browser', { action: 'extract' }, JSON.stringify(result))).toMatchObject({

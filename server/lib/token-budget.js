@@ -161,6 +161,26 @@ export function measureMessages(messages) {
   return estimateTokens(messages);
 }
 
+// Measure the final JSON envelope, including dynamic schemas and escaped arguments.
+export function checkRequestBudget(params, { maxBytes = 25 * 1024 * 1024, maxImageBytes = 16 * 1024 * 1024 } = {}) {
+  const requestBytes = Buffer.byteLength(JSON.stringify(params));
+  let imageBytes = 0;
+  for (const message of params.messages) {
+    if (!Array.isArray(message.content)) continue;
+    for (const part of message.content) {
+      const url = typeof part?.image_url === 'string' ? part.image_url : part?.image_url?.url;
+      if (url?.startsWith('data:')) imageBytes += Buffer.byteLength(url);
+    }
+  }
+  const reservedOutput = params.max_completion_tokens ?? params.max_tokens ?? DEFAULT_RESERVED_OUTPUT_TOKENS;
+  const inputTokens = measureMessages(params.messages) + (params.tools?.length ? estimateTokens(JSON.stringify(params.tools)) : 0);
+  const { window } = pickBudget(params.model);
+  if (imageBytes > maxImageBytes) throw new Error('Attached images exceed the image byte budget. Reattach fewer or smaller images.');
+  if (requestBytes > maxBytes) throw new Error('The model request exceeds the request byte budget. Reduce attachments or split the request.');
+  if (inputTokens + reservedOutput > window) throw new Error('The model request exceeds the estimated context window including tools and reserved output. Split the request or use a larger context model.');
+  return { requestBytes, imageBytes, reservedOutput };
+}
+
 // Exported for tests + manual tuning
 export const _internals = {
   MODEL_LIMITS,

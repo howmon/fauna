@@ -402,14 +402,16 @@ function closeBrowserPane() {
   if (pane) pane.classList.remove('open');
 }
 
-function browserNavigateTo(url, convId) {
+function browserNavigateTo(url, convId, awaitLoad = false) {
   if (!url) return;
   if (!/^(https?:|file:|about:|data:)/i.test(url)) url = 'https://' + url;
   _ensureBrowserTab(convId);
   var wv = getActiveWebview(convId);
   if (!wv) return;
   if (!convId || convId === state.currentId) document.getElementById('browser-url-input').value = url;
-  _waitForDomReady(wv).then(function() { wv.loadURL(url).catch(function() {}); });
+  const navigation = _waitForDomReady(wv).then(() => wv.loadURL(url));
+  if (awaitLoad) return navigation;
+  navigation.catch(error => console.warn('[browser] Navigation failed:', error.message));
 }
 
 function browserGo() {
@@ -978,11 +980,11 @@ async function wvExec(wv, js, retries, timeoutMs) {
       ]);
       return result;
     } catch(e) {
+      if (attempt === retries) throw e;
       if (/must be attached|dom-ready|dom_ready/i.test(e.message)) {
         // WebView not ready yet — wait for dom-ready then retry
         await _waitForDomReady(wv);
       } else {
-        if (attempt === retries) throw e;
         await new Promise(function(r) { setTimeout(r, 600 + attempt * 400); });
       }
     }
@@ -1353,38 +1355,42 @@ async function executeBrowserAction(action, convId) {
   // Background turns own hidden tabs; never retarget them to the visible chat.
   var wv = getActiveWebview(convId);
 
+  if (wv && action.ref && ['click', 'type', 'select', 'hover'].includes(action.action)) {
+    var resolved = await _inspectBrowserDom(wv, { ref: action.ref });
+    if (!resolved.selector) return resolved;
+    action.selector = resolved.selector;
+  }
+  if (wv && action.action === 'snapshot') return _inspectBrowserDom(wv, action);
+
   if (action.action === 'navigate') {
     openBrowserPane(null, convId);
     wv = getActiveWebview(convId);
     if (!wv) throw new Error('No browser tab available');
 
     var navConv = (typeof getConv === 'function') ? getConv(convId) : null;
-    // Wait for did-stop-loading (or 15s timeout) then a flat settle for SPA JS to run.
-    // Also resolve early if the user pressed Stop — stopActiveBrowserWorkForCurrentConversation
-    // already calls wv.stop() (which fires did-stop-loading), but poll _cancelled as a
-    // belt-and-braces guard in case the event was missed.
-    var loadDone = new Promise(function(resolve) {
-      var done = false;
-      var finish = function() { if (done) return; done = true; resolve(); };
-      var onStop = function() { wv.removeEventListener('did-stop-loading', onStop); finish(); };
-      wv.addEventListener('did-stop-loading', onStop);
-      var cancelPoll = setInterval(function() {
-        if (navConv && navConv._cancelled) { clearInterval(cancelPoll); finish(); }
-      }, 100);
-      setTimeout(function() { clearInterval(cancelPoll); finish(); }, 15000);
-    });
-    browserNavigateTo(action.url, convId);
-    await loadDone;
+    await _waitForDomReady(wv);
+    if (getActiveWebview(convId) !== wv) throw new Error('Browser target changed before navigation');
+    // A just-attached guest can still emit did-stop-loading for about:blank.
+    // Only the promise for this loadURL identifies the requested navigation.
+    var navTimer;
+    try {
+      await Promise.race([
+        browserNavigateTo(action.url, convId, true),
+        new Promise(function(_, reject) {
+          navTimer = setTimeout(function() { reject(new Error('Browser navigation timed out')); }, 15000);
+        }),
+      ]);
+    } finally {
+      clearTimeout(navTimer);
+    }
     if (navConv && navConv._cancelled) return { ok: false, cancelled: true };
-    // Brief settle for SPA hydration, but bail fast if the user hits Stop.
-    await new Promise(function(r) {
-      var t = setTimeout(function() { clearInterval(p); r(); }, 1200);
-      var p = setInterval(function() {
-        if (navConv && navConv._cancelled) { clearInterval(p); clearTimeout(t); r(); }
-      }, 100);
-    });
-    if (navConv && navConv._cancelled) return { ok: false, cancelled: true };
-    return { ok: true, url: wv.getURL() };
+    if (getActiveWebview(convId) !== wv) throw new Error('Browser target changed during navigation');
+    await _waitForDomReady(wv);
+    var landed = wv.getURL();
+    if (_isLoginRedirect(action.url, landed)) {
+      return { ok: false, code: 'authentication_required', url: landed, error: 'Redirected to sign-in. Ask the user to sign in using this browser tab before retrying.' };
+    }
+    return { ok: true, url: landed };
 
   } else if (!wv) {
     throw new Error('Internal browser pane is not open — send an internal navigate action first');
@@ -1431,17 +1437,7 @@ async function executeBrowserAction(action, convId) {
     return { ok: true };
 
   } else if (action.action === 'select') {
-    var selectValues = action.values || [action.value];
-    var selectResult = await wvExec(wv, '(function(){var el=document.querySelector(' + JSON.stringify(action.selector) + ');' +
-      'if(!el||el.tagName!=="SELECT")return false;var wanted=' + JSON.stringify(selectValues.map(String)) + ';' +
-      'var options=Array.from(el.options);' +
-      'if(!el.multiple&&wanted.length!==1)return false;' +
-      'var choices=wanted.map(v=>options.find(o=>o.value===v)||options.find(o=>o.text===v));' +
-      'if(choices.some(o=>!o||o.matches(":disabled")))return false;' +
-      'options.forEach(function(option){option.selected=choices.includes(option);});' +
-      'el.dispatchEvent(new Event("input",{bubbles:true}));el.dispatchEvent(new Event("change",{bubbles:true}));return true;})()');
-    if (!selectResult) throw new Error('Select element or requested option unavailable: ' + action.selector);
-    return { ok: true, values: selectValues };
+    return _selectBrowserOption(wv, action);
 
   } else if (action.action === 'keyboard') {
     if (!action.key) throw new Error('keyboard requires a key');
@@ -1458,7 +1454,7 @@ async function executeBrowserAction(action, convId) {
   } else if (action.action === 'type') {
     var js =
       'var el=document.querySelector(' + JSON.stringify(action.selector) + ');' +
-      'if(!el)throw new Error("Not found: '+action.selector+'");' +
+      'if(!el)throw new Error("Input not found");' +
       'el.scrollIntoView();el.focus();' +
       'var proto=el.tagName==="TEXTAREA"?window.HTMLTextAreaElement.prototype:window.HTMLInputElement.prototype;' +
       'var setter=Object.getOwnPropertyDescriptor(proto,"value");' +
@@ -1481,7 +1477,7 @@ async function executeBrowserAction(action, convId) {
         // Primary: CSS selector (querySelector handles comma-separated fallback lists natively)
         'try{el=document.querySelector(' + clickSel + ');}catch(_){}' +
         // Secondary: visible text match across all clickable elements
-        'if(!el){' +
+        'if(!el&&' + JSON.stringify(!action.ref && !action._journeyToken && !!action.text) + '){' +
           'var txt=' + clickText + ';' +
           'var cands=Array.from(document.querySelectorAll("a,button,[role=button],[role=tab],[role=menuitem],[role=option],[role=listitem],[data-slug],[data-id]"));' +
           'el=cands.find(function(c){return (c.innerText||c.textContent||"").toLowerCase().includes(txt);});' +
@@ -1505,8 +1501,7 @@ async function executeBrowserAction(action, convId) {
         'JSON.stringify(Array.from(document.querySelectorAll(' +
           '"a[href],button,[role=button],[role=tab],[data-slug],[data-id],[role=menuitem],[role=option]"' +
         ')).slice(0,60).map(function(el){' +
-          'var attrs={};' +
-          'for(var i=0;i<el.attributes.length;i++){var a=el.attributes[i];if(a.name!=="class"&&a.name!=="style")attrs[a.name]=a.value;}' +
+          'var attrs={id:el.id,role:el.getAttribute("role")};' +
           'return {tag:el.tagName.toLowerCase(),text:(el.innerText||el.textContent||"").trim().slice(0,60),attrs:attrs};' +
         '}))';
       var interactive = '';
@@ -1523,14 +1518,8 @@ async function executeBrowserAction(action, convId) {
     // If click target was a real link, navigate properly instead of relying on the click
     if (typeof clickResult === 'string' && clickResult.startsWith('HREF:')) {
       var href = clickResult.slice(5);
-      var navDone = new Promise(function(resolve) {
-        var onStop = function() { wv.removeEventListener('did-stop-loading', onStop); resolve(); };
-        wv.addEventListener('did-stop-loading', onStop);
-        setTimeout(resolve, 15000);
-      });
-      browserNavigateTo(href, convId);
-      await navDone;
-      await new Promise(function(r) { setTimeout(r, 600); });
+      return executeBrowserAction({ action: 'navigate', url: href, target: 'internal',
+        _journeyToken: action._journeyToken }, convId);
     } else {
       // Non-link click — wait briefly for any DOM reaction
       await new Promise(function(r) { setTimeout(r, 500); });
@@ -1550,6 +1539,7 @@ async function executeBrowserAction(action, convId) {
     return { ok: true, result: scrollResult, url: wv.getURL ? wv.getURL() : '' };
 
   } else if (action.action === 'extract') {
+    if (action.selector) return _inspectBrowserDom(wv, action);
     // Poll from our side using bare executeJavaScript (NOT wvExec).
     // wvExec retries add up to 3s per attempt × 14 attempts = 42s of dead time.
     // Bare calls fail-fast (<50ms) so 14 × 600ms ≈ 8.4s max.
@@ -1571,7 +1561,7 @@ async function executeBrowserAction(action, convId) {
       } catch(_) { /* webview mid-load — try next tick */ }
       await new Promise(function(r) { setTimeout(r, 600); });
     }
-    if (!d) d = { title: '', url: wv.getURL ? wv.getURL() : '', text: '', links: [] };
+    if (!d) return { ok: false, error: 'Could not read the page DOM. Wait for navigation and retry snapshot.' };
     var linkLines = (d.links || []).map(function(l) {
       return '  [' + (l.text || '(no text)') + '] → ' + l.href;
     });
@@ -1756,6 +1746,139 @@ async function executeBrowserAction(action, convId) {
 }
 
 var _browserJourneys = new Map();
+
+function _isLoginRedirect(requested, landed) {
+  const login = /\/(?:login|log-in|sign-in|signin)(?:[/?#]|$)/i;
+  return login.test(landed) && !login.test(requested);
+}
+
+// Runs in the guest document. References expire on navigation, replacement or a new snapshot.
+function _readBrowserDom(selector, ref) {
+  const key = Symbol.for('fauna.domSnapshot');
+  if (ref) {
+    const entry = document[key]?.get(ref);
+    if (!entry || !entry.node.isConnected || entry.url !== location.href ||
+        document.querySelector(entry.selector) !== entry.node) {
+      return { ok: false, code: 'stale_ref', error: 'Element changed. Use the refreshed snapshot before interacting.' };
+    }
+    return { ok: true, selector: entry.selector };
+  }
+  const refs = new Map();
+  const prefix = Math.random().toString(36).slice(2, 10);
+  const controls = 'a[href],button,input:not([type=hidden]),select,textarea,output,[role],[contenteditable=true],td,th';
+  let nodes;
+  try { nodes = document.querySelectorAll(selector || controls); }
+  catch { return { ok: false, code: 'invalid_selector', error: 'Invalid CSS selector. Request a snapshot without a selector.' }; }
+  const elements = [];
+  const clean = text => String(text || '').replace(/\s+/g, ' ').trim().slice(0, 100);
+  function pathFor(el) {
+    const parts = [];
+    while (el && el.nodeType === 1) {
+      const id = el.id && '#' + CSS.escape(el.id);
+      if (id && document.querySelectorAll(id).length === 1) { parts.unshift(id); break; }
+      const name = el.getAttribute('name');
+      const named = name && el.localName + '[name="' + CSS.escape(name) + '"]';
+      if (named && document.querySelectorAll(named).length === 1) { parts.unshift(named); break; }
+      let index = 1;
+      for (let sibling = el.previousElementSibling; sibling; sibling = sibling.previousElementSibling) index++;
+      parts.unshift(el.localName + ':nth-child(' + index + ')');
+      el = el.parentElement;
+    }
+    return parts.join(' > ');
+  }
+  let chars = 0;
+  for (const el of nodes) {
+    if (elements.length >= 60) break;
+    const rect = el.getBoundingClientRect();
+    const visible = !!el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden';
+    const sensitive = el.matches('input[type=password],input[type=hidden],input[type=file],[autocomplete*=password],[autocomplete^=cc-],[autocomplete=one-time-code]');
+    const item = {
+      ref: prefix + '-' + elements.length, selector: pathFor(el), tag: el.localName,
+      role: el.getAttribute('role') || undefined, label: clean(el.getAttribute('aria-label') || el.labels?.[0]?.innerText || el.placeholder),
+      visible, disabled: el.matches(':disabled,[aria-disabled=true]'), readOnly: el.readOnly || undefined,
+      width: Math.round(rect.width), height: Math.round(rect.height),
+    };
+    if (el.tagName === 'SELECT') {
+      item.optionCount = el.options.length;
+      item.options = Array.from(el.options).slice(0, 20).map(o => ({
+        value: clean(o.value), label: clean(o.text), selected: o.selected, disabled: o.matches(':disabled'),
+      }));
+    } else if (visible && !sensitive && !el.matches('input,textarea,[contenteditable]')) item.text = clean(el.innerText);
+    if (!sensitive && el.matches('select,output,input[type=number],input[type=range]')) item.value = clean(el.value);
+    if (el.matches('[aria-expanded]')) item.expanded = el.getAttribute('aria-expanded');
+    chars += JSON.stringify(item).length;
+    if (chars > 7000 && elements.length) break;
+    refs.set(item.ref, { node: el, selector: item.selector, url: location.href });
+    elements.push(item);
+  }
+  document[key] = refs;
+  return { ok: true, url: location.href, title: document.title, readyState: document.readyState,
+    matched: nodes.length, truncated: nodes.length > elements.length, elements };
+}
+
+async function _inspectBrowserDom(wv, action) {
+  const script = '(' + _readBrowserDom.toString() + ')(' +
+    JSON.stringify(action.selector || '') + ',' + JSON.stringify(action.ref || '') + ')';
+  let result = await wvExec(wv, script);
+  for (let attempt = 0; action.selector && result.ok && result.matched === 0 && attempt < 10; attempt++) {
+    await new Promise(resolve => setTimeout(resolve, 150));
+    result = await wvExec(wv, script);
+  }
+  if (result.code === 'stale_ref') result.snapshot = await _inspectBrowserDom(wv, {});
+  if (action.action === 'extract' && result.ok) result.text = result.elements.map(el => el.text || el.label).join('\n');
+  return result;
+}
+
+async function _selectBrowserOption(wv, action) {
+  const values = action.values || [action.value];
+  if (!Array.isArray(values) || !values.length || values.some(v => typeof v !== 'string')) {
+    throw new Error('Select requires a value or values from the current snapshot');
+  }
+  function select(selector, wanted, open, ref) {
+    const el = document.querySelector(selector);
+    if (ref && document[Symbol.for('fauna.domSnapshot')]?.get(ref)?.node !== el) return 'stale';
+    if (!el || el.disabled || el.getAttribute('aria-disabled') === 'true') return 'unavailable';
+    if (el.tagName === 'SELECT') {
+      if (!el.multiple && wanted.length !== 1) return 'invalid';
+      const options = Array.from(el.options);
+      const choices = wanted.map(value => {
+        const exact = options.filter(o => o.value === value);
+        const matches = exact.length ? exact : options.filter(o => o.text.trim() === value);
+        return matches.length === 1 ? matches[0] : null;
+      });
+      if (choices.some(o => !o || o.matches(':disabled'))) return 'unavailable';
+      options.forEach(o => { o.selected = choices.includes(o); });
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+      return 'selected';
+    }
+    if (el.getAttribute('role') !== 'combobox' || wanted.length !== 1) return 'invalid';
+    const select2 = el.classList.contains('select2-selection');
+    if (open && el.getAttribute('aria-expanded') !== 'true') {
+      if (select2) el.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0, buttons: 1 }));
+      else el.click();
+    }
+    const listId = el.getAttribute('aria-controls') || el.getAttribute('aria-owns');
+    const list = listId && document.getElementById(listId);
+    if (!list) return 'unavailable';
+    const matches = Array.from(list.querySelectorAll('[role=option]')).filter(o =>
+      o.getClientRects().length && !o.matches(':disabled,[aria-disabled=true]') && o.innerText.trim() === wanted[0]);
+    if (matches.length > 1) return 'ambiguous';
+    if (!matches.length) return 'unavailable';
+    if (select2) matches[0].dispatchEvent(new MouseEvent('mouseup', { bubbles: true, button: 0 }));
+    else matches[0].click();
+    return 'selected';
+  }
+  for (let attempt = 0; attempt < 20; attempt++) {
+    const status = await wvExec(wv, '(' + select.toString() + ')(' + JSON.stringify(action.selector) + ',' +
+      JSON.stringify(values) + ',' + (attempt === 0) + ',' + JSON.stringify(action.ref || '') + ')', 0);
+    if (status === 'selected') return { ok: true, values };
+    if (status !== 'unavailable') break;
+    await new Promise(resolve => setTimeout(resolve, 150));
+  }
+  return { ok: false, code: 'option_unavailable', error: 'Select element or requested option unavailable: ' + action.selector,
+    snapshot: await _inspectBrowserDom(wv, {}) };
+}
 // Executed inside the webview. Observe the user's drop without reading file contents or changing the page's handling.
 function _observeJourneyDrop(selector, timeout) {
   return new Promise(function(resolve) {
@@ -1786,8 +1909,14 @@ async function _verifyBrowserJourney(action, convId) {
     if (!Array.isArray(action.steps) || !action.steps.length || action.steps.length > 20) throw new Error('verify requires 1–20 journey steps');
     var interacted = false;
     var hasOutcome = false;
+    var display = action.mode === 'display';
+    if (display) evidence.mode = 'display';
     action.steps.forEach(function(step) {
       if (!step || !/^(?:click|type|select|hover|press|wait-for-drop|assert)$/.test(step.action) || (step.action !== 'press' && !step.selector)) throw new Error('Invalid journey step');
+      if (display && (step.action !== 'assert' || !['text', 'value'].includes(step.property)
+        || typeof step.expected !== 'string' || !step.expected.trim())) {
+        throw new Error('Display verification requires an exact text or value assertion on one visible element');
+      }
       if (step.action !== 'assert') interacted = true;
       else {
         var type = { count: 'number', text: 'string', value: 'string', visible: 'boolean',
@@ -1804,33 +1933,58 @@ async function _verifyBrowserJourney(action, convId) {
         if (interacted) hasOutcome = true;
       }
     });
-    if (!hasOutcome) throw new Error('A DOM assertion after an interaction is required');
+    if (!hasOutcome && !display) {
+      evidence.code = 'missing_interaction_assertion';
+      throw new Error('A DOM assertion after an interaction is required. Use mode "display" only for existing page content.');
+    }
     openBrowserPane(null, convId);
     var wv = getActiveWebview(convId);
     if (!wv) throw new Error('In-app browser unavailable');
     var tab = _getConvTabs(convId).find(function(t) { return t.wv === wv; });
     if (!tab) throw new Error('In-app console capture unavailable');
     evidence.tabId = tab.id;
+    await _waitForDomReady(wv);
     var previousUrl = wv.getURL();
     var errorsBefore = tab.consoleErrorCount || 0;
     tab.consoleLogs = [];
     var started = Date.now();
     var nav = await executeBrowserAction({ action: 'navigate', url: action.url, forceInternal: true,
       _journeyToken: _browserJourneyToken }, convId);
-    if (!nav.ok) throw new Error(nav.error || 'Navigation cancelled');
+    if (!nav.ok) {
+      evidence.code = nav.code;
+      evidence.url = nav.url;
+      throw new Error(nav.error || 'Navigation cancelled');
+    }
     evidence.navigated = true;
     evidence.startUrl = wv.getURL();
+    if (new URL(action.url).href !== new URL(evidence.startUrl).href) {
+      evidence.code = _isLoginRedirect(action.url, evidence.startUrl) ? 'authentication_required' : 'unexpected_redirect';
+      throw new Error('Verification reached a different page. Check the final URL and sign-in state before retrying.');
+    }
     evidence.wasCurrentPage = previousUrl === evidence.startUrl;
     for (var step of action.steps) {
       if (Date.now() - started > 45000) throw new Error('Browser journey timed out');
       if (getActiveWebview(convId) !== wv) throw new Error('Browser target changed during verification');
+      if (_isLoginRedirect(action.url, wv.getURL())) {
+        evidence.code = 'authentication_required';
+        throw new Error('Sign in to the affected page before continuing verification');
+      }
       if (step.action !== 'assert') {
         if (step.action !== 'press') {
-          var usable = await wvExec(wv, '(function(){var el=document.querySelector(' + JSON.stringify(step.selector) +
-            ');return !!(el&&el.getClientRects().length&&getComputedStyle(el).visibility!=="hidden"&&' +
-            '!el.disabled&&el.getAttribute("aria-disabled")!=="true"&&' +
-            '(' + JSON.stringify(step.action) + '!=="type"||!el.readOnly));})()');
-          if (!usable) throw new Error('Interaction target is missing, hidden, disabled, or read-only: ' + step.selector);
+          var usable = false;
+          for (var attempt = 0; attempt < 20 && Date.now() - started < 45000; attempt++) {
+            usable = await wvExec(wv, '(function(){var el=document.querySelector(' + JSON.stringify(step.selector) +
+              ');return !!(el&&el.getClientRects().length&&getComputedStyle(el).visibility!=="hidden"&&' +
+              '!el.disabled&&el.getAttribute("aria-disabled")!=="true"&&' +
+              '(' + JSON.stringify(step.action) + '!=="type"||!el.readOnly));})()');
+            if (usable) break;
+            await new Promise(function(r) { setTimeout(r, 150); });
+          }
+          if (!usable) {
+            evidence.code = 'target_unavailable';
+            evidence.snapshot = await _inspectBrowserDom(wv, {});
+            throw new Error('Interaction target is missing, hidden, disabled, or read-only: ' + step.selector);
+          }
         }
         if (step.action === 'wait-for-drop') {
           var timeout = Math.min(30000, started + 45000 - Date.now());
@@ -1842,10 +1996,15 @@ async function _verifyBrowserJourney(action, convId) {
           evidence.steps.push({ action: step.action, selector: step.selector, ok: true, file: dropped });
           continue;
         }
-        var result = await executeBrowserAction(Object.assign({}, step, { forceInternal: true,
+        if (getActiveWebview(convId) !== wv) throw new Error('Browser target changed during verification');
+        var result = await executeBrowserAction(Object.assign({}, step, { forceInternal: true, ref: undefined,
           _journeyToken: _browserJourneyToken }), convId);
         evidence.steps.push({ action: step.action, selector: step.selector, ok: result.ok === true });
-        if (!result.ok) throw new Error(result.error || 'Interaction failed');
+        if (!result.ok) {
+          evidence.code = result.code;
+          evidence.snapshot = result.snapshot;
+          throw new Error(result.error || 'Interaction failed');
+        }
       } else {
         var check;
         var deadline = Math.min(started + 45000, Date.now() + 3000);
@@ -1862,13 +2021,18 @@ async function _verifyBrowserJourney(action, convId) {
             'else out.actual=out[p];return out;})()');
           var actual = dom.actual;
           check = { selector: step.selector, property: step.property, name: step.name || null, expected: step.expected,
-            actual: actual, ok: actual === step.expected };
+            actual: actual, matched: dom.count, visible: dom.visible,
+            ok: actual === step.expected && (!display || (dom.count === 1 && dom.visible)) };
           if (check.ok) break;
           await new Promise(function(r) { setTimeout(r, 100); });
         } while (Date.now() < deadline);
         evidence.checks.push(check);
         evidence.steps.push({ action: 'assert', ok: check.ok });
-        if (!check.ok) throw new Error('DOM outcome did not match: ' + step.selector);
+        if (!check.ok) {
+          evidence.code = _isLoginRedirect(action.url, wv.getURL()) ? 'authentication_required' : 'dom_mismatch';
+          if (!check.matched || !check.visible || check.matched > 1) evidence.snapshot = await _inspectBrowserDom(wv, {});
+          throw new Error('DOM outcome did not match: ' + step.selector + ' (' + step.property + ', ' + check.matched + ' matches). Inspect checks for actual and expected values.');
+        }
       }
     }
     await new Promise(function(r) { setTimeout(r, 200); });
@@ -1876,15 +2040,23 @@ async function _verifyBrowserJourney(action, convId) {
     var conv = typeof getConv === 'function' ? getConv(convId) : null;
     if (conv && conv._cancelled) throw new Error('Browser verification cancelled');
     evidence.url = wv.getURL();
+    if (_isLoginRedirect(action.url, evidence.url) || (display && evidence.url !== evidence.startUrl)) {
+      evidence.code = _isLoginRedirect(action.url, evidence.url) ? 'authentication_required' : 'target_changed';
+      throw new Error('Browser page changed during verification');
+    }
     evidence.consoleErrors = (tab.consoleLogs || []).filter(function(l) { return l.level === 'error'; }).map(function(l) { return l.text; });
     if ((tab.consoleErrorCount || 0) > errorsBefore && !evidence.consoleErrors.length) {
       evidence.consoleErrors.push('Console errors occurred during this journey (older log entries were discarded)');
     }
     evidence.consoleChecked = true;
-    if (evidence.consoleErrors.length) throw new Error('Console errors during the UI journey');
+    if (evidence.consoleErrors.length) {
+      evidence.code = 'console_errors';
+      throw new Error('Console errors during the UI journey');
+    }
     evidence.ok = true;
   } catch (error) {
     evidence.error = error.message;
+    if (!evidence.code) evidence.code = !evidence.navigated ? 'journey_setup_failed' : 'journey_failed';
     if (evidence.navigated && tab && getActiveWebview(convId) === wv) {
       evidence.url = wv.getURL();
       evidence.consoleErrors = (tab.consoleLogs || []).filter(function(l) { return l.level === 'error'; }).map(function(l) { return l.text; });

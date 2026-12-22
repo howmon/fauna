@@ -77,12 +77,13 @@ describe('browser backend routing', () => {
       _tabIdCounter: 0, _browserUA: '', _isElectronRenderer: true, _renderTabBar() {},
       _restoreBrowserPaneWidth() {}, _waitForDomReady: async () => {}, getConv: id => ({ id }),
       _normalizeBrowserAction: action => action, _browserJourneys: new Map(),
-      dbg() {}, setTimeout: fn => { queueMicrotask(fn); return 1; }, setInterval: () => 1, clearInterval() {},
+      dbg() {}, setTimeout, clearTimeout, setInterval: () => 1, clearInterval() {},
       fetch: async (_, opts) => finish(JSON.parse(opts.body)),
     });
     vm.runInContext(source.slice(source.indexOf('function _getConvBrowser('), source.indexOf('function _renderTabBar(')), context);
     vm.runInContext(source.slice(source.indexOf('function _initWebviewEvents('), source.indexOf('function browserGo(')), context);
     vm.runInContext(source.slice(source.indexOf('async function executeBrowserAction('), source.indexOf('var _browserJourneys')), context);
+    vm.runInContext(source.slice(source.indexOf('function _isLoginRedirect'), source.indexOf('function _readBrowserDom')), context);
     const start = chatSource.indexOf("if (evt.type === 'client_tool_pending')");
     vm.runInContext(chatSource.slice(start, chatSource.indexOf("if (evt.type === 'tool_permission_request')", start)), context);
     expect(await response).toMatchObject({ result: { ok: true, url: 'https://a.test/next' } });
@@ -225,6 +226,7 @@ describe('browser backend routing', () => {
         },
       };
       const domContext = vm.createContext({
+        location: { href: 'http://localhost:3000/' },
         document: {
           addEventListener(type, listener) {
             if (type !== 'drop' || !drop) return;
@@ -252,6 +254,7 @@ describe('browser backend routing', () => {
       const tab = { id: 'affected', wv, consoleLogs: [] };
       const context = vm.createContext({
         _normalizeBrowserAction: action => ({ target: 'internal', ...action }),
+        _waitForDomReady: async () => {},
         getActiveWebview: () => noWebview ? null : wv,
         _getConvTabs: () => [tab], openBrowserPane() {},
         browserNavigateTo: next => { url = next; listeners.get('did-stop-loading')?.(); },
@@ -315,6 +318,24 @@ describe('browser backend routing', () => {
       shared.edit(['view.blade.php']);
       observe(shared, success);
       expect(review(shared)).toContain('attached browser tab');
+    });
+
+    it('refuses display-only verification for interactive reports and ambiguous or hidden cells', () => {
+      const url = 'http://localhost:3000/invoice';
+      const args = { url, action: 'verify', mode: 'display', steps: [
+        { action: 'assert', selector: '.amount', property: 'text', expected: '150000' },
+      ] };
+      const result = { source: 'internal', kind: 'browser-journey', mode: 'display', tabId: 'a',
+        url, startUrl: url, navigated: true, consoleChecked: true, consoleErrors: [], ok: false,
+        steps: [{ action: 'assert', ok: false }] };
+      for (const [intent, matched, visible] of [['When I select a unit it shows 0 instead of 150000', 1, true],
+        ['Shows 0 instead of 150000', 2, true], ['Shows 0 instead of 150000', 1, false]]) {
+        const defect = createDefectEvidence({ root: process.cwd(), intent: intent + ' ' + url, displayDefect: true });
+        defect.observe('fauna_browser', args, { ...result, checks: [
+          { ...args.steps[0], matched, visible, actual: '0', ok: false },
+        ] }, true);
+        expect(defect.beforeEdit(['invoice.php'])).toBeTruthy();
+      }
     });
 
     it('selects form values inside the internal browser journey', async () => {

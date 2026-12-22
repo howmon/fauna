@@ -80,7 +80,8 @@ async function search({ cacheDir, query, scope, visibility, hash, cursor, limit 
             .decode(excerptBuffer.subarray(skip, excerptRead.bytesRead), { stream: start + excerptRead.bytesRead < size });
           hits.push({
             sourceId: name.slice(0, -4), hash: OUTPUT_FILE_RE.exec(name).groups.hash,
-            toolName: String(metadata.toolName || '').slice(0, 80), callId: String(metadata.callId || '').slice(0, 80),
+            toolName: String(metadata.toolName || '').slice(0, 80), callId: metadata.callId || '',
+            stepId: metadata.stepId, sourceRunId: metadata.scope?.runId,
             offset: start + skip, endOffset: start + skip + Buffer.byteLength(excerpt), matchOffset, excerpt,
           });
           // A match is a complete UTF-8 string, so this continuation is also a character boundary.

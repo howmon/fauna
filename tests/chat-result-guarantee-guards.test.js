@@ -55,7 +55,9 @@ describe('chat.js result-guarantee guards', () => {
 
   it('reuses successful manual validation at the current workspace revision', () => {
     expect(chatSource).toContain('Same validation already passed for the current workspace revision.');
-    expect(chatSource).toContain('reusableValidation?.revision === verificationRevision');
+    expect(chatSource).toContain('entry?.revision === verificationRevision && entry.inputs === inputs');
+    expect(chatSource).toContain('reusableCheck(reusableValidation, inputs)');
+    expect(chatSource).toContain('reusableCheck(priorCheck, validationInputs())');
     expect(chatSource.indexOf('if (toolCallsSeen.has(callKey)')).toBeLessThan(
       chatSource.indexOf('const admission = sessionActionLimiter.reserve(actionSessionId)'),
     );

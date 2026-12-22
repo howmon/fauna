@@ -46,6 +46,20 @@ describe('provenance-safe continuation checkpoints', () => {
     expect(formatRunCheckpoint(checkpoint, { conversationId: 'c', projectId: 'p', goal: 'New task' })).toBe('');
   });
 
+  it('links prior work to assessed observations, not stale assistant citations', () => {
+    const task = buildTaskRequirements([{ role: 'user', content: 'Check invoice totals.' }]);
+    const checkpoint = buildRunCheckpoint({ id: 'r', conversationId: 'c', taskContext: task.state,
+      taskPlan: { items: [{ id: 2, title: 'Check', status: 'completed', dependsOn: [1] }] } }, {
+      coverage: { items: [{ id: 'total', status: 'verified', evidenceIds: ['invented'] }],
+        shadowAssessment: { outcomes: [{ id: 'total', status: 'satisfied', evidenceIds: ['test-2'] }] } },
+      outputs: [{ hash: 'abc', runId: 'r', callId: 'test-2' }],
+    });
+    const note = JSON.parse(formatRunCheckpoint(checkpoint, { conversationId: 'c', goal: task.state.goal }).split('\n').at(-1));
+    expect(note).toMatchObject({ plan: { items: [{ id: 2, dependsOn: [1] }] },
+      work: [{ id: 'total', priorCheckIds: ['test-2'] }], outputs: [{ callId: 'test-2' }] });
+    expect(JSON.stringify(note)).not.toContain('invented');
+  });
+
   it('bounds checkpoint injection without mutating durable state or losing source links', () => {
     const task = buildTaskRequirements([{ role: 'user', content: 'Implement the fix.' }]);
     const checkpoint = buildRunCheckpoint({ id: 'run-a', conversationId: 'c', taskContext: task.state,

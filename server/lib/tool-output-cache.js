@@ -71,8 +71,8 @@ function schedulePrune(file) {
     });
 }
 
-function outputPath(hash, scope) {
-  const file = path.join(CACHE_DIR, outputFileName(hash, scope));
+function outputPath(hash, scope, observation) {
+  const file = path.join(CACHE_DIR, outputFileName(hash, scope, observation));
   if (cleanupRunning) protectedFiles.add(file);
   return file;
 }
@@ -83,19 +83,19 @@ function outputPath(hash, scope) {
  * @param {string} text
  * @returns {Promise<string>}
  */
-export async function stashOutput(text, { scope, toolName, callId } = {}) {
+export async function stashOutput(text, { scope, toolName, callId, stepId } = {}) {
   if (typeof text !== 'string' || !text) throw new TypeError('Output must be a nonempty string.');
   const hash = crypto.createHash('sha256').update(text).digest('hex').slice(0, 12);
   const normalized = normalizeOutputScope(scope);
-  const file = outputPath(hash, normalized);
+  const file = outputPath(hash, normalized, { callId, stepId });
   const temporary = `${file}.${process.pid}-${crypto.randomBytes(6).toString('hex')}.tmp`;
   await fs.mkdir(CACHE_DIR, { recursive: true, mode: 0o700 });
   try {
     await fs.writeFile(temporary, text, { encoding: 'utf8', mode: 0o600 });
     await fs.rename(temporary, file);
     if (normalized) {
-      const metadata = { schema: 1, hash, scope: normalized, bytes: Buffer.byteLength(text),
-        toolName: String(toolName || '').slice(0, 80), callId: String(callId || '').slice(0, 80), createdAt: Date.now() };
+      const metadata = { schema: 1, hash, scope: normalized, stepId, bytes: Buffer.byteLength(text),
+        toolName: String(toolName || '').slice(0, 80), callId: String(callId || '').slice(0, 512), createdAt: Date.now() };
       await fs.writeFile(temporary, JSON.stringify(metadata), { encoding: 'utf8', mode: 0o600 });
       await fs.rename(temporary, file + '.json');
     }
@@ -109,9 +109,9 @@ export async function stashOutput(text, { scope, toolName, callId } = {}) {
   }
 }
 
-export async function pinOutput(hash, { scope, owner, ttlMs = 24 * 60 * 60 * 1000 } = {}) {
+export async function pinOutput(hash, { scope, owner, callId, stepId, ttlMs = 24 * 60 * 60 * 1000 } = {}) {
   if (!owner) throw new TypeError('Evidence pin owner is required.');
-  const file = await resolveOutputPath(hash, { scope });
+  const file = callId ? outputPath(hash, scope, { callId, stepId }) : await resolveOutputPath(hash, { scope, visibility: 'run' });
   if (!file) return false;
   const metadataFile = file + '.json';
   let metadata;
@@ -178,11 +178,19 @@ export async function retrieveOutput(hash, options = {}) {
 }
 
 export async function retrieveOutputPage(hash, { offset = 0, limit = OUTPUT_PAGE_MAX_BYTES, ...options } = {}) {
+  const { sourceRunId, callId, stepId } = options;
+  if ([sourceRunId, callId].some(id => id !== undefined && (typeof id !== 'string' || !id.trim()))
+    || (stepId !== undefined && (!Number.isSafeInteger(stepId) || stepId < 1))) {
+    throw new TypeError('Expected nonempty sourceRunId and callId strings and a positive integer stepId.');
+  }
+  const matches = source => (sourceRunId === undefined || source?.scope?.runId === sourceRunId)
+    && (callId === undefined || source?.callId === callId)
+    && (stepId === undefined || source?.stepId === stepId);
   if (!Number.isSafeInteger(offset) || offset < 0) throw new RangeError('offset must be a nonnegative byte offset.');
   if (!Number.isInteger(limit) || limit < 4 || limit > OUTPUT_PAGE_MAX_BYTES) {
     throw new RangeError(`limit must be between 4 and ${OUTPUT_PAGE_MAX_BYTES} bytes.`);
   }
-  const file = await resolveOutputPath(hash, options);
+  const file = await resolveOutputPath(hash, { ...options, matches });
   if (!file) return null;
   let handle;
   try {
@@ -211,8 +219,9 @@ export async function retrieveOutputPage(hash, { offset = 0, limit = OUTPUT_PAGE
     const endOffset = offset + Buffer.byteLength(content, 'utf8');
     const hasMore = endOffset < totalBytes;
     const source = options.scope ? JSON.parse(await fs.readFile(file + '.json', 'utf8')) : null;
+    if (!matches(source)) return null;
     return {
-      hash: hash.toLowerCase(), content, offset, endOffset, totalBytes,
+      hash: hash.toLowerCase(), content, offset, endOffset, totalBytes, historical: true,
       complete: offset === 0 && !hasMore,
       hasMore, nextOffset: hasMore ? endOffset : null,
       ...(source ? { sourceId: path.basename(file, '.txt'), source } : {}),
@@ -222,7 +231,7 @@ export async function retrieveOutputPage(hash, { offset = 0, limit = OUTPUT_PAGE
   }
 }
 
-async function resolveOutputPath(hash, { scope, visibility = 'conversation', sourceId } = {}) {
+async function resolveOutputPath(hash, { scope, visibility = 'conversation', sourceId, matches } = {}) {
   outputFileName(hash, scope);
   if (sourceId != null) {
     const name = `${sourceId}.txt`;
@@ -242,6 +251,7 @@ async function resolveOutputPath(hash, { scope, visibility = 'conversation', sou
   for (const name of candidates) {
     try {
       const metadata = JSON.parse(await fs.readFile(path.join(CACHE_DIR, name + '.json'), 'utf8'));
+      if (matches && !matches(metadata)) continue;
       sources.push({ name, createdAt: metadata.createdAt });
     } catch (error) {
       if (error.code !== 'ENOENT') throw error;

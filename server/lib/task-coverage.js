@@ -19,7 +19,7 @@ export function hasUserFileDeferral(text) {
   return Boolean(requestText(text).match(EXCLUSION_PATTERN));
 }
 
-export function createTaskCoverage({ root, previous = null, currentRequest = '' }) {
+export function createTaskCoverage({ root, previous = null, currentRequest = '', enforceAssessment = false }) {
   root = fs.realpathSync(root);
   let revision = 0;
   const items = new Map();
@@ -35,13 +35,6 @@ export function createTaskCoverage({ root, previous = null, currentRequest = '' 
         escaped + '(?:`?\\s|[.!?]|$)', 'i');
       return mentionedFiles.has(file) && !prohibited.test(request);
     });
-  if (previous?.root === root && Array.isArray(previous.items)) {
-    for (const item of previous.items) {
-      items.set(item.id, { ...item, status: item.status === 'verified' ? 'implemented' : item.status,
-        evidenceIds: [], ...(activates(item) ? { userDeferral: undefined } : {}),
-        evidenceNote: 'Prior-run checks are historical; recheck in this run.' });
-    }
-  }
   const within = file => file === root || file.startsWith(root + path.sep);
   const normalizeFile = file => {
     if (typeof file !== 'string' || !file.trim()) throw new Error('Work-item files must be non-empty paths.');
@@ -61,9 +54,26 @@ export function createTaskCoverage({ root, previous = null, currentRequest = '' 
     if (!stat.isFile() || stat.size > 8 * 1024 * 1024) throw new Error('Cannot fingerprint work-item dependency: ' + file);
     return crypto.createHash('sha256').update(fs.readFileSync(absolute)).digest('hex');
   };
+  // Resolve aliases only at registration, never when rechecking a deleted file.
+  const registeredFile = file => {
+    const relative = normalizeFile(file);
+    const prefix = path.basename(root) + path.sep;
+    if (!path.isAbsolute(file) && relative.startsWith(prefix) && !fs.existsSync(path.join(root, relative))) {
+      const candidate = relative.slice(prefix.length);
+      if (fs.existsSync(path.join(root, candidate))) return normalizeFile(candidate);
+    }
+    return relative;
+  };
+  if (previous?.root === root && Array.isArray(previous.items)) {
+    for (const item of previous.items) {
+      items.set(item.id, { ...item, status: item.status === 'verified' ? 'implemented' : item.status,
+        evidenceIds: [], ...(activates(item) ? { userDeferral: undefined } : {}),
+        evidenceNote: 'Prior-run checks are historical; recheck in this run.' });
+    }
+  }
   const exclusions = new Map();
   for (const match of request.matchAll(EXCLUSION_PATTERN)) {
-    const file = normalizeFile(match[1]);
+    const file = registeredFile(match[1]);
     exclusions.set(file, { quote: match[0].trim(), hash: fingerprint(file) });
   }
   const deferred = item => item.userDeferral && item.files.length > 0
@@ -72,6 +82,11 @@ export function createTaskCoverage({ root, previous = null, currentRequest = '' 
   function capture() {
     if (!items.size) return {};
     const files = new Set([...items.values()].flatMap(item => item.files));
+    for (const file of [...files]) {
+      for (let dir = path.dirname(normalizeFile(file)); dir !== '.'; dir = path.dirname(dir)) {
+        files.add(path.join(dir, 'package.json'));
+      }
+    }
     for (const file of ENVIRONMENT_FILES) files.add(file);
     return Object.fromEntries([...files].map(file => [file, fingerprint(file)]));
   }
@@ -91,10 +106,20 @@ export function createTaskCoverage({ root, previous = null, currentRequest = '' 
       return false;
     }
   }
-  function report() {
+  function report({ shadow = false } = {}) {
     const fingerprints = new Map();
+    const citations = new Map();
+    const assess = shadow || enforceAssessment;
     const workItems = [...items.values()].map(item => {
-      const verified = item.status === 'verified' && item.evidenceIds.some(id => current(checks.get(id), item, fingerprints));
+      const eligible = id => current(checks.get(id), item, fingerprints);
+      if (assess && item.status === 'verified') {
+        citations.set(item.id, [...new Set(item.evidenceIds)].filter(eligible));
+      }
+      const currentIds = citations.get(item.id);
+      const verified = item.status === 'verified' && (assess
+        ? currentIds.length > 0 && (!enforceAssessment || currentIds.length === new Set(item.evidenceIds).size)
+        : item.evidenceIds.some(eligible));
+      if (!verified) citations.delete(item.id);
       return { ...item, status: item.status === 'verified' && !verified ? 'implemented' : item.status,
         scope: deferred(item) ? 'deferred-by-user' : 'current-request',
         missingFiles: missingFiles(item),
@@ -120,13 +145,39 @@ export function createTaskCoverage({ root, previous = null, currentRequest = '' 
       .map(item => ({ id: item.id, reason: exclusionViolation(item) })).filter(violation => violation.reason);
     const currentUnresolved = unresolved.filter(item => item.scope !== 'deferred-by-user'
       || constraintViolations.some(violation => violation.id === item.id));
-    return { schemaVersion: 1, root, revision, items: workItems, complete: currentUnresolved.length === 0 && constraintViolations.length === 0,
-      completionScope: 'current-user-request', workflowComplete: unresolved.length === 0 && constraintViolations.length === 0,
+    const pending = new Set([...currentUnresolved.map(item => item.id), ...constraintViolations.map(item => item.id)]);
+    const assessment = assess && assessRegisteredItems(workItems, citations, constraintViolations, pending.size === 0);
+    if (enforceAssessment) {
+      for (const outcome of assessment.outcomes) {
+        if (outcome.status === 'unknown' || outcome.status === 'unmet') pending.add(outcome.id);
+      }
+    }
+    return { schemaVersion: 1, root, revision, items: workItems, complete: pending.size === 0,
+      ...(shadow ? { shadowAssessment: { ...assessment, enforced: enforceAssessment } } : {}),
+      completionScope: 'current-user-request', workflowComplete: unresolved.length === 0 && pending.size === 0,
       deferredByUser: workItems.filter(item => item.scope === 'deferred-by-user').map(item => item.id),
-      constraintViolations, unresolved: [...new Set([...currentUnresolved.map(item => item.id),
-        ...constraintViolations.map(item => item.id)])],
+      constraintViolations, unresolved: [...pending],
       checks: [...checks.values()].map(({ files, ...check }) => check),
       limitation: 'The host validates execution and freshness, not semantic test coverage or completeness of the registered requirements.' };
+  }
+
+  function assessRegisteredItems(items, citations, violations, complete) {
+    const violated = new Set(violations.map(item => item.id));
+    const outcomes = items.map(item => {
+      const result = (status, reason, evidenceIds = []) => ({ id: item.id, status, reason, evidenceIds });
+      if (violated.has(item.id)) return result('unmet', 'constraint_violation');
+      if (item.scope === 'deferred-by-user') return result('excluded', 'user_deferred');
+      if (item.kind === 'suggestion' && item.status === 'deferred') return result('excluded', 'optional_suggestion');
+      const source = item.kind === 'duplicate' ? item.relatedTo : item.id;
+      const evidence = citations.get(source);
+      if (evidence?.length) return result('satisfied', source === item.id ? 'current_check' : 'verified_duplicate', evidence);
+      if (item.kind === 'duplicate') return result('unknown', 'unverified_duplicate');
+      if (item.missingFiles.length) return result('unknown', 'missing_input');
+      if (item.status === 'blocked' || item.status === 'deferred') return result('unmet', item.status);
+      return result('unknown', item.evidenceIds.length ? 'stale_evidence' : 'missing_evidence');
+    });
+    const supported = outcomes.every(item => item.status === 'satisfied' || item.status === 'excluded');
+    return { schemaVersion: 1, scope: 'registered-items', supported, differsFromCoverage: supported !== complete, outcomes };
   }
   function update(updates) {
     try {
@@ -140,13 +191,14 @@ export function createTaskCoverage({ root, previous = null, currentRequest = '' 
         }
         seen.add(update.id);
         const old = items.get(update.id);
+        if (!old && !Array.isArray(update.files)) throw new Error('New work items require a files array relative to ' + root);
         const item = { ...old, ...update, id: update.id,
           title: String(update.title ?? old?.title ?? '').trim(),
           kind: update.kind || old?.kind || 'required',
           verification: update.verification || old?.verification || 'behavior',
           status: update.status || old?.status || 'pending',
           reason: String(update.reason ?? old?.reason ?? '').trim(),
-          files: (update.files ?? old?.files ?? []).map(normalizeFile),
+          files: update.files == null ? old?.files || [] : update.files.map(registeredFile),
           evidenceIds: update.evidenceIds ?? old?.evidenceIds ?? [],
           userDeferral: old?.userDeferral };
         if (!item.title || !KINDS.has(item.kind) || !STATUSES.has(item.status) || !TARGETS.has(item.verification)
@@ -168,11 +220,16 @@ export function createTaskCoverage({ root, previous = null, currentRequest = '' 
           item.userDeferral = { files: affected, quote: affected.map(file => exclusions.get(file).quote).join('\n'),
             hashes: Object.fromEntries(affected.map(file => [file, exclusions.get(file).hash])) };
         }
-        if (item.status === 'verified' && !item.evidenceIds.some(id => current(checks.get(id), item, fingerprints))) {
+        const eligible = item.status === 'verified'
+          ? item.evidenceIds.filter(id => current(checks.get(id), item, fingerprints)) : [];
+        if (enforceAssessment && eligible.length && eligible.length !== item.evidenceIds.length) {
+          throw new Error(`Remove unsupported citations for ${item.id}. Resubmit with only current evidence IDs: ${[...new Set(eligible)].join(', ')}. No new edit or check is needed.`);
+        }
+        if (item.status === 'verified' && !eligible.length) {
           const missing = missingFiles(item);
           throw new Error('No current host-observed ' + item.verification + ' check covers ' + item.id +
             (missing.length ? '. Missing registered verification inputs: ' + missing.join(', ') +
-              '. Inspect recent cleanup/removal commands and restore required source/test fixtures before rerunning; ' +
+              `. Paths are relative to ${root}. Check the task root and package directory first. Inspect recent cleanup/removal commands and restore required source/test fixtures before rerunning; ` +
               'do not keep retrying a runner against an absent test file' : '') +
             '. Register its files before checking, run the relevant check after the last edit, then reference its evidence ID. ' +
             'For behavior, use a direct supported runner such as node --test feature.test.mjs, vitest run, Jest, or pytest. ' +
@@ -192,13 +249,17 @@ export function createTaskCoverage({ root, previous = null, currentRequest = '' 
       return { ok: true, coverage: report() };
     } catch (error) {
       console.warn('[task-coverage] update rejected:', error.message);
-      return { ok: false, error: error.message };
+      const repair = [...items.values()].filter(item => Array.isArray(updates) && updates.some(u => u?.id === item.id))
+        .map(({ id, title, verification, files }) => ({ id, title, verification, files,
+          eligibleIds: [...checks.values()].filter(check => current(check, items.get(id))).map(check => check.id) }));
+      return { ok: false, error: error.message, ...(repair.length ? { root, registered: repair,
+        guidance: 'Keep the registered files and target. Submit only id, status and relevant eligible evidenceIds. If none qualify, run the direct check first.' } : {}) };
     }
   }
   function invalidate() {
     revision++;
   }
-  function recordCheck({ id, command = '', cwd = root, result, browser = false, files }) {
+  function recordCheck({ id, command = '', cwd = root, result, browser = false, allowDisplay = false, files }) {
     const unwrap = value => value.trim().replace(/^env\s+/, '')
       .replace(/^(?:[A-Za-z_]\w*=(?:"[^"]*"|'[^']*'|\S+)\s+)+/, '')
       .replace(/^(?:(?:npm|pnpm|yarn)\s+exec\s+(?:--\s+)?|npx\s+(?:--no-install\s+)?)/, '');
@@ -210,13 +271,31 @@ export function createTaskCoverage({ root, previous = null, currentRequest = '' 
       ? expanded !== command : BEHAVIOR_COMMAND.test(source) || STATIC_COMMAND.test(source);
     const direct = entry && !/[;&|`<>\r\n]|\$\(/.test(command + script)
       && !/--(?:help|version|showConfig|listFilesOnly|listTests|collect-only|dry-run|list)\b/.test(inspected);
-    const behavior = direct && BEHAVIOR_COMMAND.test(inspected);
+    // A deployment preflight can wrap the package's test suite. Only accept
+    // a fail-fast chain of known checks, never arbitrary shell output.
+    let deploymentTests = false;
+    if (command === 'npm run verify:deployment' && fs.existsSync(cwd) && within(fs.realpathSync(cwd))) {
+      const chain = script.trim().split(/\s*&&\s*/);
+      const last = chain.pop();
+      if (last === 'npm test' && chain.every(part => /^(?:git diff --check|node --check [\w./-]+)$/.test(part))) {
+        let runner = commandWithPackageScript(last, cwd).split('\n').slice(1).join('\n').trim();
+        const nested = runner.match(/^npm --prefix ([\w-]+) test$/);
+        if (nested) {
+          const dir = path.join(cwd, nested[1]);
+          runner = fs.existsSync(dir) && within(fs.realpathSync(dir))
+            ? commandWithPackageScript(last, dir).split('\n').slice(1).join('\n').trim() : '';
+        }
+        deploymentTests = BEHAVIOR_COMMAND.test(runner) && !/[;&|`<>\r\n]|\$\(|--(?:help|version|list|collect-only|dry-run)/.test(runner)
+          && /(?:^|\s)(?:pass\s+[1-9]\d*|[1-9]\d* passed)\b/im.test(result?.stdout || '');
+      }
+    }
+    const behavior = deploymentTests || (direct && BEHAVIOR_COMMAND.test(inspected));
     const staticCheck = direct && STATIC_COMMAND.test(inspected);
     const kind = browser ? 'browser' : behavior ? 'behavior' : 'static';
     const workspaceCheck = fs.existsSync(cwd) && within(fs.realpathSync(cwd));
     const emptyLaravelRun = /^(?:\S*[/\\])?php\s+artisan\s+test\b/.test(inspected)
       && /\b(?:no tests (?:found|executed|ran)|0 passed|tests:\s+0)\b/i.test(result?.stdout || '');
-    const ok = workspaceCheck && !emptyLaravelRun && (browser ? passedBrowserVerification(result)
+    const ok = workspaceCheck && !emptyLaravelRun && (browser ? passedBrowserVerification(result, { allowDisplay })
       : (behavior || staticCheck) && result?.ok === true && result.exitCode === 0 && !result.timedOut && !result.killed);
     const key = crypto.createHash('sha256').update(JSON.stringify(browser ? {
       cwd, url: result?.url, steps: Array.isArray(result?.steps) ? result.steps.map(({ ok, ...step }) => step) : [],

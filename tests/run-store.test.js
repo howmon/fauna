@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createRunStore } from '../server/lib/run-store.js';
+import { createTurnLedger } from '../server/lib/turn-ledger.js';
 
 const dirs = [];
 
@@ -17,6 +18,78 @@ afterEach(() => {
 });
 
 describe('run store', () => {
+  it('reconciles only exact scoped overwrites and never marks the interrupted run successful', () => {
+    const { store, configDir } = makeStore();
+    const root = fs.realpathSync(configDir);
+    store.create({ id: 'write', runnerPid: 99999999 });
+    store.update('write', { taskScope: { root } });
+    const ledger = createTurnLedger({ runStore: store, runId: 'write' });
+    fs.writeFileSync(path.join(root, 'example'), 'expected');
+    const start = args => ledger.start(ledger.reserve({ toolName: 'fauna_write_file',
+      intendedEffect: 'workspace_write', args: { cwd: root, path: 'example', content: 'expected', ...args } }));
+    const match = start({});
+    const uncertain = [start({ append: true }), start({ content: 'different' }), start({ path: 'missing' })];
+    store.recoverInterruptedChats();
+    const run = store.get('write');
+    expect(run.status).toBe('failed');
+    expect(run.interruption.reconciled.map(a => a.actionId)).toEqual([match.actionId]);
+    expect(run.interruption.unsettled.map(a => a.actionId)).toEqual(uncertain.map(a => a.actionId));
+    expect(fs.readFileSync(path.join(root, 'example'), 'utf8')).toBe('expected');
+  });
+
+  it('denies expired approvals and retires orphaned approval callbacks on restart', () => {
+    const { store } = makeStore();
+    store.create({ id: 'approval', runnerPid: 99999999 });
+    const pause = store.pause('approval', { payload: { toolName: 'fauna_browser' }, expiresAt: Date.now() - 1 });
+    expect(store.resolvePause('approval', pause.id, { decision: 'allow' })).toBeNull();
+    expect(store.get('approval').status).toBe('paused');
+    store.recoverInterruptedChats();
+    expect(store.get('approval')).toMatchObject({ status: 'failed', pause: null });
+    expect(store.resolvePause('approval', pause.id, { decision: 'allow' })).toBeNull();
+  });
+
+  it('recovers only abandoned chats, preserving uncertain actions past the first event page', () => {
+    const { store, configDir } = makeStore();
+    store.create({ id: 'live', runnerPid: process.pid });
+    store.create({ id: 'waiting', runnerPid: 99999999 });
+    store.pause('waiting', { prompt: 'Continue?' });
+    store.create({ id: 'orphan', runnerPid: 99999999 });
+    const ledger = createTurnLedger({ runStore: store, runId: 'orphan' });
+    const write = () => ledger.start(ledger.reserve({ toolName: 'fauna_write_file', args: { path: 'private' }, intendedEffect: 'workspace_write' }));
+    const settled = write();
+    fs.appendFileSync(path.join(configDir, 'runs/orphan.jsonl'), Array.from({ length: 5000 },
+      (_, index) => JSON.stringify({ id: index + 4, type: 'content' }) + '\n').join(''));
+    store.update('orphan', { nextEventId: 5004 });
+    ledger.settle(settled, 'completed');
+    const uncertain = write();
+    const reopened = createRunStore({ configDir });
+    reopened.recoverInterruptedChats();
+    reopened.recoverInterruptedChats();
+    expect(reopened.get('live').status).toBe('running');
+    expect(reopened.get('waiting').status).toBe('paused');
+    const recovered = reopened.get('orphan');
+    expect(recovered.status).toBe('failed');
+    expect(recovered.interruption.unsettled).toEqual([{ actionId: uncertain.actionId,
+      toolName: 'fauna_write_file', intendedEffect: 'workspace_write' }]);
+    expect(reopened.events('orphan', { after: 5003 }).filter(event => event.type === 'run.failed')).toHaveLength(1);
+  });
+  it('replays pending and applied control receipts across restart without reapplying a message', () => {
+    const { store, configDir } = makeStore();
+    store.create({ id: 'first' });
+    const payload = { text: 'Use totals', clientId: 'queued-1' };
+    const first = store.enqueueControl('first', 'steer', payload);
+    const reopened = createRunStore({ configDir });
+    expect(reopened.enqueueControl('first', 'steer', payload)).toEqual(first);
+    expect(reopened.takeControls('first')).toHaveLength(1);
+    expect(store.enqueueControl('first', 'steer', payload)).toMatchObject({ id: first.id, status: 'applied' });
+    expect(store.takeControls('first')).toEqual([]);
+    expect(store.events('first').filter(e => e.type === 'run.control.queued')).toHaveLength(1);
+    expect(() => store.enqueueControl('first', 'queue', payload)).toThrow(/already used/);
+    expect(() => store.enqueueControl('first', 'steer', { ...payload, text: 'Changed' })).toThrow(/already used/);
+    store.create({ id: 'second' });
+    expect(store.enqueueControl('second', 'steer', payload).id).not.toBe(first.id);
+  });
+
   it('persists metadata and replays events after a cursor', () => {
     const { configDir, store } = makeStore();
     const run = store.create({ id: 'run-1', kind: 'chat', conversationId: 'conv-1' });

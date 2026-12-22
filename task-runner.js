@@ -924,6 +924,7 @@ async function _verifyAgainstSkills({ task, state, messages, summary, systemProm
     agentName: _pickAgent(task, state.step),
     projectId: task.projectId || null,
     runId: task.id,
+    conversationId: task.convId || task.targetConvId || null,
     thinkingBudget: 'low',
     maxContextTurns: 100,
     headlessTask: true,

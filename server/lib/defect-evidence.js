@@ -35,6 +35,8 @@ export function createDefectEvidence({ intent, root, previous, sharedTab = false
   const fileDrop = /\b(?:drag(?:ging)?|drop(?:ping)?|dropzone)\b/i.test(intent) && /\b(?:files?|pdfs?|uploads?)\b/i.test(intent);
   sharedTab ||= previous?.sharedTab === true;
   const target = canonicalUrl(intent.match(/(?:https?|file):\/\/[^\s<>"'`]+/i)?.[0]?.replace(/[.,;)]$/, ''));
+  const allowDisplay = displayDefect && !!target && !fileDrop && !sharedTab
+    && !/\b(?:click|select|type|submit|upload|drag|drop|when I|after I|e2e|end.to.end)\b/i.test(intent);
   const expected = [...intent.matchAll(/[`"“]([^`"”\n]{4,160})[`"”]/g)]
     .find(match => symptom.test(match[1]))?.[1].toLowerCase();
   const sources = new Set();
@@ -79,14 +81,18 @@ export function createDefectEvidence({ intent, root, previous, sharedTab = false
         && !result.wasCurrentPage) return;
       if (!Array.isArray(result.steps) || !Array.isArray(result.checks) || !Array.isArray(result.consoleErrors)) return;
       const drop = result.steps.find(step => step.ok && step.action === 'wait-for-drop')?.file;
-      if (!drop && (fileDrop || !result.steps.some(step => step.ok && ['click', 'type', 'select'].includes(step.action)))) return;
+      const display = allowDisplay && args.mode === 'display' && result.mode === 'display'
+        && canonicalUrl(result.url) === start && result.checks.length > 0
+        && result.checks.every(c => c.visible && c.matched === 1 && ['text', 'value'].includes(c.property)
+          && typeof c.actual === 'string' && typeof c.expected === 'string' && c.expected.trim());
+      if (!display && !drop && (fileDrop || !result.steps.some(step => step.ok && ['click', 'type', 'select'].includes(step.action)))) return;
       if (drop && /\bpdf\b/i.test(intent) && drop.type !== 'application/pdf') return;
       kind = 'browser';
       key = digest(JSON.stringify([result.tabId, start, drop, args.steps.map(step =>
         [step.action, step.selector, step.name, step.property, step.expected, step.text, step.value, step.values, step.key])]));
       const mismatch = result.checks.find(check => check.ok === false && check.actual !== check.expected);
       failure = [...result.consoleErrors, mismatch && String(mismatch.actual)].filter(Boolean).join('\n');
-      pass = passedBrowserVerification(result);
+      pass = passedBrowserVerification(result, { allowDisplay: display });
     } else if (name === 'fauna_shell_exec' && !target && !browserSymptom && !fileDrop && !sharedTab && typeof args.command === 'string') {
       if (result.timedOut || result.killed) return;
       kind = 'test';
@@ -133,5 +139,5 @@ export function createDefectEvidence({ intent, root, previous, sharedTab = false
     return null;
   }
 
-  return { incident, beforeEdit, edit, observe, handoff, review, snapshot: () => ({ baseline, changed, sharedTab }) };
+  return { incident, allowDisplay, beforeEdit, edit, observe, handoff, review, snapshot: () => ({ baseline, changed, sharedTab }) };
 }

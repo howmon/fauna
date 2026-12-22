@@ -85,7 +85,7 @@ function mergeConversation(existing, incoming, id) {
 // ── Per-id mutex ──────────────────────────────────────────────────────────
 // Each id gets a tail Promise. New writes chain off the tail; the entry is
 // pruned when no work is pending so the map can't leak.
-function makeIdMutex() {
+export function makeIdMutex() {
   const tails = new Map();
   return function runExclusive(id, fn) {
     const prev = tails.get(id) || Promise.resolve();

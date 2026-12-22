@@ -1,6 +1,30 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { pathWithinRoot } from './task-scope.js';
 
 const TERMINAL = new Set(['completed', 'failed']);
+
+// Matching bytes prove the current file state, not who wrote it or whether tests passed.
+export function matchesInterruptedWrite(action, root) {
+  const args = action.args;
+  if (action.toolName !== 'fauna_write_file' || !root || !args?.path || typeof args.path !== 'string'
+    || args.append || args.backup || args.path.startsWith('~') || args.overwrite === false
+    || typeof args.content !== 'string' || !args.content || (args.encoding && args.encoding !== 'utf8')
+    || typeof args.cwd !== 'string' || !path.isAbsolute(args.cwd) || typeof root !== 'string'
+    || !path.isAbsolute(root) || Buffer.byteLength(args.content) > 8 * 1024 * 1024) return false;
+  const target = path.resolve(args.cwd, args.path);
+  if (!pathWithinRoot(target, root)) return false;
+  try {
+    if (fs.realpathSync(target) !== target) return false;
+    const stat = fs.lstatSync(target);
+    return stat.isFile() && stat.size === Buffer.byteLength(args.content)
+      && fs.readFileSync(target).equals(Buffer.from(args.content));
+  } catch (error) {
+    if (error.code !== 'ENOENT') console.warn('[ledger] Cannot reconcile interrupted write:', error.code);
+    return false;
+  }
+}
 
 export function createTurnLedger({ runStore, runId }) {
   if (!runStore || !runId) return null;
@@ -38,9 +62,16 @@ export function createTurnLedger({ runStore, runId }) {
   }
 
   function recover() {
-    const events = runStore.events(runId, { limit: 5000 }).filter(event => event.type.startsWith('action.'));
     const actions = new Map();
-    for (const event of events) actions.set(event.data.actionId, event.data);
+    let after = 0;
+    while (true) {
+      const page = runStore.events(runId, { after, limit: 5000 });
+      for (const event of page) {
+        if (event.type.startsWith('action.')) actions.set(event.data.actionId, event.data);
+      }
+      if (page.length < 5000) break;
+      after = page.at(-1).id;
+    }
     return [...actions.values()].map(action => action.state === 'started'
       ? { ...action, state: 'unknown', reconciliation: 'required' }
       : action);

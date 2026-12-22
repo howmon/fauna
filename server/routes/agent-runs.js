@@ -1,3 +1,5 @@
+import { retrieveOutputPage } from '../lib/tool-output-cache.js';
+
 function parseCursor(req) {
   const value = req.query?.after ?? req.headers?.['last-event-id'] ?? 0;
   return Math.max(0, Number(value) || 0);
@@ -77,6 +79,32 @@ export function runToTranscriptV2(summary, events) {
 }
 
 export function registerAgentRunRoutes(app, { runStore }) {
+  app.get('/api/agent-runs/:id/evidence/:eventId', async (req, res) => {
+    const run = runStore.get(req.params.id);
+    const eventId = Number(req.params.eventId);
+    const offset = Number(req.query?.offset ?? 0);
+    if (!Number.isSafeInteger(eventId) || eventId < 1 || !Number.isSafeInteger(offset) || offset < 0) {
+      return res.status(400).json({ error: 'Invalid event or byte offset.' });
+    }
+    const event = run && runStore.events(run.id, { after: eventId - 1, limit: 1 })[0];
+    if (event?.type !== 'evidence.stored' || event.id !== eventId || (!run.projectId && !run.taskScope?.root)) {
+      return res.status(404).json({ error: 'Evidence source not found.' });
+    }
+    const { hash, callId, stepId } = event.data;
+    const scope = { projectId: run.projectId || `workspace:${run.taskScope.root}`,
+      conversationId: run.conversationId, runId: run.id };
+    res.setHeader('Cache-Control', 'no-store');
+    try {
+      const page = await retrieveOutputPage(hash, { scope, visibility: 'run', callId, stepId, offset });
+      if (!page) return res.status(410).json({ error: 'This saved observation is no longer available.' });
+      return res.json(page);
+    } catch (error) {
+      if (error instanceof RangeError) return res.status(400).json({ error: error.message });
+      console.warn('[agent-runs] Evidence read failed:', error.message);
+      return res.status(500).json({ error: 'Could not read the saved observation.' });
+    }
+  });
+
   app.get('/api/agent-runs', (req, res) => {
     const runs = runStore.list({
       kind: req.query?.kind,
@@ -153,12 +181,16 @@ export function registerAgentRunRoutes(app, { runStore }) {
       const control = runStore.enqueueControl(req.params.id, req.body?.action, req.body?.payload || {});
       res.status(202).json({ ok: true, control });
     } catch (error) {
-      res.status(400).json({ error: error.message });
+      res.status(error.code === 'control_conflict' ? 409 : 400).json({ error: error.message });
     }
   });
 
   app.post('/api/agent-runs/:id/pauses/:pauseId/resolve', (req, res) => {
-    if (!runStore.get(req.params.id)) return res.status(404).json({ error: 'Run not found' });
+    const run = runStore.get(req.params.id);
+    if (!run) return res.status(404).json({ error: 'Run not found' });
+    if (run.pause?.type === 'approval' && run.pause.payload?.toolName && req.body?.finalize === true) {
+      return res.status(409).json({ error: 'Tool approval cannot complete a run' });
+    }
     const pause = runStore.resolvePause(req.params.id, req.params.pauseId, req.body || {});
     if (!pause) return res.status(409).json({ error: 'Pause is no longer pending' });
     if (req.body?.finalize === true) runStore.setStatus(req.params.id, 'completed', { resumedBy: 'user' });

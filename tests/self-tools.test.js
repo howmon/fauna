@@ -25,6 +25,41 @@ vi.mock('../project-manager.js', () => ({
 }));
 
 describe('self-tools', () => {
+  it('preserves dependencies across updates and refuses premature progress before changing coverage', async () => {
+    const context = { sendSse: vi.fn(), updateTaskCoverage: vi.fn(() => ({ ok: true })) };
+    const plan = async (items, extra = {}) => JSON.parse(await executeSelfTool('fauna_plan', { items, ...extra }, context));
+    const initial = [
+      { id: 1, title: 'Read input', status: 'in-progress' },
+      { id: 2, title: 'Verify output', status: 'not-started', dependsOn: [1] },
+      { id: 3, title: 'Review references', status: 'not-started' },
+    ];
+    expect(await plan(initial)).toMatchObject({ ok: true, ready: [1, 3], blocked: [{ id: 2, waitingFor: [1] }] });
+    const previous = context._activePlanState;
+    const premature = [{ ...initial[0], status: 'not-started' }, { id: 2, title: 'Verify output', status: 'completed' }, initial[2]];
+    expect(await plan(premature, { workItems: [] })).toMatchObject({ ok: false, error: expect.stringContaining('prerequisite') });
+    expect(await plan([initial[0], { ...initial[1], dependsOn: [] }, initial[2]])).toMatchObject({ ok: false });
+    expect(await plan([initial[0], initial[2]])).toMatchObject({ ok: false });
+    expect(context._activePlanState).toBe(previous);
+    expect(context.updateTaskCoverage).not.toHaveBeenCalled();
+    expect(context.sendSse).toHaveBeenCalledTimes(1);
+    const advanced = await plan([{ ...initial[0], status: 'completed' }, { ...premature[1], status: 'in-progress' }, initial[2]]);
+    expect(advanced).toMatchObject({ ok: true, ready: [2, 3], blocked: [] });
+    expect(advanced.items[1].dependsOn).toEqual([1]);
+  });
+
+  it.each([
+    [[2], [1], 'cycle'],
+    [[9], [], 'unknown'],
+    [[1], [], 'itself'],
+    [[2, 2], [], 'duplicate'],
+  ])('rejects an invalid dependency graph (%j, %j)', async (first, second, reason) => {
+    const result = JSON.parse(await executeSelfTool('fauna_plan', { items: [
+      { id: 1, title: 'Read', status: 'not-started', dependsOn: first },
+      { id: 2, title: 'Verify', status: 'not-started', dependsOn: second },
+    ] }, {}));
+    expect(result).toMatchObject({ ok: false, error: expect.stringContaining(reason) });
+  });
+
   it('allows the next workflow stage to create its plan after the restored prior stage is complete', async () => {
     const context = { _activePlanState: { items: [
       { id: 1, title: 'Verify local review fixes', status: 'completed' },
