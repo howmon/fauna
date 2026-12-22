@@ -200,9 +200,34 @@ function _persistArtifactThumbnail(id, thumbnail, convId) {
 }
 
 function addArtifact(spec) {
+  var convId = spec.convId || state.currentId;
+  var conv = getConv(convId);
+  if (convId && !conv) {
+    dbg('Artifact discarded: originating conversation was removed', 'warn');
+    return null;
+  }
   var id = 'art-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6);
-  var artifact = Object.assign({ id: id, createdAt: Date.now() }, spec);
+  var artifact = Object.assign({ id: id, createdAt: Date.now() }, spec, { convId: convId });
   artifact.thumbnail = _buildArtifactThumbnail(artifact);
+  if (convId === state.currentId) _showNewArtifact(artifact);
+  if (conv) {
+    if (!conv.artifacts) conv.artifacts = [];
+    var stored = Object.assign({}, artifact);
+    if (stored.base64 && stored.base64.length > 20000) delete stored.base64;
+    if (stored.path && _artifactShouldHydrateFromDisk(stored) &&
+        typeof stored.content === 'string' && stored.content.length > 20000) {
+      delete stored.content;
+    }
+    conv.artifacts.push(stored);
+    if (conv.artifacts.length > 20) conv.artifacts.shift();
+    saveConversations();
+  }
+  _queueArtifactSnapshotObject(artifact, convId);
+  return id;
+}
+
+function _showNewArtifact(artifact) {
+  var id = artifact.id;
   state.artifacts.push(artifact);
   if (state.artifacts.length > 20) state.artifacts.shift();
   renderArtifactTabs();
@@ -220,24 +245,6 @@ function addArtifact(spec) {
   if (artifact.type === 'image' && artifact.path && !artifact.base64) {
     fetchArtifactImage(id, artifact.path);
   }
-  // Persist to current conversation (strip large payloads so localStorage stays small)
-  var conv = getConv(state.currentId);
-  if (conv) {
-    if (!conv.artifacts) conv.artifacts = [];
-    var stored = Object.assign({}, artifact);
-    if (stored.base64 && stored.base64.length > 20000) delete stored.base64;
-    // For file-backed text artifacts we can reload the full content from disk,
-    // so don't bloat localStorage with large inline copies — it re-hydrates on view.
-    if (stored.path && _artifactShouldHydrateFromDisk(stored) &&
-        typeof stored.content === 'string' && stored.content.length > 20000) {
-      delete stored.content;
-    }
-    conv.artifacts.push(stored);
-    if (conv.artifacts.length > 20) conv.artifacts.shift();
-    saveConversations();
-  }
-  _queueArtifactSnapshot(id);
-  return id;
 }
 
 // Open the pane and show a specific artifact (called from cards/buttons)
@@ -247,9 +254,13 @@ function openArtifact(id) {
 }
 
 // Inject a compact inline card that lets the user open the artifact on demand
-function injectArtifactCard(id, containerEl) {
+function _artifactsFor(convId) {
+  return !convId || convId === state.currentId ? state.artifacts : getConv(convId)?.artifacts || [];
+}
+
+function injectArtifactCard(id, containerEl, convId) {
   if (!containerEl) return;
-  var a = state.artifacts.find(function(x) { return x.id === id; });
+  var a = _artifactsFor(convId).find(function(x) { return x.id === id; });
   if (!a) return;
   var icons = { html:'ti-brand-html5', image:'ti-photo', markdown:'ti-markdown', json:'ti-braces',
                 csv:'ti-table', text:'ti-file-text', files:'ti-folder-open', web:'ti-world', pdf:'ti-file-type-pdf', docx:'ti-file-word',
@@ -336,14 +347,14 @@ function extractAndRenderArtifactRefs(messageEl, convId) {
     if (pre && pre.parentNode) pre.parentNode.removeChild(pre);
     if (!path) return;
     // Reuse an existing artifact for this path instead of creating a duplicate.
-    var existing = state.artifacts.find(function(a) { return a.path === path; });
+    var existing = _artifactsFor(convId).find(function(a) { return a.path === path; });
     var id = existing ? existing.id : addArtifact({
       type: type,
       title: path.split('/').pop() || path,
       path: path,
       convId: convId || state.currentId
     });
-    injectArtifactCard(id, container);
+    injectArtifactCard(id, container, convId);
   });
 }
 
@@ -482,6 +493,7 @@ function _artifactShouldHydrateFromDisk(a) {
 }
 
 function _hydrateArtifactFromDisk(a) {
+  var convId = a.convId || state.currentId;
   if (!_artifactShouldHydrateFromDisk(a) || a._hydratingFromDisk) return;
   a._hydratingFromDisk = true;
   fetch('/api/read-file', {
@@ -498,7 +510,7 @@ function _hydrateArtifactFromDisk(a) {
       a._hydratedFromDisk = true;
       dbg('artifact hydrate: loaded full file path=' + d.path + ' bytes=' + d.bytes + ' chars=' + diskContent.length, 'ok');
       if (state.activeArtifact === a.id) renderArtifactContent();
-      var conv = getConv(state.currentId);
+      var conv = getConv(convId);
       if (conv && conv.artifacts) {
         var stored = conv.artifacts.find(function(x) { return x.id === a.id; });
         if (stored) {
@@ -2284,6 +2296,7 @@ function fileIcon(name) {
 }
 
 async function previewFilePath(filePath) {
+  var convId = state.currentId;
   if (!isLikelyArtifactPath(filePath)) return;
   var ext = (filePath.split('.').pop() || '').toLowerCase();
   if (['png','jpg','jpeg','gif','webp'].includes(ext)) {
@@ -2302,6 +2315,7 @@ async function previewFilePath(filePath) {
         body: JSON.stringify({ path: filePath })
       });
       var docData = await docRes.json();
+      if (state.currentId !== convId) return;
       if (!docRes.ok || !docData.ok) throw new Error((docData && docData.error) || 'Failed to preview document');
       openArtifact(addArtifact({ type: 'docx', title: filePath.split('/').pop(), path: docData.path || filePath, content: docData.content || '', editable: docData.editable !== false }));
     } catch (_) {}
@@ -2323,6 +2337,7 @@ async function previewFilePath(filePath) {
     var r = await fetch('/api/read-file', { method:'POST', headers:{'Content-Type':'application/json'},
       body: JSON.stringify({ path: filePath, maxBytes: 1024 * 1024 }), signal: AbortSignal.timeout(15000) });
     var d = await r.json();
+    if (state.currentId !== convId) return;
     if (!r.ok || !d.ok) throw new Error(d.error || 'Failed to read file');
     var type = ['md','markdown'].includes(ext) ? 'markdown'
              : ext === 'json' ? 'json'
@@ -2394,7 +2409,7 @@ function _scanArtifactBlocks(buffer) {
   return out;
 }
 
-function extractArtifactsFromBuffer(buffer, msgEl, injectCards) {
+function extractArtifactsFromBuffer(buffer, msgEl, injectCards, convId) {
   if (injectCards === undefined) injectCards = true;
   var container = msgEl ? (msgEl.querySelector('.msg-body') || msgEl) : null;
   var blocks = _scanArtifactBlocks(buffer);
@@ -2408,24 +2423,12 @@ function extractArtifactsFromBuffer(buffer, msgEl, injectCards) {
 
     if (injectCards) {
       // Live stream end — create artifact and inject card
-      if (type === 'image') {
-        id = addArtifact({ type: 'image', title: title, path: title });
-      } else if (type === 'html') {
-        id = addArtifact({ type: 'html', title: title || 'HTML Preview', content: content });
-      } else if (type === 'markdown' || type === 'md') {
-        id = addArtifact({ type: 'markdown', title: title || 'Document', content: content });
-      } else if (type === 'json') {
-        id = addArtifact({ type: 'json', title: title || 'JSON', content: content });
-      } else if (type === 'csv') {
-        id = addArtifact({ type: 'csv', title: title || 'Data', content: content });
-      } else if (type === 'files') {
-        id = addArtifact({ type: 'files', title: title || 'Files', content: content });
-      } else if (type === 'summary') {
-        id = addArtifact({ type: 'summary', title: title || 'Summary', content: content });
-      } else {
-        id = addArtifact({ type: 'text', title: title || 'Output', content: content });
-      }
-      if (id && container) injectArtifactCard(id, container);
+      var kind = type === 'md' ? 'markdown' : type;
+      if (!['image', 'html', 'markdown', 'json', 'csv', 'files', 'summary'].includes(kind)) kind = 'text';
+      id = addArtifact(kind === 'image'
+        ? { type: kind, title: title, path: title, convId: convId }
+        : { type: kind, title: title || 'Output', content: content, convId: convId });
+      if (id && container) injectArtifactCard(id, container, convId);
     } else {
       // History load — artifacts already restored into state.artifacts; just inject the card
       var existing = state.artifacts.find(function(a) {

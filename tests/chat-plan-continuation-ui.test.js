@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
@@ -6,6 +6,36 @@ import vm from 'node:vm';
 describe('chat plan continuation UI contract', () => {
   const source = fs.readFileSync(path.join(process.cwd(), 'public/js/chat.js'), 'utf8');
   const conversationsSource = fs.readFileSync(path.join(process.cwd(), 'public/js/conversations.js'), 'utf8');
+
+  it('routes a background stream’s usage, working directory and delayed Figma feedback to its owner', () => {
+    const shell = fs.readFileSync(path.join(process.cwd(), 'public/js/shell.js'), 'utf8');
+    const figma = fs.readFileSync(path.join(process.cwd(), 'public/js/figma.js'), 'utf8');
+    const chats = { a: { id: 'a', projectId: 'A' }, b: { id: 'b', projectId: 'B' } };
+    const callbacks = [];
+    const ctx = vm.createContext({
+      state: { currentId: 'b', activeProjectId: 'B' }, getConv: id => chats[id],
+      convId: 'a', convId2: 'a', owner: chats.a, execution: { projectId: 'A', cwd: '/A' },
+      evt: { type: 'token_usage', total: 123 }, isActive: () => false, renderTokenUsageBar: vi.fn(),
+      _convCwd: { b: '/B' }, d: { cwd: '/A/subdir' }, exitCode: 0,
+      sendDirectMessage: vi.fn(), setTimeout: fn => callbacks.push(fn),
+    });
+    vm.runInContext(source.slice(source.indexOf("if (evt.type === 'token_usage')"), source.indexOf("if (evt.type === 'context_compacted')")), ctx);
+    const cwd = shell.indexOf('// Auto-track CWD');
+    vm.runInContext(shell.slice(cwd, shell.indexOf('resultEl.className', cwd)), ctx);
+    vm.runInContext(figma.slice(figma.indexOf('function _autoFeedFigmaResult('), figma.indexOf('function toggleFigmaSetup(')), ctx);
+    ctx._autoFeedFigmaResult('', true, 'result', 'a');
+    ctx.state.currentId = 'quick';
+    callbacks.shift()();
+    expect(ctx.sendDirectMessage).toHaveBeenCalledWith(expect.stringContaining('result'), expect.objectContaining({ targetConvId: 'a' }));
+    expect(chats.a.tokenUsage.total).toBe(123);
+    expect(chats.b.tokenUsage).toBeUndefined();
+    expect(ctx.renderTokenUsageBar).not.toHaveBeenCalled();
+    expect(ctx._convCwd).toEqual({ a: '/A/subdir', b: '/B' });
+    ctx._autoFeedFigmaResult('', true, 'late', 'a');
+    delete chats.a;
+    callbacks.shift()();
+    expect(ctx.sendDirectMessage).toHaveBeenCalledTimes(1);
+  });
 
   it('does not authorize unfinished-plan execution from a status question', () => {
     const context = {};

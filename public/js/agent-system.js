@@ -214,6 +214,7 @@ async function activateAgent(agentName, conv, isInline) {
   // If switching mid-conversation, generate a context summary
   if (isInline && conv && conv.messages.length > 0) {
     summary = await generateConversationSummary(conv);
+    if (state.currentId !== conv.id) return false;
   }
 
   activeAgent = {
@@ -1946,11 +1947,11 @@ function getActiveAgentModelPolicy() {
  * Returns the correct API endpoint for a given operation, depending on
  * whether an agent is active.  Also returns extra body fields to include.
  */
-function getSandboxedEndpoint(baseEndpoint) {
-  if (!activeAgent) return { url: baseEndpoint, extra: {} };
+function getSandboxedEndpoint(baseEndpoint, agent = activeAgent) {
+  if (!agent) return { url: baseEndpoint, extra: {} };
   return {
     url: '/api/agent' + baseEndpoint.replace('/api', ''),
-    extra: { agentName: activeAgent.name, permissions: activeAgent.permissions },
+    extra: { agentName: agent.name, permissions: agent.permissions },
   };
 }
 
@@ -1958,21 +1959,21 @@ function getSandboxedEndpoint(baseEndpoint) {
  * Check a capability against the active agent's permissions.
  * Returns { allowed: true } or { allowed: false, reason: '...' }
  */
-function checkAgentPermission(capability) {
-  if (!activeAgent) return { allowed: true };
-  var perms = activeAgent.permissions || {};
+function checkAgentPermission(capability, agent = activeAgent) {
+  if (!agent) return { allowed: true };
+  var perms = agent.permissions || {};
 
   switch (capability) {
     case 'shell':
-      if (!perms.shell) return { allowed: false, reason: activeAgent.displayName + ' does not have shell permission' };
+      if (!perms.shell) return { allowed: false, reason: agent.displayName + ' does not have shell permission' };
       return { allowed: true };
 
     case 'browser':
-      if (!perms.browser) return { allowed: false, reason: activeAgent.displayName + ' does not have browser permission' };
+      if (!perms.browser) return { allowed: false, reason: agent.displayName + ' does not have browser permission' };
       return { allowed: true };
 
     case 'figma':
-      if (!perms.figma) return { allowed: false, reason: activeAgent.displayName + ' does not have Figma permission' };
+      if (!perms.figma) return { allowed: false, reason: agent.displayName + ' does not have Figma permission' };
       return { allowed: true };
 
     default:
@@ -1983,12 +1984,12 @@ function checkAgentPermission(capability) {
 /**
  * Show a sandbox block notification to the user.
  */
-function showSandboxBlock(reason) {
+function showSandboxBlock(reason, convId) {
   showToast('Blocked: ' + reason);
   dbg('[Sandbox] BLOCKED: ' + reason, 'warn');
   // Feed the block reason to the AI so it can explain it to the user
   if (typeof browserFeedAI === 'function' && state && state.currentId) {
-    browserFeedAI('⛔ Action blocked: ' + reason + '.\n\nTell the user this action is not permitted for this agent, and suggest editing the agent in the builder to enable the required permission.', state.currentId).catch(function(){});
+    browserFeedAI('⛔ Action blocked: ' + reason + '.\n\nTell the user this action is not permitted for this agent, and suggest editing the agent in the builder to enable the required permission.', convId || state.currentId).catch(function(){});
   }
 }
 

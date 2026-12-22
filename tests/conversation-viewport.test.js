@@ -96,6 +96,63 @@ describe('conversation viewport lifecycle', () => {
   afterAll(async () => { if (browser) await browser.close(); });
 
   it.each(['chromium', ...(process.platform === 'darwin' ? ['electron'] : [])])(
+    'keeps drafts, delayed attachments and artifacts with the owning project across quick chat switches (%s)', async engine => {
+    const application = engine === 'electron' ? await _electron.launch({
+      args: [path.join(process.cwd(), 'tests/fixtures/conversation-viewport-electron.cjs')],
+    }) : null;
+    const { page, errors } = await fixture({ count: 2, existingPage: application ? await application.firstWindow() : undefined });
+    try {
+      await page.evaluate(() => Object.defineProperty(window, 'localStorage', { value: { getItem: () => null } }) && true);
+      await page.addScriptTag({ content: read('public/js/artifacts.js') });
+      await page.addScriptTag({ content: ui.slice(ui.indexOf('async function _processSingleAttachment('), ui.indexOf('function removeAttachment(')) });
+      const result = await page.evaluate(async () => {
+        window.saveConversations = () => {};
+        window.renderAttachBar = () => {};
+        window.renderArtifactTabs = () => {};
+        window._queueArtifactSnapshotObject = () => {};
+        window.setActiveProject = id => { state.activeProjectId = id; };
+        const input = document.createElement('textarea');
+        input.id = 'msg-input';
+        document.body.appendChild(input);
+        getConv('one').projectId = state.activeProjectId = 'A';
+        getConv('two').projectId = 'B';
+        state.conversations.push({ id: 'quick', messages: [], model: 'test' });
+        state.pendingAttachments = [];
+        state.projects = [{ id: 'A', sources: [{ type: 'local', path: '/A' }] }];
+        state.projectContextEnabled = { original: true };
+        input.value = 'Draft A';
+        const execution = captureExecution(getConv('one'), []);
+        let resolve;
+        window._normalizeImageAttachment = () => new Promise(done => { resolve = done; });
+        const reading = handleFiles([{ name: 'a.png', type: 'image/png' }]);
+        loadConversation('two');
+        input.value = 'Draft B';
+        addAttachment({ type: 'file', name: 'b.txt' });
+        loadConversation('quick');
+        const quick = captureExecution(getConv('quick'), state.pendingAttachments);
+        resolve({ name: 'a.png', type: 'image' });
+        await reading;
+        addArtifact({ type: 'text', title: 'Output A', content: 'example', convId: 'one' });
+        const snapshot = () => [input.value, state.pendingAttachments.map(a => a.name), state.artifacts.map(a => a.title)];
+        const empty = snapshot();
+        loadConversation('two');
+        const b = snapshot();
+        loadConversation('one');
+        return { empty, b, a: snapshot(), quick, execution };
+      });
+      expect(result.execution).toMatchObject({ conversationId: 'one', projectId: 'A', cwd: '/A', contextIds: ['original'] });
+      expect(result.quick).toMatchObject({ projectId: null, attachments: [], contextIds: [], cwd: '' });
+      expect(result.empty).toEqual(['', [], []]);
+      expect(result.b).toEqual(['Draft B', ['b.txt'], []]);
+      expect(result.a).toEqual(['Draft A', ['a.png'], ['Output A']]);
+      expect(errors).toEqual([]);
+    } finally {
+      if (application) await application.close();
+      else await page.close();
+    }
+  });
+
+  it.each(['chromium', ...(process.platform === 'darwin' ? ['electron'] : [])])(
     'keeps Copy and Retry in reach when hovering midway through a long user message (%s)', async engine => {
     const application = engine === 'electron' ? await _electron.launch({
       args: [path.join(process.cwd(), 'tests/fixtures/conversation-viewport-electron.cjs')],

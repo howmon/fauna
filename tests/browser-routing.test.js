@@ -76,13 +76,13 @@ describe('browser backend routing', () => {
       _browserTabsByConv: { b: { activeTabId: 'b1', tabs: [{ id: 'b1', wv: visible, url: visible.url }] } },
       _tabIdCounter: 0, _browserUA: '', _isElectronRenderer: true, _renderTabBar() {},
       _restoreBrowserPaneWidth() {}, _waitForDomReady: async () => {}, getConv: id => ({ id }),
-      _normalizeBrowserAction: action => action, _browserJourneyBusy: false,
+      _normalizeBrowserAction: action => action, _browserJourneys: new Map(),
       dbg() {}, setTimeout: fn => { queueMicrotask(fn); return 1; }, setInterval: () => 1, clearInterval() {},
       fetch: async (_, opts) => finish(JSON.parse(opts.body)),
     });
     vm.runInContext(source.slice(source.indexOf('function _getConvBrowser('), source.indexOf('function _renderTabBar(')), context);
     vm.runInContext(source.slice(source.indexOf('function _initWebviewEvents('), source.indexOf('function browserGo(')), context);
-    vm.runInContext(source.slice(source.indexOf('async function executeBrowserAction('), source.indexOf('var _browserJourneyBusy')), context);
+    vm.runInContext(source.slice(source.indexOf('async function executeBrowserAction('), source.indexOf('var _browserJourneys')), context);
     const start = chatSource.indexOf("if (evt.type === 'client_tool_pending')");
     vm.runInContext(chatSource.slice(start, chatSource.indexOf("if (evt.type === 'tool_permission_request')", start)), context);
     expect(await response).toMatchObject({ result: { ok: true, url: 'https://a.test/next' } });
@@ -96,6 +96,19 @@ describe('browser backend routing', () => {
     expect(visible.style.display).toBe('none');
     expect(context.getActiveWebview('a').style.display).toBe('flex');
     expect(urlBar.value).toBe('https://a.test/next');
+  });
+
+  it('stops only the selected conversation even with other webviews mounted', () => {
+    const a = { stop: vi.fn() }, b = { stop: vi.fn() };
+    const context = {
+      _playwrightDeferredByConv: {}, document: { querySelectorAll: () => [a, b] },
+      _getConvTabs: id => [{ wv: id === 'a' ? a : b }],
+    };
+    vm.runInNewContext(source.slice(source.indexOf('function stopActiveBrowserWorkForCurrentConversation('),
+      source.indexOf('// Send browser page/eval result')), context);
+    context.stopActiveBrowserWorkForCurrentConversation('b');
+    expect(a.stop).not.toHaveBeenCalled();
+    expect(b.stop).toHaveBeenCalledTimes(1);
   });
 
   it('defaults to internal ownership and rejects conflicting target aliases', () => {

@@ -282,14 +282,26 @@ function parseCompositionMention(text) {
 
 async function runComposition(agentNames, mode, userMessage, conv) {
   if (!startComposition(agentNames, mode)) return;
-
-  if (mode === 'parallel') {
-    await runParallelComposition(agentNames, userMessage, conv);
-  } else {
-    await runSequentialComposition(agentNames, userMessage, conv);
+  var composition = _compositionState;
+  composition.execution = captureExecution(conv, []);
+  var controller = new AbortController();
+  composition.signal = controller.signal;
+  conv._abortController = controller;
+  conv._streaming = true;
+  conv._streamingStart = Date.now();
+  setBusy(true);
+  try {
+    if (mode === 'parallel') await runParallelComposition(agentNames, userMessage, composition);
+    else await runSequentialComposition(agentNames, userMessage, composition);
+    if (!controller.signal.aborted) showCompositionResults(composition);
+  } finally {
+    composition.active = false;
+    if (conv._abortController === controller) {
+      conv._streaming = false;
+      conv._abortController = null;
+      if (state.currentId === conv.id) setBusy(false);
+    }
   }
-
-  _compositionState.active = false;
 }
 
 /**
@@ -300,12 +312,13 @@ async function runComposition(agentNames, mode, userMessage, conv) {
  *
  * Returns: { content, error }
  */
-async function _runAgentChatSSE(body, onDelta) {
+async function _runAgentChatSSE(body, onDelta, signal) {
   try {
     var resp = await fetch('/api/chat', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
+      signal: signal,
     });
     if (!resp.ok || !resp.body) {
       return { content: '', error: 'HTTP ' + resp.status };
@@ -348,34 +361,34 @@ async function _runAgentChatSSE(body, onDelta) {
   }
 }
 
-async function runSequentialComposition(agentNames, userMessage, conv) {
+async function runSequentialComposition(agentNames, userMessage, composition) {
   var input = userMessage;
   for (var i = 0; i < agentNames.length; i++) {
-    _compositionState.currentIdx = i;
+    if (composition.signal.aborted) return;
+    composition.currentIdx = i;
     var name = agentNames[i];
     var agent = findAgent(name);
     if (!agent) continue;
-
-    await activateAgent(name, conv, true);
 
     var start = Date.now();
     var result = await _runAgentChatSSE({
       messages: [{ role: 'user', content: input }],
       agentName: name,
-      agentSystemPrompt: getAgentSystemPrompt(),
+      agentSystemPrompt: agent.systemPrompt || '',
+      model: composition.execution.model,
+      projectId: composition.execution.projectId,
+      projectContextIds: composition.execution.contextIds,
       agentPermissions: agent.permissions,
       autoCompact: false,
-    });
+    }, null, composition.signal);
     var response = result.content || (result.error ? ('Error: ' + result.error) : '');
-    _compositionState.results.push({ agentName: name, response: response, duration: Date.now() - start });
+    composition.results.push({ agentName: name, response: response, duration: Date.now() - start });
     input = 'Previous agent (' + agent.displayName + ') produced:\n\n' + response + '\n\nOriginal task: ' + userMessage;
   }
 
-  deactivateAgent(conv);
-  showCompositionResults();
 }
 
-async function runParallelComposition(agentNames, userMessage, conv) {
+async function runParallelComposition(agentNames, userMessage, composition) {
   var promises = agentNames.map(function(name) {
     var agent = findAgent(name);
     if (!agent) return Promise.resolve({ agentName: name, response: 'Agent not found', duration: 0 });
@@ -385,28 +398,30 @@ async function runParallelComposition(agentNames, userMessage, conv) {
       messages: [{ role: 'user', content: userMessage }],
       agentName: name,
       agentSystemPrompt: agent.systemPrompt || '',
+      model: composition.execution.model,
+      projectId: composition.execution.projectId,
+      projectContextIds: composition.execution.contextIds,
       agentPermissions: agent.permissions,
       autoCompact: false,
-    }).then(function(result) {
+    }, null, composition.signal).then(function(result) {
       var response = result.content || (result.error ? ('Error: ' + result.error) : '');
       return { agentName: name, response: response, duration: Date.now() - start };
     });
   });
 
-  _compositionState.results = await Promise.all(promises);
-  showCompositionResults();
+  composition.results = await Promise.all(promises);
 }
 
-function showCompositionResults() {
-  var container = _compositionState.convId && typeof getConvInner === 'function' ? getConvInner(_compositionState.convId) : document.getElementById('messages-inner');
+function showCompositionResults(composition) {
+  var container = getConvInner(composition.convId);
   if (!container) return;
 
   var div = document.createElement('div');
   div.className = 'composition-results';
-  var html = '<div class="composition-header"><i class="ti ti-arrows-split-2"></i> Multi-Agent Results (' + _compositionState.mode + ')</div>';
+  var html = '<div class="composition-header"><i class="ti ti-arrows-split-2"></i> Multi-Agent Results (' + composition.mode + ')</div>';
 
-  for (var i = 0; i < _compositionState.results.length; i++) {
-    var r = _compositionState.results[i];
+  for (var i = 0; i < composition.results.length; i++) {
+    var r = composition.results[i];
     var agent = findAgent(r.agentName);
     var icon = agent ? agent.icon || 'ti-robot' : 'ti-robot';
     var name = agent ? agent.displayName : r.agentName;
@@ -421,7 +436,7 @@ function showCompositionResults() {
 
   div.innerHTML = html;
   container.appendChild(div);
-  scrollBottom();
+  if (state.currentId === composition.convId) scrollBottom();
 }
 
 
@@ -440,7 +455,7 @@ function isOrchestratorActive() {
  * Parse delegation blocks from orchestrator response.
  * Returns array of { agentName, task } or empty array.
  */
-function parseDelegations(buffer) {
+function parseDelegations(buffer, parent = activeAgent) {
   if (!buffer) return [];
   var delegations = [];
   var re = /\[DELEGATE:([\w\/-]+)\]\s*([\s\S]*?)\s*\[\/DELEGATE\]/gi;
@@ -451,8 +466,8 @@ function parseDelegations(buffer) {
     var name = rawName.replace(/^agents\//, '');
     var task = match[2].trim();
     if (!name || !task) continue;
-    var resolved = findAgent(name) || findSubAgent(name);
-    var allowed = _isDelegationAllowed(name, resolved);
+    var resolved = findAgent(name) || findSubAgent(name, parent);
+    var allowed = _isDelegationAllowed(name, resolved, parent);
     // Surface unresolved names as sentinel entries instead of silently dropping —
     // executeDelegations renders them as errors so the user sees the failure
     // rather than a stalled turn.
@@ -461,9 +476,9 @@ function parseDelegations(buffer) {
   return delegations;
 }
 
-function _isDelegationAllowed(name, resolved) {
-  if (!activeAgent || !activeAgent.manifest) return true;
-  var allowed = activeAgent.manifest.agents || activeAgent.manifest.allowedSubagents || null;
+function _isDelegationAllowed(name, resolved, parent = activeAgent) {
+  if (!parent || !parent.manifest) return true;
+  var allowed = parent.manifest.agents || parent.manifest.allowedSubagents || null;
   if (!Array.isArray(allowed) || !allowed.length) return true;
   var candidates = [name];
   if (resolved && resolved.name) candidates.push(resolved.name);
@@ -487,9 +502,9 @@ function _isDelegationAllowed(name, resolved) {
  * real slug (after stripping team prefixes like "21-code-reviewer-"), use it.
  * If the suffix is ambiguous we also try token-overlap scoring.
  */
-function findSubAgent(name) {
-  if (!activeAgent || !activeAgent.manifest || !activeAgent.manifest._subAgents) return null;
-  var subs = activeAgent.manifest._subAgents;
+function findSubAgent(name, parent = activeAgent) {
+  if (!parent || !parent.manifest || !parent.manifest._subAgents) return null;
+  var subs = parent.manifest._subAgents;
   // 1. exact match (existing behavior)
   for (var i = 0; i < subs.length; i++) {
     if (subs[i].name === name) return subs[i];
@@ -532,8 +547,8 @@ function findSubAgent(name) {
 /**
  * Resolve an agent by name — checks sub-agents first, then global agents.
  */
-function resolveAgent(name) {
-  return findSubAgent(name) || findAgent(name);
+function resolveAgent(name, parent = activeAgent) {
+  return findSubAgent(name, parent) || findAgent(name);
 }
 
 /**
@@ -565,6 +580,8 @@ function _parseTaskStatus(text) {
  * @param {string} [preferredMode] - If set, skip mode picker and use this mode (for pipeline round 2+)
  */
 async function executeDelegations(delegations, conv, originalMessage, preferredMode) {
+  var execution = conv._execution;
+  var parent = execution.agent;
   var results = [];
   var roundLabel = conv._delegRound ? ' (round ' + conv._delegRound + ')' : '';
   var uid = 'del-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6);
@@ -576,7 +593,7 @@ async function executeDelegations(delegations, conv, originalMessage, preferredM
 
   var agentRows = '';
   for (var _d = 0; _d < delegations.length; _d++) {
-    var _a = resolveAgent(delegations[_d].agentName);
+    var _a = resolveAgent(delegations[_d].agentName, parent);
     var _icon = _a ? (_a.icon || 'ti-robot') : 'ti-robot';
     var _name = _a ? _a.displayName : delegations[_d].agentName;
     var _taskPreview = delegations[_d].task.length > 80 ? delegations[_d].task.substring(0, 80) + '…' : delegations[_d].task;
@@ -600,16 +617,16 @@ async function executeDelegations(delegations, conv, originalMessage, preferredM
   } else {
     var agentOptions = '';
     for (var _o = 0; _o < delegations.length; _o++) {
-      var _oa = resolveAgent(delegations[_o].agentName);
+      var _oa = resolveAgent(delegations[_o].agentName, parent);
       var _oName = _oa ? _oa.displayName : delegations[_o].agentName;
-      agentOptions += '<button class="deleg-mode-btn deleg-single-agent-btn" onclick="window._delegPickMode && window._delegPickMode(\'single:' + _o + '\')">' +
+      agentOptions += '<button class="deleg-mode-btn deleg-single-agent-btn" data-mode="single:' + _o + '">' +
         '<i class="ti ' + escHtml(_oa ? (_oa.icon || 'ti-robot') : 'ti-robot') + '"></i> ' + escHtml(_oName) + '</button>';
     }
     modePickerHtml =
       '<div class="delegation-mode-picker" id="deleg-mode-picker-' + uid + '">' +
         '<span class="deleg-mode-label"><i class="ti ti-settings-2"></i> Run mode:</span>' +
-        '<button class="deleg-mode-btn" onclick="window._delegPickMode && window._delegPickMode(\'parallel\')"><i class="ti ti-bolt"></i> Parallel</button>' +
-        '<button class="deleg-mode-btn" onclick="window._delegPickMode && window._delegPickMode(\'sequential\')"><i class="ti ti-arrow-down"></i> Sequential</button>' +
+        '<button class="deleg-mode-btn" data-mode="parallel"><i class="ti ti-bolt"></i> Parallel</button>' +
+        '<button class="deleg-mode-btn" data-mode="sequential"><i class="ti ti-arrow-down"></i> Sequential</button>' +
         '<button class="deleg-mode-btn" onclick="var el=document.getElementById(\'deleg-single-picker-' + uid + '\');el.style.display=el.style.display===\'none\'?\'\':\'none\'"><i class="ti ti-user"></i> Single</button>' +
       '</div>' +
       '<div class="delegation-single-picker" id="deleg-single-picker-' + uid + '" style="display:none">' +
@@ -622,7 +639,7 @@ async function executeDelegations(delegations, conv, originalMessage, preferredM
     '<div class="delegation-progress-header"><i class="ti ti-hierarchy-3"></i> Orchestrating ' + delegations.length + ' agent(s)' + roundLabel + '…</div>' +
     modePickerHtml +
     '<div class="delegation-agent-list">' + agentRows + '</div>';
-  if (inner) { inner.appendChild(progressEl); scrollBottom(); }
+  if (inner) { inner.appendChild(progressEl); if (state.currentId === conv.id) scrollBottom(); }
 
   // Wait for user mode choice — skip picker if preferredMode set (pipeline round 2+)
   var chosenMode;
@@ -630,11 +647,15 @@ async function executeDelegations(delegations, conv, originalMessage, preferredM
     chosenMode = preferredMode;
   } else {
     chosenMode = await new Promise(function(resolve) {
-      window._delegPickMode = function(mode) {
-        resolve(mode);
-      };
+      conv._delegStop = function() { resolve(null); };
+      progressEl.querySelectorAll('[data-mode]').forEach(function(button) {
+        button.onclick = function() { resolve(button.dataset.mode); };
+      });
     });
-    window._delegPickMode = null;
+    if (!chosenMode) {
+      progressEl.remove();
+      return { results: [], synthesis: null };
+    }
   }
 
   // Handle single-agent mode: filter delegations to just the chosen one
@@ -656,7 +677,7 @@ async function executeDelegations(delegations, conv, originalMessage, preferredM
       '<span class="deleg-mode-chosen"><i class="ti ti-' + (chosenMode === 'sequential' ? 'arrow-down' : 'bolt') + '"></i> ' + (chosenMode === 'sequential' ? 'Sequential' : 'Parallel') + '</span>';
   }
   // Expose _delegStop so the main stop button (stopGeneration) can cancel delegation
-  window._delegStop = function() {
+  conv._delegStop = function() {
     cancelled = true;
     abortCtrl.abort();
     // Mark all still-working rows as cancelled
@@ -683,12 +704,12 @@ async function executeDelegations(delegations, conv, originalMessage, preferredM
       else _row.querySelector('.delegation-agent-status').innerHTML = '<span class="delegation-spinner"></span>';
     }
   }
-  scrollBottom();
+  if (state.currentId === conv.id) scrollBottom();
 
   // Helper: run one delegation and update its row
   function runOne(del, idx, priorResultsText) {
     if (cancelled) return Promise.resolve({ agentName: del.agentName, response: 'Cancelled', duration: 0, cancelled: true });
-    var agent = resolveAgent(del.agentName);
+    var agent = resolveAgent(del.agentName, parent);
     if (!agent || del._unresolved || del._disallowed) {
       var row0 = document.getElementById('deleg-row-' + idx + '-' + uid);
       if (row0) {
@@ -698,7 +719,7 @@ async function executeDelegations(delegations, conv, originalMessage, preferredM
         if (st0) st0.innerHTML = '<i class="ti ti-alert-triangle" style="font-size:11px;color:#e06c75"></i>';
       }
       var reason = del._disallowed
-        ? 'Disallowed sub-agent `' + del.agentName + '` — this agent policy only permits: ' + ((activeAgent.manifest.agents || activeAgent.manifest.allowedSubagents || []).join(', ') || 'none') + '. [TASK_FAILED: disallowed agent]'
+        ? 'Disallowed sub-agent `' + del.agentName + '` — this agent policy only permits: ' + ((parent.manifest.agents || parent.manifest.allowedSubagents || []).join(', ') || 'none') + '. [TASK_FAILED: disallowed agent]'
         : 'Unknown sub-agent `' + del.agentName + '` — orchestrator emitted a name that is not in its sub-agent list. [TASK_FAILED: unknown agent]';
       return Promise.resolve({ agentName: del.agentName, displayName: del.agentName, icon: 'ti-alert-triangle', task: del.task, response: reason, duration: 0, error: true, status: 'failed' });
     }
@@ -761,7 +782,7 @@ async function executeDelegations(delegations, conv, originalMessage, preferredM
     // permissions, so without this merge sub-agents lose shell/browser/etc.
     // The sub-agent's own permissions still apply where the orchestrator
     // doesn't grant something (union, not override).
-    var parentPerms = (activeAgent && activeAgent.permissions) || {};
+    var parentPerms = parent.permissions || {};
     var subPerms = agent.permissions || {};
     var mergedPerms = Object.assign({}, subPerms, parentPerms);
     // Array-valued perms (mcp, allowedCommands, etc.) — union them.
@@ -777,7 +798,9 @@ async function executeDelegations(delegations, conv, originalMessage, preferredM
       signal: delCtrl.signal,
       body: JSON.stringify({
         messages: [{ role: 'user', content: userContent }],
-        model: state.model,
+        model: execution.model,
+        projectId: execution.projectId,
+        projectContextIds: execution.contextIds,
         agentName: agent.name,
         isDelegation: true,
         agentSystemPrompt: agent.systemPrompt || '',
@@ -828,8 +851,6 @@ async function executeDelegations(delegations, conv, originalMessage, preferredM
     results = await Promise.all(delegations.map(function(del, idx) { return runOne(del, idx, null); }));
   }
 
-  delete window._delegStop;
-
   // If user stopped, skip synthesis
   if (cancelled) {
     var headerElC = progressEl.querySelector('.delegation-progress-header');
@@ -848,7 +869,7 @@ async function executeDelegations(delegations, conv, originalMessage, preferredM
   }
 
   // Show delegation result cards
-  showDelegationResults(results, inner);
+  showDelegationResults(results, inner, conv.id);
 
   // Run synthesis unless the user explicitly cancelled. Even when every
   // delegation failed (e.g. all unresolved sub-agent names) we still want the
@@ -909,7 +930,7 @@ async function readDelegationStream(response, signal, onContent) {
 /**
  * Show delegation result cards in the messages pane.
  */
-function showDelegationResults(results, container) {
+function showDelegationResults(results, container, convId) {
   if (!container) container = document.getElementById('messages-inner');
   if (!container) return;
 
@@ -963,7 +984,7 @@ function showDelegationResults(results, container) {
       container.appendChild(errCard);
     }
   }
-  scrollBottom();
+  if (!convId || state.currentId === convId) scrollBottom();
 }
 
 /**
@@ -971,6 +992,7 @@ function showDelegationResults(results, container) {
  * @param {AbortSignal} [signal] - optional abort signal from the parent delegation
  */
 async function synthesizeDelegationResults(results, originalMessage, conv, signal) {
+  var activeAgent = conv._execution.agent;
   if (!activeAgent) return '';
 
   // Build a synthesis prompt with all results. Sub-agent responses are
@@ -1035,7 +1057,8 @@ async function synthesizeDelegationResults(results, originalMessage, conv, signa
       signal: ownCtrl.signal,
       body: JSON.stringify({
         messages: [{ role: 'user', content: synthContent }],
-        model: state.model,
+        model: conv._execution.model,
+        projectId: conv._execution.projectId,
         useFigmaMCP: false,
         thinkingBudget: state.thinkingBudget || 'high',
         noTools: true,

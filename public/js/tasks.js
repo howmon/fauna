@@ -1574,8 +1574,9 @@ function _disconnectTaskSSE() {
 
 // ── Quick task from chat ──────────────────────────────────────────────────
 
-async function createTaskFromAI(taskData) {
+async function createTaskFromAI(taskData, execution) {
   var payload = Object.assign({}, taskData || {});
+  if (execution) payload.projectId = execution.projectId || undefined;
   if (!payload.title && payload.name) payload.title = payload.name;
   if (!payload.title && payload.description) payload.title = payload.description.slice(0, 80);
   if (!payload.schedule) payload.schedule = { type: 'manual' };
@@ -1595,7 +1596,7 @@ async function createTaskFromAI(taskData) {
     await fetchTasks();
 
     var saved = _tasksCache.find(function(t) { return t.id === created.id; }) || created;
-    if (saved && tasksPanelOpen) {
+    if (saved && tasksPanelOpen && (!execution || state.currentId === execution.conversationId)) {
       _draft = _taskToDraft(saved);
       _draftAutoSaveEnabled = true;
       _renderList();
@@ -2198,15 +2199,15 @@ function _setTabPickerSelections(urls) {
 
 // ── Extract task-create blocks from AI response ──────────────────────────
 
-function extractAndRenderTaskCreate(buffer, msgEl) {
+function extractAndRenderTaskCreate(buffer, msgEl, execution) {
   var re = /```task-create\n([\s\S]*?)```/g;
   var m;
   while ((m = re.exec(buffer))) {
     try {
-      var data = JSON.parse(m[1].trim());
+      let data = JSON.parse(m[1].trim());
       if (data.title) {
         // Replace the code block with a confirmation card
-        var card = document.createElement('div');
+        let card = document.createElement('div');
         card.className = 'task-created-card';
         card.innerHTML = '<i class="ti ti-checklist" style="color:var(--accent)"></i> ' +
           '<strong>Saving automation:</strong> ' + escHtml(data.title || data.name || 'Untitled') +
@@ -2214,7 +2215,7 @@ function extractAndRenderTaskCreate(buffer, msgEl) {
             ? ' <span style="color:var(--warn);font-size:11px">(' + (data.schedule.type === 'once' ? data.schedule.at : '⟳ ' + data.schedule.cron) + ')</span>'
             : '');
         msgEl.querySelector('.msg-body')?.appendChild(card);
-        createTaskFromAI(data).then(function(created) {
+        createTaskFromAI(data, execution).then(function(created) {
           card.innerHTML = '<i class="ti ti-checklist" style="color:var(--accent)"></i> ' +
             '<strong>Automation saved:</strong> ' + escHtml((created && created.title) || data.title || data.name || 'Untitled');
         }).catch(function(e) {

@@ -44,6 +44,74 @@ describe('Project navigation', () => {
     expect(ui.all().slice(0, 8)).toEqual(ui.sidebar());
   });
 
+  it('pins delayed file context saves and every file in an upload batch to the original source', async () => {
+    const { context } = setup();
+    context.state.activeProjectId = 'p1';
+    context._showToast = vi.fn();
+    context._treeRender = vi.fn();
+    context._refreshProject = vi.fn();
+    context.fetch.mockImplementation(async () => ({ ok: true, json: async () => ({ content: 'A' }) }));
+    const tree = { srcId: 'src1', dirCache: {} };
+    const save = context.saveFileAsContext('src1', 'note.txt');
+    const upload = context._treeUploadFlatFiles(tree, '', ['a', 'b'].map(name => ({
+      name, arrayBuffer: async () => new ArrayBuffer(1),
+    })), false);
+    context.state.activeProjectId = 'p2';
+    tree.srcId = 'src2';
+    await Promise.all([save, upload]);
+    expect(context.fetch.mock.calls.map(([url]) => url).sort()).toEqual([
+      '/api/projects/p1/contexts', '/api/projects/p1/sources/src1/file?path=note.txt',
+      '/api/projects/p1/sources/src1/upload?path=a', '/api/projects/p1/sources/src1/upload?path=b',
+    ]);
+    expect(context._treeRender).not.toHaveBeenCalled();
+  });
+
+  it('does not apply a pending delete confirmation to a replacement tree', async () => {
+    const { context } = setup();
+    context.state.activeProjectId = 'p1';
+    context._projConfirm = async () => true;
+    context._showToast = vi.fn();
+    const tree = { srcId: 'same', dirCache: {} };
+    const deletion = context._treeDeleteEntry(tree, 'note.txt', false);
+    context.state.activeProjectId = 'p2';
+    await deletion;
+    expect(context.fetch).not.toHaveBeenCalled();
+    expect(context._showToast).toHaveBeenCalledWith(expect.stringContaining('Source changed'), true);
+  });
+
+  it('rejects stale project moves and clears prior workspace state on a valid move', async () => {
+    const { context } = setup();
+    const owner = { id: 'a', projectId: 'p1', _execution: {}, _workspace: {} };
+    context.getConv = id => id === 'a' ? owner : { id };
+    context._convCwd = { a: '/A', b: '/B' };
+    context._showToast = context._updateMoveToProjectBtn = vi.fn();
+    const overlay = { moveConvId: 'a', remove() {} };
+    context.state.currentId = 'b';
+    await context._linkConvToProject(null, overlay);
+    expect(owner.projectId).toBe('p1');
+    expect(context._showToast).toHaveBeenCalledWith(expect.stringContaining('cancelled'), true);
+    context.state.currentId = 'a';
+    await context._linkConvToProject(null, overlay);
+    expect(owner).toEqual({ id: 'a' });
+    expect(context._convCwd).toEqual({ b: '/B' });
+  });
+
+  it('keeps terminal input and recall history local to the selected session', () => {
+    const { context } = setup();
+    context._termSessions = ['p1', 'p2'].map(id => ({ id, projectId: id, termId: id, history: [], historyIndex: -1 }));
+    context._termWriteToSession = vi.fn();
+    context._termSendToSession = vi.fn();
+    context.state.activeProjectId = context._termActiveId = 'p1';
+    const target = { value: 'echo first' };
+    context._termKeydown({ key: 'Enter', target });
+    context.state.activeProjectId = context._termActiveId = 'p2';
+    context._termKeydown({ key: 'ArrowUp', target, preventDefault() {} });
+    expect(target.value).toBe('');
+    context._termActiveId = 'p1';
+    context._termKeydown({ key: 'Enter', target });
+    expect(context._termSendToSession).toHaveBeenCalledExactlyOnceWith(context._termSessions[0], 'p1', 'echo first\n');
+  });
+
   it('ranks recent chat activity alongside ISO and numeric project timestamps', () => {
     const ui = setup();
     ui.context.state.projects[1].lastActiveAt = Date.UTC(2025, 1, 1);

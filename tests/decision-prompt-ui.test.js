@@ -91,6 +91,7 @@ describe('decision prompt composer replacement', () => {
       await page.addScriptTag({ content: `
         var bodyEl = document.getElementById('messages-inner');
         function _ensureLiveMessageAttached() {}
+        function isActive() { return true; }
         function scrollBottom() {}
         var signIns = [], sends = 0;
         var mcpMgr = { signIn: async id => { signIns.push(id); } };
@@ -234,16 +235,13 @@ describe('decision prompt composer replacement', () => {
 
     it.each(['gemini-4-neon', 'chosen-local'])('routes and snapshots the final %s choice after agent and picker overrides', model => {
       const context = {
-        state: { model: 'picker-local', pendingAttachments: [] },
-        retryAttachments: undefined,
+        state: { model: 'picker-local', activeProjectId: 'other', projectContextEnabled: { unrelated: true } },
+        execution: { conversationId: 'origin', projectId: 'original', contextIds: ['original-context'],
+          attachments: [], model: 'picker-local', modelPolicy: { source: 'agent', model: 'claude-sonnet-4.6' } },
+        agent: { name: 'sfe-component-expert', permissions: {} },
         conv: { messages: [{ role: 'user', _modelPolicy: { source: 'user', model } }] },
         messages: [{ role: 'user', content: 'Continue the previous request.' }],
         systemPrompt: 'System instructions',
-        activeAgent: { permissions: {} },
-        isAgentActive: () => true,
-        getActiveAgentName: () => 'sfe-component-expert',
-        getActiveAgentPermissions: () => ({}),
-        getActiveAgentModelPolicy: () => ({ source: 'agent', model: 'claude-sonnet-4.6' }),
         _getSelectedFigmaFileKeysFromAttachments: () => [],
         _userHasFigmaUrl: false, _userHasUrl: false,
         allModels: [
@@ -256,6 +254,7 @@ describe('decision prompt composer replacement', () => {
       const start = chatSource.indexOf('// Build chat request body');
       vm.runInContext(chatSource.slice(start, chatSource.indexOf('_armStreamWatchdog();', start)), context);
       expect(context.chatBody.model).toBe(model);
+      expect(context.chatBody).toMatchObject({ conversationId: 'origin', projectId: 'original', projectContextIds: ['original-context'] });
       expect(context.conv.lastRequestSnapshot.model).toBe(model);
       if (model === 'chosen-local') {
         expect(context.chatBody.llm).toMatchObject({ model, providerId: 'ollama' });

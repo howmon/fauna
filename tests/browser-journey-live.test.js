@@ -39,7 +39,7 @@ it('runs Fauna journey code against a real rendered theme fixture, detecting mis
       },
     });
     const source = fs.readFileSync(new URL('../public/js/browser.js', import.meta.url), 'utf8');
-    const start = source.indexOf('var _browserJourneyBusy = false;');
+    const start = source.indexOf('var _browserJourneys =');
     const end = source.indexOf("\nif (typeof window !== 'undefined' && window.faunaApp?.onBrowserTool)", start);
     vm.runInContext(source.slice(start, end), sandbox);
     const journey = {
@@ -51,10 +51,15 @@ it('runs Fauna journey code against a real rendered theme fixture, detecting mis
         { action: 'assert', selector: '#marker', property: 'text', expected: 'After' },
       ],
     };
-    const invalidFixture = await sandbox._verifyBrowserJourney(journey);
+    const first = sandbox._verifyBrowserJourney(journey, 'a');
+    const duplicate = await sandbox._verifyBrowserJourney(journey, 'a');
+    expect(duplicate.error).toContain('Another browser journey');
+    const independent = await sandbox._verifyBrowserJourney({ ...journey, steps: [] }, 'b');
+    expect(independent.error).toContain('journey steps');
+    const invalidFixture = await first;
     expect(invalidFixture).toMatchObject({ ok: false, checks: [{ actual: '0px', expected: '6px' }] });
     expect(passedBrowserVerification(invalidFixture)).toBe(false);
-    const fixedFixture = await sandbox._verifyBrowserJourney({ ...journey, url: journey.url + '?themed' });
+    const fixedFixture = await sandbox._verifyBrowserJourney({ ...journey, url: journey.url + '?themed' }, 'a');
     expect(fixedFixture, JSON.stringify(fixedFixture)).toMatchObject({ ok: true, consoleChecked: true });
     expect(passedBrowserVerification(fixedFixture)).toBe(true);
   } finally {

@@ -157,6 +157,7 @@ describe('bounded asynchronous file previews', () => {
 
   it('opens empty previews and visibly reports read errors without running a shell', async () => {
     const context = {
+      state: { currentId: 'a' },
       fetch: vi.fn().mockResolvedValue({ ok: true, json: async () => ({ ok: true, content: '' }) }),
       AbortSignal, showToast: vi.fn(), addArtifact: vi.fn(() => 'preview-id'), openArtifact: vi.fn(),
     };
@@ -171,6 +172,10 @@ describe('bounded asynchronous file previews', () => {
     await context.previewFilePath('/tmp/missing.md');
     expect(context.showToast).toHaveBeenCalledWith('Could not preview file: File unavailable');
     expect(context.openArtifact).toHaveBeenCalledTimes(1);
+    const delayed = context.previewFilePath('/tmp/empty.md');
+    context.state.currentId = 'b';
+    await delayed;
+    expect(context.addArtifact).toHaveBeenCalledTimes(1);
   });
 
   it('clicks a real local link in Chromium without leaving the app or freezing the renderer', async test => {
@@ -190,6 +195,7 @@ describe('bounded asynchronous file previews', () => {
       await page.addScriptTag({ content: `
         ${escHtml.toString()}
         function dbg() {}
+        var state = { currentId: 'a' };
         var previewSpec, clickedAt, previewDuration;
         function addArtifact(spec) { previewSpec = spec; return 'preview'; }
         function openArtifact() {

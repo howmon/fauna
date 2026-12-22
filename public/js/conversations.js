@@ -382,6 +382,41 @@ function getConv(id) {
   return state.conversations.find(c => c.id === id);
 }
 
+// Runtime-only: conversation serialization omits underscore-prefixed fields.
+function captureExecution(conv, attachments) {
+  var projectId = conv.projectId || null;
+  var project = projectId && (state.projects || []).find(p => p.id === projectId);
+  var local = project && (project.sources || []).find(s => s.type === 'local' && s.path);
+  var current = state.currentId === conv.id;
+  var enabled = current && projectId && projectId === state.activeProjectId ? state.projectContextEnabled : null;
+  var agent = current && typeof activeAgent !== 'undefined' ? activeAgent : null;
+  return {
+    conversationId: conv.id, projectId: projectId,
+    contextIds: Object.keys(enabled || {}).filter(id => enabled[id]),
+    cwd: (typeof _convCwd !== 'undefined' && _convCwd[conv.id]) || (local && local.path) || (project && project.rootPath) || '',
+    model: (current && state.model) || conv.model,
+    systemPrompt: current ? document.getElementById('sys-prompt-input')?.value || '' : conv.systemPrompt || '',
+    agent: agent ? { ...agent, permissions: structuredClone(agent.permissions) } : null,
+    agentPrompt: agent ? getAgentSystemPrompt() : '',
+    modelPolicy: agent && typeof getActiveAgentModelPolicy === 'function' ? getActiveAgentModelPolicy() : null,
+    orchestrator: !!(agent && agent.manifest && agent.manifest.orchestrator),
+    repoPrompt: current && typeof getRepositoryInstructionsPrompt === 'function' ? getRepositoryInstructionsPrompt() : '',
+    workspacePrompt: current && typeof getWorkspaceContextPrompt === 'function' ? getWorkspaceContextPrompt() : '',
+    attachments: (attachments || []).slice()
+  };
+}
+
+function releaseConversationWork(conv) {
+  if (!conv) return;
+  conv._cancelled = true;
+  if (conv._abortController) conv._abortController.abort();
+  if (conv._delegStop) conv._delegStop();
+  if (conv._denyPermission) conv._denyPermission();
+  if (typeof stopActiveShellWorkForCurrentConversation === 'function') stopActiveShellWorkForCurrentConversation(conv.id);
+  if (typeof stopActiveBrowserWorkForCurrentConversation === 'function') stopActiveBrowserWorkForCurrentConversation(conv.id);
+  if (typeof _convCwd !== 'undefined') delete _convCwd[conv.id];
+}
+
 function _kanbanFeedbackNoteHtml(msg) {
   var body = String((msg && msg.content) || '').replace(/^\[Kanban feedback\]\s*/i, '').trim();
   return '<div class="msg-body conv-kanban-feedback-note">' +
@@ -920,19 +955,38 @@ function loadConversation(id, opts) {
     if (window.faunaConversationViewport) window.faunaConversationViewport.savePosition(state.currentId);
     if (window.findInConversation) window.findInConversation.close({ restoreFocus: false });
   }
+  var conv = getConv(id);
+  if (!conv) return;
+  var input = document.getElementById('msg-input');
   // Save outgoing conversation's agent state before switching
   if (state.currentId && state.currentId !== id) {
     var outgoing = getConv(state.currentId);
+    if (outgoing) {
+      outgoing._draft = input ? input.value : '';
+      outgoing._attachments = state.pendingAttachments || [];
+      if (outgoing._denyPermission) outgoing._denyPermission();
+    }
+    state.pendingAttachments = conv._attachments || [];
+    delete conv._attachments;
+    if (input) {
+      input.value = conv._draft || '';
+      delete conv._draft;
+      if (typeof aiAutocompleteClear === 'function') aiAutocompleteClear();
+      if (typeof resizeTextarea === 'function') resizeTextarea(input);
+    }
+    if (typeof renderAttachBar === 'function') renderAttachBar();
+    if (typeof hideFileEditsBar === 'function') hideFileEditsBar(true);
+    if (typeof closeFileEditsDiffModal === 'function') closeFileEditsDiffModal();
     if (outgoing && typeof _agentChips !== 'undefined') {
       outgoing.activeAgentChips = _agentChips.slice();
     }
   }
 
   state.currentId = id;
+  if (typeof _workspaceContext !== 'undefined') _workspaceContext = conv._workspace || null;
+  if (conv._fileEdits && typeof showFileEditsBar === 'function') showFileEditsBar(conv._fileEdits, id);
   _promptHistIdx = -1;
   _promptHistDraft = '';
-  var conv = getConv(id);
-  if (!conv) return;
   if (typeof reconcileConversationContinuations === 'function' && reconcileConversationContinuations(conv)) {
     purgeConvDom(id);
     saveConversations();
@@ -1134,10 +1188,11 @@ function clearConversation() {
 
 function deleteConversation(id, e) {
   e.stopPropagation();
-  _destroyConvBrowserTabs(id);
   if (typeof clearShellRunningPillsForConversation === 'function') clearShellRunningPillsForConversation(id);
   // Capture project ownership before filtering so we can prefer same-project next conv
   var _deletedConv = state.conversations.find(function(c) { return c.id === id; });
+  releaseConversationWork(_deletedConv);
+  _destroyConvBrowserTabs(id);
   var _owningProjId = _deletedConv ? (_deletedConv.projectId || null) : null;
   state.conversations = state.conversations.filter(c => c.id !== id);
   saveConversations();
@@ -1152,6 +1207,9 @@ function deleteConversation(id, e) {
       loadConversation(_nextConv.id);
     } else {
       state.currentId = null; showEmpty(); document.getElementById('messages-inner').innerHTML = ''; closeBrowserPane();
+      var input = document.getElementById('msg-input');
+      if (input) input.value = '';
+      clearAttachments();
     }
   } else {
     purgeConvDom(id);

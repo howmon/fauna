@@ -188,7 +188,7 @@ async function gatherSystemContext(text) {
       var lastContent = lastAI.content || '';
       var hasRunnableBlocks = /```(?:shell[-_]exec|bash|sh|zsh)\b/i.test(lastContent);
       if (hasRunnableBlocks) return '';
-      if (DESKTOP_ORG_PATTERNS.some(function(p) { return p.test(lastContent); })) state._lastMsgWasDesktopTask = true;
+      if (DESKTOP_ORG_PATTERNS.some(function(p) { return p.test(lastContent); })) conv._lastMsgWasDesktopTask = true;
       return '\n\n[The user has confirmed the plan. Now output the COMPLETE shell commands to execute it — ' +
         'write every command inside code blocks with real content. ' +
         'Do not leave any code block empty. Do not just describe — write the actual commands.\n' +
@@ -204,7 +204,7 @@ async function gatherSystemContext(text) {
 
   // Gather Desktop contents
   if (/desktop|arrange|clean|organis|organiz/i.test(text)) {
-    state._lastMsgWasDesktopTask = DESKTOP_ORG_PATTERNS.some(function(p) { return p.test(text); });
+    if (conv) conv._lastMsgWasDesktopTask = DESKTOP_ORG_PATTERNS.some(function(p) { return p.test(text); });
     try {
       var r = await fetch('/api/shell-exec', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -823,7 +823,8 @@ async function sendDirectMessage(content, opts) {
   }
   bumpConvToTop(conv.id);
   saveConversations();
-  await streamResponse(conv);
+  await streamResponse(conv, (isChainFeed || opts.fromAutoFeed) && conv._execution
+    ? { ...conv._execution } : captureExecution(conv, isCurrentConv ? state.pendingAttachments : []));
 }
 
 async function sendMessage(opts) {
@@ -852,8 +853,9 @@ async function sendMessage(opts) {
   }
   var input = document.getElementById('msg-input');
   var retry = opts.retry;
+  var originalDraft = input.value;
   var text = retry ? retry.text : input.value.trim();
-  var attachments = retry ? retry.attachments : state.pendingAttachments;
+  var attachments = (retry ? retry.attachments : state.pendingAttachments).slice();
   if (!text && !attachments.length) { dbg('sendMessage: empty input', 'warn'); return; }
   if (!opts.fromAutoFeed) {
     var pendingUserAction = conv._waitingForUserAction;
@@ -912,6 +914,7 @@ async function sendMessage(opts) {
       text = agentParsed.text;
     } else {
       await activateAgent(agentParsed.agent, conv, agentParsed.inline);
+      if (state.currentId !== conv.id) return showToast('Conversation changed. Your message was not sent.');
       // Sync agent chips so state is saved to conversation
       if (typeof _syncChipsFromActiveAgent === 'function') _syncChipsFromActiveAgent();
       text = agentParsed.text;
@@ -937,6 +940,7 @@ async function sendMessage(opts) {
   }
 
   // Build user message content (text + file/url attachments + auto-gathered system context)
+  var execution = captureExecution(conv, attachments);
   var content = text;
   var pendingImages = [];
   if (attachments.length) {
@@ -983,11 +987,12 @@ async function sendMessage(opts) {
   // Resolve browser tab references to live context at send-time (keeps visible message compact)
   var liveBrowserCtx = await _buildLiveBrowserAttachmentContext(attachments, { conv: conv });
   if (liveBrowserCtx) content += liveBrowserCtx;
+  if (state.currentId !== conv.id) return showToast('Conversation changed. Your message was not sent.');
 
   // Inject live system context when the message is about system tasks
   var sysContext = await gatherSystemContext(text);
-  if (retry && (state.currentId !== conv.id || conv._streaming)) {
-    showToast('Could not retry because the conversation changed.');
+  if (state.currentId !== conv.id || conv._streaming || execution.projectId !== (conv.projectId || null)) {
+    showToast('Conversation changed. Your message was not sent.');
     return;
   }
   var apiContent = sysContext ? content + sysContext : content;
@@ -1050,14 +1055,14 @@ async function sendMessage(opts) {
   appendMessageDOM('user', displayContent, userMsg.attachments, true);
   showMessages();
   if (!retry) {
-    clearAttachments({ preservePersistent: true });
-    input.value = '';
+    clearAttachments({ preservePersistent: true, sent: attachments });
+    if (input.value === originalDraft) input.value = '';
     if (typeof aiAutocompleteClear === 'function') aiAutocompleteClear();
     resizeTextarea(input);
   }
   forceScrollBottom();
 
-  await streamResponse(conv, retry ? attachments : undefined);
+  await streamResponse(conv, execution);
 }
 
 // ── Multi-chip composition ────────────────────────────────────────────────
@@ -1066,6 +1071,7 @@ async function sendMessage(opts) {
 
 async function runMultiChipComposition(agentNames, userMessage, conv, attachments) {
   if (!conv) return;
+  var execution = captureExecution(conv, attachments);
   attachments = attachments || [];
 
   // Build content with any file/url attachments appended (same as sendMessage)
@@ -1113,6 +1119,7 @@ async function runMultiChipComposition(agentNames, userMessage, conv, attachment
   // Resolve browser tab references to live context at send-time (keeps visible message compact)
   var liveBrowserCtx = await _buildLiveBrowserAttachmentContext(attachments, { conv: conv });
   if (liveBrowserCtx) content += liveBrowserCtx;
+  if (state.currentId !== conv.id || conv._streaming) return showToast('Conversation changed. Your message was not sent.');
 
   // Show the user message in chat
   var userMsg = { role: 'user', content: content, images: pendingImages.length ? pendingImages : undefined, timestamp: Date.now() };
@@ -1177,11 +1184,18 @@ async function runMultiChipComposition(agentNames, userMessage, conv, attachment
 
   // ── Wait for user mode choice — no auto-timeout ──────────────────────────
   var chosenMode = await new Promise(function(resolve) {
+    conv._delegStop = function() { resolve(null); };
     window['_mcPickMode_' + mcId] = function(mode) {
       resolve(mode);
     };
   });
-  window['_mcPickMode_' + mcId] = null;
+  delete window['_mcPickMode_' + mcId];
+  if (!chosenMode) {
+    delete conv._delegStop;
+    progressEl.remove();
+    conv._streaming = false;
+    return;
+  }
 
   // Handle single-agent mode
   if (chosenMode.startsWith('single:')) {
@@ -1220,7 +1234,7 @@ async function runMultiChipComposition(agentNames, userMessage, conv, attachment
     renderConvList();
   };
   // Expose to main stop button
-  window._delegStop = window['_mcStop_' + mcId];
+  conv._delegStop = window['_mcStop_' + mcId];
 
   // ── Mark rows as pending (sequential) or working (parallel) ──────────────
   agentNames.forEach(function(_, i) {
@@ -1234,7 +1248,7 @@ async function runMultiChipComposition(agentNames, userMessage, conv, attachment
       _r.querySelector('.delegation-agent-status').innerHTML = '<span class="delegation-spinner"></span>';
     }
   });
-  scrollBottom();
+  if (state.currentId === conv.id) scrollBottom();
 
   // ── runOne: call /api/chat for a single agent ─────────────────────────────
   function runOne(agent, idx, task, priorResultsText) {
@@ -1255,7 +1269,9 @@ async function runMultiChipComposition(agentNames, userMessage, conv, attachment
       signal: abortCtrl.signal,
       body: JSON.stringify({
         messages: [{ role: 'user', content: userContent }],
-        model: state.model,
+        model: execution.model,
+        projectId: execution.projectId,
+        projectContextIds: execution.contextIds,
         agentName: agent.name,
         isDelegation: true,
         useFigmaMCP: !!(agent.permissions && agent.permissions.figma),
@@ -1302,6 +1318,7 @@ async function runMultiChipComposition(agentNames, userMessage, conv, attachment
     }));
   }
 
+  if (conv._delegStop === window['_mcStop_' + mcId]) delete conv._delegStop;
   delete window['_mcStop_' + mcId];
 
   // Clear streaming state
@@ -1323,7 +1340,7 @@ async function runMultiChipComposition(agentNames, userMessage, conv, attachment
 
   // Show per-agent result cards (reuse delegation renderer)
   if (typeof showDelegationResults === 'function') {
-    showDelegationResults(results, inner);
+    showDelegationResults(results, inner, conv.id);
   }
 
   // Persist results summary to conversation
@@ -1335,13 +1352,20 @@ async function runMultiChipComposition(agentNames, userMessage, conv, attachment
   saveConversations();
   if (typeof maybeUpdateConversationTitle === 'function') maybeUpdateConversationTitle(conv);
 
-  forceScrollBottom();
-  if (typeof renderAgentChips === 'function') renderAgentChips();
+  if (state.currentId === conv.id) {
+    forceScrollBottom();
+    if (typeof renderAgentChips === 'function') renderAgentChips();
+  }
 }
 
-async function streamResponse(conv, retryAttachments) {
+async function streamResponse(conv, execution) {
   var convId = conv.id;
+  if (getConv(convId) !== conv) return dbg('Skipped stream for removed conversation', 'warn');
+  execution = execution || captureExecution(conv, []);
+  conv._execution = execution;
+  var agent = execution.agent;
   function isActive() { return state.currentId === convId; }
+  function ownsRun() { return getConv(convId) === conv && conv._execution === execution; }
 
   conv._streaming = true;
   conv._streamingStart = Date.now();
@@ -1350,13 +1374,15 @@ async function streamResponse(conv, retryAttachments) {
   conv._activeRunId = (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function')
     ? 'run-' + crypto.randomUUID()
     : 'run-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
+  var runController = conv._abortController;
+  execution.runId = conv._activeRunId;
   if (isActive()) setBusy(true);
   renderConvList(); // show streaming spinner in sidebar
 
   // Create AI message placeholder — append to this conv's own DOM container (works in background too)
   var _currentAgentInfo = null;
-  if (typeof isAgentActive === 'function' && isAgentActive()) {
-    _currentAgentInfo = { name: activeAgent.name, displayName: activeAgent.displayName, icon: activeAgent.manifest.icon || 'ti-robot' };
+  if (agent) {
+    _currentAgentInfo = { name: agent.name, displayName: agent.displayName, icon: agent.manifest.icon || 'ti-robot' };
   }
   var msgEl  = createMessageEl('ai', _currentAgentInfo);
   if (!msgEl) {
@@ -1472,7 +1498,7 @@ async function streamResponse(conv, retryAttachments) {
   var _activityTickTimer = null;
   var _processDurationSeconds = null;
   var _taskOutcome = null;
-  if (typeof resetDesignArtifactState === 'function') resetDesignArtifactState();
+  if (isActive() && typeof resetDesignArtifactState === 'function') resetDesignArtifactState();
 
   function _clearStreamWatchdog() {
     if (_stallWarnTimer) { clearTimeout(_stallWarnTimer); _stallWarnTimer = null; }
@@ -1494,7 +1520,7 @@ async function streamResponse(conv, retryAttachments) {
       var idleMs = Date.now() - _lastStreamActivityAt;
       if (idleMs < 180000) { _armStreamWatchdog(); return; }
       _stalledByWatchdog = true;
-      try { conv._abortController && conv._abortController.abort(); } catch (_) {}
+      runController.abort();
     }, 180000);
   }
 
@@ -1747,7 +1773,7 @@ async function streamResponse(conv, retryAttachments) {
       };
       notice.insertBefore(signIn, notice.querySelector('.stream-inline-notice-close'));
     }
-    scrollBottom();
+    if (isActive()) scrollBottom();
   }
 
   function scheduleRender() {
@@ -1891,7 +1917,7 @@ async function streamResponse(conv, retryAttachments) {
     // The directive forbids narrating a markdown spec and requires
     // figma_execute calls.
     try {
-      if (typeof activeAgent !== 'undefined' && activeAgent && activeAgent.permissions && activeAgent.permissions.figma) {
+      if (agent && agent.permissions && agent.permissions.figma) {
         var _lastIdx = messages.length - 1;
         var _last = messages[_lastIdx];
         if (_last && _last.role === 'user') {
@@ -1923,7 +1949,7 @@ async function streamResponse(conv, retryAttachments) {
       }
     } catch (_e) {}
 
-    var userSysPrompt  = document.getElementById('sys-prompt-input').value;
+    var userSysPrompt  = execution.systemPrompt;
     // Only inject Figma context when user has explicitly enabled Figma MCP
     var figmaCtx       = state.figmaMCPEnabled ? getFigmaContext() : '';
     // Extract user text from last user message for keyword-gated context injection
@@ -1935,11 +1961,11 @@ async function streamResponse(conv, retryAttachments) {
     var _ctxFlags = (typeof computeClientContextFlags === 'function') ? computeClientContextFlags(userText, conv) : null;
     var capsCtx        = (typeof getCapabilitiesContextGated === 'function') ? getCapabilitiesContextGated(_ctxFlags) : getCapabilitiesContext();
     var agentCtx       = getAgentRulesContext();
-    var agentSysCtx    = getAgentSystemPrompt();
+    var agentSysCtx    = execution.agentPrompt;
     var playbookCtx    = getPlaybookContext();
     var memoryCtx      = getMemoryContext(userText);
-    var repoInstructionsCtx = typeof getRepositoryInstructionsPrompt === 'function' ? getRepositoryInstructionsPrompt() : '';
-    var workspaceCtx   = typeof getWorkspaceContextPrompt === 'function' ? getWorkspaceContextPrompt() : '';
+    var repoInstructionsCtx = execution.repoPrompt;
+    var workspaceCtx   = execution.workspacePrompt;
     var userProfileName = typeof getFaunaUserDisplayName === 'function' ? getFaunaUserDisplayName() : '';
     userProfileName = String(userProfileName || '').replace(/[\r\n]+/g, ' ').trim().slice(0, 80);
     var userProfileCtx = userProfileName
@@ -1975,7 +2001,7 @@ async function streamResponse(conv, retryAttachments) {
     // So: put agentSysCtx LAST (highest priority) and append a hard
     // tool-use override when the agent has figma permission.
     var agentToolDirective = '';
-    if (agentSysCtx && typeof activeAgent !== 'undefined' && activeAgent && activeAgent.permissions && activeAgent.permissions.figma) {
+    if (agentSysCtx && agent && agent.permissions && agent.permissions.figma) {
       agentToolDirective = '## CRITICAL — Tool Use Overrides Narration\n' +
         'You are an agent with Figma write access. Your job is to RENDER output IN Figma using the `figma_execute` tool, not to narrate it as markdown.\n' +
         '- DO NOT respond with a markdown spec, table, or written description when the user asks you to create/build/render/produce something in Figma.\n' +
@@ -2028,7 +2054,7 @@ async function streamResponse(conv, retryAttachments) {
     // is off — otherwise the model is told a file is selected but has no
     // figma_execute / Dev Mode tools available, which is the confusing
     // "where are my figma tools?" failure mode.
-    var turnAttachments = retryAttachments || state.pendingAttachments || [];
+    var turnAttachments = execution.attachments;
     var _selectedFigmaKeys = _getSelectedFigmaFileKeysFromAttachments(turnAttachments);
     var _hasFigmaAttachment = turnAttachments.some(function(a) {
       return a && (a.type === 'figma_file' || a.extSource === 'figma');
@@ -2039,10 +2065,10 @@ async function streamResponse(conv, retryAttachments) {
     // Agents with figma permission ALWAYS need useFigmaMCP — otherwise the
     // server gates out figma_execute and the agent silently falls back to
     // narrating a markdown spec instead of rendering in Figma.
-    var _agentNeedsFigma = (typeof activeAgent !== 'undefined' && activeAgent && activeAgent.permissions && activeAgent.permissions.figma) === true;
-    var _agentNeedsBrowser = (typeof activeAgent !== 'undefined' && activeAgent && activeAgent.permissions && activeAgent.permissions.browser) === true;
-    var _effectiveModel = state.model;
-    var chatBody = { messages, model: _effectiveModel, systemPrompt, useFigmaMCP: !!state.figmaMCPEnabled || _hasFigmaAttachment || _agentNeedsFigma || _userHasFigmaUrl, usePlaywrightMCP: !!state.playwrightMCPEnabled || _hasBrowserAttachment || _agentNeedsBrowser || _userHasUrl, selectedFigmaFileKeys: _selectedFigmaKeys, contextSummary: conv.contextSummary || '', contextSummaryAnchor: conv.contextSummaryAnchor || null, thinkingBudget: state.thinkingBudget, maxContextTurns: state.maxContextTurns, enableDynamicWidgets: !!state.enableDynamicWidgets, autoCompact: state.autoCompact !== false, conversationId: (conv && conv.id) || null, projectId: (conv && conv.projectId) || state.activeProjectId || null, runId: conv._activeRunId };
+    var _agentNeedsFigma = agent?.permissions?.figma === true;
+    var _agentNeedsBrowser = agent?.permissions?.browser === true;
+    var _effectiveModel = execution.model;
+    var chatBody = { messages, model: _effectiveModel, systemPrompt, useFigmaMCP: !!state.figmaMCPEnabled || _hasFigmaAttachment || _agentNeedsFigma || _userHasFigmaUrl, usePlaywrightMCP: !!state.playwrightMCPEnabled || _hasBrowserAttachment || _agentNeedsBrowser || _userHasUrl, selectedFigmaFileKeys: _selectedFigmaKeys, contextSummary: conv.contextSummary || '', contextSummaryAnchor: conv.contextSummaryAnchor || null, thinkingBudget: state.thinkingBudget, maxContextTurns: state.maxContextTurns, enableDynamicWidgets: !!state.enableDynamicWidgets, autoCompact: state.autoCompact !== false, conversationId: execution.conversationId, projectId: execution.projectId, runId: conv._activeRunId };
     chatBody.contextSummaryUpdatedAt = conv.contextSummaryUpdatedAt || 0;
     // Autonomous-mode (run-until-done) flag. Per-conversation override wins;
     // otherwise the server falls back to the active project's setting.
@@ -2051,11 +2077,11 @@ async function streamResponse(conv, retryAttachments) {
     if (conv && conv.config && typeof conv.config.autonomousMode === 'boolean') {
       chatBody.autonomousMode = conv.config.autonomousMode;
     }
-    if (typeof isAgentActive === 'function' && isAgentActive()) {
-      chatBody.agentName = getActiveAgentName();
-      chatBody.agentPermissions = getActiveAgentPermissions();
-      if (typeof getActiveAgentModelPolicy === 'function') {
-        var _agentModelPolicy = getActiveAgentModelPolicy();
+    if (agent) {
+      chatBody.agentName = agent.name;
+      chatBody.agentPermissions = agent.permissions;
+      if (execution.modelPolicy) {
+        var _agentModelPolicy = execution.modelPolicy;
         if (_agentModelPolicy && _agentModelPolicy.model) {
           chatBody.model = _agentModelPolicy.model;
           chatBody.modelPolicy = _agentModelPolicy;
@@ -2078,17 +2104,12 @@ async function streamResponse(conv, retryAttachments) {
     // calling figma_execute / get_code itself instead of emitting [DELEGATE:]
     // blocks. Sub-agents inherit the orchestrator's permissions and still
     // get the tools when invoked via runOne().
-    if (typeof isOrchestratorActive === 'function' && isOrchestratorActive()) {
+    if (execution.orchestrator) {
       chatBody.useFigmaMCP = false;
       chatBody.usePlaywrightMCP = false;
       chatBody.noTools = true;
     }
-    // Include active project + enabled context IDs
-    if (state.activeProjectId) {
-      chatBody.projectId = state.activeProjectId;
-      var enabledCtxIds = Object.keys(state.projectContextEnabled || {}).filter(function(k) { return state.projectContextEnabled[k]; });
-      if (enabledCtxIds.length) chatBody.projectContextIds = enabledCtxIds;
-    }
+    if (execution.contextIds.length) chatBody.projectContextIds = execution.contextIds;
 
     // Resolve the provider and snapshot after all agent/prompt/user overrides.
     if (typeof allModels !== 'undefined') {
@@ -2121,7 +2142,7 @@ async function streamResponse(conv, retryAttachments) {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(chatBody),
-      signal: conv._abortController.signal
+      signal: runController.signal
     });
 
     dbg('◀ fetch status=' + response.status, response.ok ? 'ok' : 'err');
@@ -2136,6 +2157,7 @@ async function streamResponse(conv, retryAttachments) {
       var done_val;
       var value_val;
       var readResult = await reader.read();
+      if (getConv(convId) !== conv || conv._abortController !== runController) return;
       done_val = readResult.done; value_val = readResult.value;
       if (done_val) break;
 
@@ -2174,7 +2196,7 @@ async function streamResponse(conv, retryAttachments) {
             if (lastClose === -1) buffer += '\n```\n';
           }
 
-          if (evt.type === 'content')   { _clearToolStatuses(); buffer += evt.content; _syncPublicReasoningSummary(); if (_hasVisibleAssistantStreamContent()) _finalizeReasoningPhase(); tokenCount++; if (tokenCount === 1) dbg('first token received', 'ok'); if (tokenCount % 25 === 0) dbg('stream chunk: tokens=' + tokenCount + ' buffer=' + buffer.length + 'ch elapsed=' + (Date.now() - _streamStartedAt) + 'ms lastChunk=' + (evt.content || '').length + 'ch', 'info'); if (typeof processDesignStreamChunk === 'function') processDesignStreamChunk(evt.content, buffer); scheduleRender(); }
+          if (evt.type === 'content')   { _clearToolStatuses(); buffer += evt.content; _syncPublicReasoningSummary(); if (_hasVisibleAssistantStreamContent()) _finalizeReasoningPhase(); tokenCount++; if (tokenCount === 1) dbg('first token received', 'ok'); if (tokenCount % 25 === 0) dbg('stream chunk: tokens=' + tokenCount + ' buffer=' + buffer.length + 'ch elapsed=' + (Date.now() - _streamStartedAt) + 'ms lastChunk=' + (evt.content || '').length + 'ch', 'info'); if (isActive() && typeof processDesignStreamChunk === 'function') processDesignStreamChunk(evt.content, buffer); scheduleRender(); }
           if (evt.type === 'error')     { _stopReasoningTicker(); _clearToolStatuses(); dbg('SSE error: ' + evt.error, 'err'); buffer += '\n\n' + (evt.code === 'verification_failed' ? '> **Check incomplete:** ' : 'Error: ') + evt.error; scheduleRender(); }
           if (evt.type === 'notice')    { dbg('notice: ' + (evt.message || ''), 'warn'); _showInlineNotice(evt.message || '', evt.action); }
           if (evt.type === 'reasoning') {
@@ -2182,7 +2204,7 @@ async function streamResponse(conv, retryAttachments) {
             if (evt.summary) _reasoningSummary += String(evt.summary);
             _updateReasoningPanel(null, false);
             _startReasoningTicker();
-            scrollBottom();
+            if (isActive()) scrollBottom();
           }
           if (evt.type === 'tool_call') {
             _finalizeReasoningPhase();
@@ -2227,8 +2249,9 @@ async function streamResponse(conv, retryAttachments) {
               return Object.assign({}, it, { substeps: keep });
             }) : [];
             _currentPlan = { items: newItems, explanation: evt.explanation || '' };
+            conv._livePlan = _currentPlan;
             _ensureLiveMessageAttached();
-            if (typeof window.renderPlanPanel === 'function' && msgEl) {
+            if (isActive() && typeof window.renderPlanPanel === 'function' && msgEl) {
               window.renderPlanPanel(msgEl, _currentPlan, true);
             }
             if (isActive()) scrollBottom();
@@ -2245,7 +2268,7 @@ async function streamResponse(conv, retryAttachments) {
               target.substeps.push(String(evt.message || ''));
               if (target.substeps.length > 50) target.substeps.shift();
               _ensureLiveMessageAttached();
-              if (typeof window.renderPlanPanel === 'function' && msgEl) {
+              if (isActive() && typeof window.renderPlanPanel === 'function' && msgEl) {
                 window.renderPlanPanel(msgEl, _currentPlan, true);
               }
             }
@@ -2349,6 +2372,7 @@ async function streamResponse(conv, retryAttachments) {
                 function reply(decision) {
                   if (decided) return;
                   decided = true;
+                  delete conv._denyPermission;
                   try { bd.remove(); } catch (_) {}
                   fetch('/api/tool-permission-result', {
                     method: 'POST',
@@ -2356,7 +2380,13 @@ async function streamResponse(conv, retryAttachments) {
                     body: JSON.stringify({ callId: ev.callId, decision: decision }),
                   }).catch(function(e) { dbg('tool-permission-result post failed: ' + e.message, 'err'); });
                 }
-                box.querySelector('[data-act="allow"]').addEventListener('click', function(){ reply('allow'); });
+                if (!isActive()) {
+                  reply('deny');
+                  showToast('Permission declined for background chat: ' + conv.title);
+                  return;
+                }
+                conv._denyPermission = function() { reply('deny'); };
+                box.querySelector('[data-act="allow"]').addEventListener('click', function(){ reply(isActive() ? 'allow' : 'deny'); });
                 box.querySelector('[data-act="deny"]').addEventListener('click',  function(){ reply('deny');  });
                 bd.addEventListener('click', function(e){ if (e.target === bd) reply('deny'); });
                 document.body.appendChild(bd);
@@ -2379,7 +2409,7 @@ async function streamResponse(conv, retryAttachments) {
             // the latest counts on the conversation so we can display them
             // even when no turn is in flight.
             try {
-              var _tuConvId = (typeof state !== 'undefined' && state) ? state.currentId : null;
+              var _tuConvId = convId;
               var _tuConv = (typeof getConv === 'function' && _tuConvId) ? getConv(_tuConvId) : null;
               if (_tuConv) {
                 _tuConv.tokenUsage = {
@@ -2393,7 +2423,7 @@ async function streamResponse(conv, retryAttachments) {
                   updatedAt: Date.now(),
                 };
               }
-              if (typeof renderTokenUsageBar === 'function') renderTokenUsageBar(evt);
+              if (isActive() && typeof renderTokenUsageBar === 'function') renderTokenUsageBar(evt);
             } catch (_) {}
           }
           if (evt.type === 'context_compacted') {
@@ -2507,8 +2537,9 @@ async function streamResponse(conv, retryAttachments) {
           if (evt.type === 'task_result') _taskOutcome = { status: evt.status, checkStatus: evt.checkStatus };
           if (evt.type === 'file_edits_summary' && Array.isArray(evt.files) && evt.files.length > 0) {
             // Show the Keep / Undo / View all edits bar above the composer
-            if (typeof showFileEditsBar === 'function') showFileEditsBar(evt.files, convId);
-            if (typeof window.refreshProjectFileTree === 'function') window.refreshProjectFileTree();
+            conv._fileEdits = evt.files;
+            if (isActive() && typeof showFileEditsBar === 'function') showFileEditsBar(evt.files, convId);
+            if (execution.projectId && execution.projectId === state.activeProjectId && typeof window.refreshProjectFileTree === 'function') window.refreshProjectFileTree();
           }
           if (evt.type === 'done') {
             conv.lastRunId = evt.runId || conv._activeRunId || conv.lastRunId;
@@ -2549,15 +2580,16 @@ async function streamResponse(conv, retryAttachments) {
         buffer += (buffer ? '\n\n' : '') + '_⚠ Stream stalled for 3 minutes with no activity. I stopped waiting and will auto-resume from the current state._';
       }
       // user pressed Stop — nothing else to do
-    } else if (conv._activeRunId) {
+    } else if (ownsRun() && conv._activeRunId) {
       dbg('stream disconnected; replaying durable run ' + conv._activeRunId + ' after event ' + lastRunEventId, 'warn');
       var recovered = false;
       var recoveryDeadline = Date.now() + 5 * 60 * 1000;
-      while (!conv._cancelled && Date.now() < recoveryDeadline) {
+      while (ownsRun() && !conv._cancelled && Date.now() < recoveryDeadline) {
         try {
           var eventsResponse = await fetch('/api/agent-runs/' + encodeURIComponent(conv._activeRunId) + '/events?after=' + lastRunEventId);
           if (eventsResponse.ok) {
             var missedEvents = await eventsResponse.json();
+            if (!ownsRun() || conv._cancelled) break;
             for (var recoveryIndex = 0; recoveryIndex < missedEvents.length; recoveryIndex++) {
               var envelope = missedEvents[recoveryIndex];
               lastRunEventId = Math.max(lastRunEventId, Number(envelope.id) || 0);
@@ -2572,6 +2604,7 @@ async function streamResponse(conv, retryAttachments) {
           var runResponse = await fetch('/api/agent-runs/' + encodeURIComponent(conv._activeRunId));
           if (!runResponse.ok) break;
           var runSummary = await runResponse.json();
+          if (!ownsRun() || conv._cancelled) break;
           var runStatus = runSummary && runSummary.run && runSummary.run.status;
           if (recovered || ['completed', 'failed', 'cancelled', 'paused'].indexOf(runStatus) >= 0) {
             conv.lastRunId = conv._activeRunId;
@@ -2613,7 +2646,9 @@ async function streamResponse(conv, retryAttachments) {
 
     // Update context meter (granular breakdown)
     var _meterFn = typeof updateContextMeterGranular === 'function' ? updateContextMeterGranular : updateContextMeter;
-    _meterFn({ sysChars: _ctxSysChars, msgChars: _ctxMsgChars, usage: _ctxUsage, outputTokens: tokenCount, model: state.model, sysParts: _ctxSysParts, gates: _ctxGates });
+    if (!ownsRun()) return;
+    delete conv._livePlan;
+    if (isActive()) _meterFn({ sysChars: _ctxSysChars, msgChars: _ctxMsgChars, usage: _ctxUsage, outputTokens: tokenCount, model: execution.model, sysParts: _ctxSysParts, gates: _ctxGates });
 
     var _planStillIncompleteAtLimit = !conv._waitingForUserAction && _currentPlan && Array.isArray(_currentPlan.items)
       && _currentPlan.items.some(function(item) { return item && item.status !== 'completed' && item.status !== 'cancelled'; })
@@ -2696,8 +2731,8 @@ async function streamResponse(conv, retryAttachments) {
       var renderBuffer = sanitizeWriteFileBlocks(buffer);
 
       // Orchestrator delegation — check for [DELEGATE:...] blocks
-      var delegations = typeof parseDelegations === 'function' ? parseDelegations(buffer) : [];
-      if (delegations.length > 0 && typeof isOrchestratorActive === 'function' && isOrchestratorActive()) {
+      var delegations = typeof parseDelegations === 'function' ? parseDelegations(buffer, agent) : [];
+      if (delegations.length > 0 && execution.orchestrator) {
         // Re-assert busy state during delegation (stream just ended and cleared _streaming)
         conv._streaming = true;
         if (isActive()) setBusy(true);
@@ -2734,7 +2769,7 @@ async function streamResponse(conv, retryAttachments) {
 
             if (delResult.synthesis) {
               // Check if synthesis contains more delegation blocks (pipeline continuation)
-              var nextDelegations = typeof parseDelegations === 'function' ? parseDelegations(delResult.synthesis) : [];
+              var nextDelegations = typeof parseDelegations === 'function' ? parseDelegations(delResult.synthesis, agent) : [];
               if (nextDelegations.length > 0) {
                 // More phases — show the synthesis as an intermediate message and continue
                 var interClean = typeof stripDelegationBlocks === 'function' ? stripDelegationBlocks(delResult.synthesis) : delResult.synthesis;
@@ -2749,7 +2784,7 @@ async function streamResponse(conv, retryAttachments) {
                   interBody.innerHTML = renderMarkdown(interClean);
                   interEl.classList.add('synthesis-message');
                   getConvInner(convId).appendChild(interEl);
-                  forceScrollBottom();
+                  if (isActive()) forceScrollBottom();
                 }
                 currentDelegations = nextDelegations;
                 continue;
@@ -2766,7 +2801,7 @@ async function streamResponse(conv, retryAttachments) {
               synthBody.innerHTML = renderMarkdown(delResult.synthesis);
               synthEl.classList.add('synthesis-message');
               getConvInner(convId).appendChild(synthEl);
-              forceScrollBottom();
+              if (isActive()) forceScrollBottom();
             }
             break;
           }
@@ -2777,8 +2812,8 @@ async function streamResponse(conv, retryAttachments) {
           delete conv._delegRound;
         }
         conv._streaming = false;
-        window._delegStop = null;
-        setBusy(false);
+        delete conv._delegStop;
+        if (isActive()) setBusy(false);
         renderConvList();
       } else {
         bodyEl.innerHTML = renderBuffer ? renderMarkdown(renderBuffer) : '<span style="color:var(--fau-text-muted)">No response.</span>';
@@ -2800,19 +2835,19 @@ async function streamResponse(conv, retryAttachments) {
         var writeResults = await extractAndRenderWriteFile(msgEl, false, convId);
         var writeFailed = Array.isArray(writeResults) && writeResults.some(function(r) { return r.status === 'rejected'; });
         if (typeof extractAndRenderArtifactRefs === 'function') extractAndRenderArtifactRefs(msgEl, convId);
-        extractAndRenderFigmaExec(buffer, msgEl, true);
+        extractAndRenderFigmaExec(buffer, msgEl, true, convId);
         var suppressShellAutoRun = !!(conv._suppressShellAutoRunOnce || conv._writeRepairMode || writeFailed);
         extractAndRenderShellExec(buffer, msgEl, suppressShellAutoRun, convId);
         var deferBrowserActions = shellBlocks > 0;
         extractAndRenderBrowserActions(buffer, msgEl, false, convId, deferBrowserActions);
         if (typeof extractAndRenderBrowserExtActions === 'function') extractAndRenderBrowserExtActions(buffer, msgEl, false, convId, deferBrowserActions);
         extractAndRenderSaveInstruction(buffer, msgEl, false);
-        extractArtifactsFromBuffer(buffer, msgEl);
+        extractArtifactsFromBuffer(buffer, msgEl, true, convId);
         if (typeof postProcessDesignMessage === 'function') postProcessDesignMessage(bodyEl);
         if (typeof extractAndRenderCreateAgent === 'function') extractAndRenderCreateAgent(buffer, msgEl);
         if (typeof extractAndRenderPatchAgent === 'function') extractAndRenderPatchAgent(buffer, msgEl);
         if (typeof extractAndRenderUninstallAgent === 'function') extractAndRenderUninstallAgent(buffer, msgEl);
-        if (typeof extractAndRenderTaskCreate === 'function') extractAndRenderTaskCreate(buffer, msgEl);
+        if (typeof extractAndRenderTaskCreate === 'function') extractAndRenderTaskCreate(buffer, msgEl, execution);
         if (typeof extractAndRenderGenUI === 'function') extractAndRenderGenUI(buffer, msgEl, false);
         (typeof wrapInActivityDetails === 'function' ? wrapInActivityDetails : wrapInChainOfThought)(msgEl);
         delete conv._suppressShellAutoRunOnce;
@@ -2820,16 +2855,18 @@ async function streamResponse(conv, retryAttachments) {
         if (typeof compactLongAssistantMessage === 'function') compactLongAssistantMessage(msgEl, buffer);
         extractAndRenderSuggestions(buffer, msgEl, true);
         if (typeof ensureAssistantBubbleNotEmpty === 'function') ensureAssistantBubbleNotEmpty(msgEl);
-        if (state._lastMsgWasDesktopTask) {
+        if (conv._lastMsgWasDesktopTask) {
           injectOrganizerCard(msgEl, buffer);
-          state._lastMsgWasDesktopTask = false;
+          conv._lastMsgWasDesktopTask = false;
         }
         if (typeof _wfMoveCreatedArtifactsToEnd === 'function') _wfMoveCreatedArtifactsToEnd(msgEl);
-        scrollBottom();
-        setBusy(false);
-        if (typeof syncDecisionPromptForCurrentConversation === 'function') syncDecisionPromptForCurrentConversation();
+        if (isActive()) {
+          scrollBottom();
+          setBusy(false);
+          if (typeof syncDecisionPromptForCurrentConversation === 'function') syncDecisionPromptForCurrentConversation();
+        }
         // Signal stream end so the todo bar can auto-dismiss if all items are done
-        if (_currentPlan && typeof window.updateTodoBar === 'function') window.updateTodoBar(_currentPlan, false);
+        if (isActive() && _currentPlan && typeof window.updateTodoBar === 'function') window.updateTodoBar(_currentPlan, false);
 
         // ── Auto-continue when the plan isn't done ────────────────────────
         // If a fauna_plan is in flight and still has incomplete items (or the
@@ -2861,6 +2898,7 @@ async function streamResponse(conv, retryAttachments) {
               'Do NOT ask the user "want me to continue?" — keep going. Resume work on the next incomplete plan step, narrating with fauna_substep before each tool call. Only stop after every plan item is marked completed and the final fauna_verify_build (or equivalent verification) has passed.]';
             // Defer slightly so the current done handler fully unwinds first.
             setTimeout(function() {
+              if (!ownsRun() || conv._cancelled) return;
               try {
                 sendDirectMessage(msg, { fromAutoFeed: true, isAutoFeed: true, targetConvId: convId });
               } catch (_) {}
@@ -2871,12 +2909,12 @@ async function streamResponse(conv, retryAttachments) {
         // Voice: turn-complete hook (chime + optional summary/suggestions TTS + hands-free reply).
         // No-ops when _voiceAwaitingReply is true — the wake-word voice-conv branch below
         // already handles TTS and re-entry for that path.
-        if (typeof _onAssistantTurnComplete === 'function') {
+        if (isActive() && typeof _onAssistantTurnComplete === 'function') {
           try { _onAssistantTurnComplete(buffer, msgEl); } catch (_) {}
         }
 
         // Voice conversational reply: speak the AI response back
-        if (window._voiceAwaitingReply && buffer && typeof _speak === 'function') {
+        if (isActive() && window._voiceAwaitingReply && buffer && typeof _speak === 'function') {
           window._voiceAwaitingReply = false;
           // Strip markdown formatting, code blocks, and excessive detail for speech
           var spokenText = buffer
@@ -2918,18 +2956,18 @@ async function streamResponse(conv, retryAttachments) {
       var bgWriteResults = await extractAndRenderWriteFile(msgEl, false, convId);
       var bgWriteFailed = Array.isArray(bgWriteResults) && bgWriteResults.some(function(r) { return r.status === 'rejected'; });
       if (typeof extractAndRenderArtifactRefs === 'function') extractAndRenderArtifactRefs(msgEl, convId);
-      extractAndRenderFigmaExec(buffer, msgEl, true);
+      extractAndRenderFigmaExec(buffer, msgEl, true, convId);
       var suppressShellAutoRunFinal = !!(conv._suppressShellAutoRunOnce || conv._writeRepairMode || bgWriteFailed);
       extractAndRenderShellExec(buffer, msgEl, suppressShellAutoRunFinal, convId);  // auto-run continues in background unless explicitly suppressed
       extractAndRenderBrowserActions(buffer, msgEl, false, convId);
       if (typeof extractAndRenderBrowserExtActions === 'function') extractAndRenderBrowserExtActions(buffer, msgEl, false, convId);
       extractAndRenderSaveInstruction(buffer, msgEl, false);
-      extractArtifactsFromBuffer(buffer, msgEl, true);
+      extractArtifactsFromBuffer(buffer, msgEl, true, convId);
       if (typeof postProcessDesignMessage === 'function') postProcessDesignMessage(bodyEl);
       if (typeof extractAndRenderCreateAgent === 'function') extractAndRenderCreateAgent(buffer, msgEl);
       if (typeof extractAndRenderPatchAgent === 'function') extractAndRenderPatchAgent(buffer, msgEl);
       if (typeof extractAndRenderUninstallAgent === 'function') extractAndRenderUninstallAgent(buffer, msgEl);
-      if (typeof extractAndRenderTaskCreate === 'function') extractAndRenderTaskCreate(buffer, msgEl);
+      if (typeof extractAndRenderTaskCreate === 'function') extractAndRenderTaskCreate(buffer, msgEl, execution);
       if (typeof extractAndRenderGenUI === 'function') extractAndRenderGenUI(buffer, msgEl, true);
       (typeof wrapInActivityDetails === 'function' ? wrapInActivityDetails : wrapInChainOfThought)(msgEl);
       if (typeof compactProcessClusters === 'function') compactProcessClusters(msgEl);
@@ -2985,7 +3023,7 @@ async function maybeCompressConversation(conv, opts) {
     var r = await fetch('/api/summarize', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ messages: toSummarize, model: state.model, previousSummary: conv.contextSummary || '' })
+      body: JSON.stringify({ messages: toSummarize, model: conv.model || conv._execution?.model, previousSummary: conv.contextSummary || '' })
     });
     if (!r.ok) throw new Error('summarize failed: ' + r.status);
     var data = await r.json();
@@ -3135,7 +3173,7 @@ function stopGeneration() {
   }
   if (conv._abortController) conv._abortController.abort();
   // Also stop any active delegation
-  if (typeof window._delegStop === 'function') window._delegStop();
+  if (typeof conv._delegStop === 'function') conv._delegStop();
   conv._streaming = false;
   conv._abortController = null;
   conv._activeRunId = null;

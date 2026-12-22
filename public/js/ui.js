@@ -1514,7 +1514,7 @@ function _hasActiveConversationWork() {
   var hasStream = !!(activeConv && activeConv._streaming);
   var hasShellWork = typeof hasActiveShellWorkForCurrentConversation === 'function' && hasActiveShellWorkForCurrentConversation();
   var hasPendingShellVerification = typeof hasPendingShellVerificationForCurrentConversation === 'function' && hasPendingShellVerificationForCurrentConversation();
-  var hasDelegation = typeof window._delegStop === 'function';
+  var hasDelegation = activeConv && typeof activeConv._delegStop === 'function';
   return hasStream || hasShellWork || hasPendingShellVerification || hasDelegation;
 }
 
@@ -1832,7 +1832,7 @@ async function _extractDocumentText(file) {
   };
 }
 
-async function _processSingleAttachment(file) {
+async function _processSingleAttachment(file, convId = state.currentId) {
   // Resolve absolute filesystem path when available (drag-drop from Finder,
   // file picker). Lets the model use native edit/read tools directly instead
   // of burning a turn searching for the file by name.
@@ -1865,7 +1865,7 @@ async function _processSingleAttachment(file) {
   if (file.type && file.type.startsWith('image/')) {
     var img = await _normalizeImageAttachment(file);
     if (absPath) { img.path = absPath; img.sourceUri = 'file://' + absPath; }
-    addAttachment(img);
+    addAttachment(img, convId);
     return;
   }
 
@@ -1884,7 +1884,7 @@ async function _processSingleAttachment(file) {
       size: extracted.size,
       mime: extracted.mime,
       warning: extracted.warning
-    });
+    }, convId);
   } catch (err) {
     addAttachment({
       type: 'file',
@@ -1895,18 +1895,19 @@ async function _processSingleAttachment(file) {
       size: file.size || 0,
       mime: file.type || 'application/octet-stream',
       warning: err.message
-    });
+    }, convId);
   }
 }
 
 async function handleFiles(files) {
+  var convId = state.currentId;
   var list = Array.from(files || []);
   // Process in parallel so one slow / hung extraction (e.g. a large pptx
   // running through LibreOffice) doesn't make the user think only the first
   // file was accepted. Each file is independently try/caught so one failure
   // never blocks the rest.
   await Promise.all(list.map(function(f) {
-    return _processSingleAttachment(f).catch(function(err) {
+    return _processSingleAttachment(f, convId).catch(function(err) {
       try { console.warn('[attach] failed to add', f && f.name, err); } catch(_) {}
       try {
         addAttachment({
@@ -1916,7 +1917,7 @@ async function handleFiles(files) {
           size: (f && f.size) || 0,
           mime: (f && f.type) || 'application/octet-stream',
           warning: String(err && err.message || err),
-        });
+        }, convId);
       } catch(_) {}
     });
   }));
@@ -1924,24 +1925,30 @@ async function handleFiles(files) {
   if (fi) fi.value = '';
 }
 
-function addAttachment(att) {
+function addAttachment(att, convId = state.currentId) {
+  var pending = state.pendingAttachments;
+  if (convId !== state.currentId) {
+    var owner = getConv(convId);
+    if (!owner) return dbg('Attachment discarded: original conversation no longer exists', 'warn');
+    pending = owner._attachments || (owner._attachments = []);
+  }
   // Defensive cap — prevents unbounded growth (e.g. repeated browser-extension
   // snapshots, paste loops) from ballooning memory and freezing the renderer.
   // Base64 images can be hundreds of KB each; without a cap, hundreds of items
   // stall renderAttachBar and saveConversations.
   var MAX_PENDING = 24;
-  if (state.pendingAttachments.length >= MAX_PENDING) {
+  if (pending.length >= MAX_PENDING) {
     // Drop the oldest non-user-added attachment first (extension-sourced), else
     // fall back to dropping the absolute oldest.
     var dropIdx = -1;
-    for (var i = 0; i < state.pendingAttachments.length; i++) {
-      if (state.pendingAttachments[i] && state.pendingAttachments[i].extSource) { dropIdx = i; break; }
+    for (var i = 0; i < pending.length; i++) {
+      if (pending[i] && pending[i].extSource) { dropIdx = i; break; }
     }
     if (dropIdx < 0) dropIdx = 0;
-    state.pendingAttachments.splice(dropIdx, 1);
+    pending.splice(dropIdx, 1);
   }
-  state.pendingAttachments.push(att);
-  renderAttachBar();
+  pending.push(att);
+  if (convId === state.currentId) renderAttachBar();
 }
 
 function removeAttachment(idx) {
@@ -1956,6 +1963,7 @@ function clearAttachments(opts) {
   // still removes them manually.
   if (opts && opts.preservePersistent) {
     var keep = (state.pendingAttachments || []).filter(function(att) {
+      if (opts.sent && !opts.sent.includes(att)) return true;
       var isBrowserPinned = typeof _isBrowserTabReferenceAttachment === 'function' && _isBrowserTabReferenceAttachment(att);
       var isFigmaPinned = !!(att && (att.type === 'figma_file' || att.extSource === 'figma') && att.fileKey);
       return isBrowserPinned || isFigmaPinned;
@@ -2087,6 +2095,7 @@ function closeUrlModal(e) {
 
 async function fetchUrl() {
   var url = document.getElementById('url-input').value.trim();
+  var convId = state.currentId;
   if (!url) return;
   var status = document.getElementById('url-modal-status');
   status.innerHTML = '<i class="ti ti-loader"></i> Fetching…';
@@ -2100,7 +2109,7 @@ async function fetchUrl() {
     if (d.error) throw new Error(d.error);
     status.innerHTML = '<i class="ti ti-check"></i> ' + d.title + ' (' + Math.round(d.chars/1000) + 'k chars)';
     status.style.color = 'var(--success)';
-    addAttachment({ type: 'url', name: d.title || url, content: `Source: ${url}\n\n${d.content}` });
+    addAttachment({ type: 'url', name: d.title || url, content: `Source: ${url}\n\n${d.content}` }, convId);
     setTimeout(() => document.getElementById('url-modal').classList.remove('show'), 1200);
   } catch (err) {
     status.innerHTML = '<i class="ti ti-x"></i> ' + err.message;

@@ -368,10 +368,11 @@ function _ensureBrowserTab(convId) {
 function openBrowserPane(url, convId) {
   var cid = convId || state.currentId;
   // Agent sandbox: check browser permission
-  if (typeof isAgentActive === 'function' && isAgentActive()) {
-    var perm = checkAgentPermission('browser');
+  var execution = convId && typeof getConv === 'function' && getConv(convId)?._execution;
+  if (execution ? execution.agent : typeof isAgentActive === 'function' && isAgentActive()) {
+    var perm = checkAgentPermission('browser', execution ? execution.agent : undefined);
     if (!perm.allowed) {
-      showSandboxBlock(perm.reason);
+      showSandboxBlock(perm.reason, cid);
       throw new Error(perm.reason + '. Enable Browser Access in the agent\'s permissions to allow this.');
     }
   }
@@ -1335,7 +1336,7 @@ async function executeBrowserAction(action, convId) {
     if (action.target !== 'internal') throw new Error('Browser verification is only available in the internal Fauna browser');
     return _verifyBrowserJourney(action, convId);
   }
-  if (_browserJourneyBusy && action._journeyToken !== _browserJourneyToken) {
+  if (_browserJourneys.has(convId) && action._journeyToken !== _browserJourneys.get(convId)) {
     return { ok: false, error: 'In-app browser is reserved for an active verification journey' };
   }
   if (action.target === 'isolated') {
@@ -1750,8 +1751,7 @@ async function executeBrowserAction(action, convId) {
   throw new Error('Unknown action: ' + action.action);
 }
 
-var _browserJourneyBusy = false;
-var _browserJourneyToken = {};
+var _browserJourneys = new Map();
 // Executed inside the webview. Observe the user's drop without reading file contents or changing the page's handling.
 function _observeJourneyDrop(selector, timeout) {
   return new Promise(function(resolve) {
@@ -1774,8 +1774,9 @@ function _observeJourneyDrop(selector, timeout) {
 async function _verifyBrowserJourney(action, convId) {
   var evidence = { ok: false, kind: 'browser-journey', source: 'internal',
     navigated: false, consoleChecked: false, consoleErrors: [], steps: [], checks: [] };
-  if (_browserJourneyBusy) return Object.assign(evidence, { error: 'Another browser journey is running; retry when it finishes.' });
-  _browserJourneyBusy = true;
+  if (_browserJourneys.has(convId)) return Object.assign(evidence, { error: 'Another browser journey is running; retry when it finishes.' });
+  var _browserJourneyToken = {};
+  _browserJourneys.set(convId, _browserJourneyToken);
   try {
     if (!/^(?:https?:\/\/|file:\/\/)/i.test(action.url || '')) throw new Error('verify requires the affected page URL');
     if (!Array.isArray(action.steps) || !action.steps.length || action.steps.length > 20) throw new Error('verify requires 1–20 journey steps');
@@ -1886,7 +1887,7 @@ async function _verifyBrowserJourney(action, convId) {
       evidence.consoleChecked = true;
     }
   } finally {
-    _browserJourneyBusy = false;
+    _browserJourneys.delete(convId);
   }
   return evidence;
 }
@@ -2624,13 +2625,6 @@ function stopActiveBrowserWorkForCurrentConversation(convId) {
     tabs.forEach(function(t) {
       if (t && t.wv && typeof t.wv.stop === 'function') {
         try { t.wv.stop(); stopped++; } catch (_) {}
-      }
-    });
-    // 2) Fallback: stop any other webview elements in the DOM in case a tab
-    //    wasn't registered yet (e.g. mid-creation).
-    Array.from(document.querySelectorAll('webview')).forEach(function(wv) {
-      if (typeof wv.stop === 'function') {
-        try { wv.stop(); } catch (_) {}
       }
     });
   } catch (_) {}
@@ -3553,6 +3547,7 @@ function _filterExtTabs(query) {
 }
 
 async function extGrabPage(tabId, browser, clientId) {
+  var convId = state.currentId;
   _extTabMenuOpen = false;
   var menu = document.getElementById('ext-tab-menu');
   if (menu) menu.style.display = 'none';
@@ -3594,7 +3589,7 @@ async function extGrabPage(tabId, browser, clientId) {
                   (d.content || d.text || '');
 
     if (typeof addAttachment === 'function') {
-      addAttachment({ type: 'url', extSource: 'page', name: prefix + short, content: content, sourceUri: d.url, tabId: tabId, clientId: clientId, browser: browser });
+      addAttachment({ type: 'url', extSource: 'page', name: prefix + short, content: content, sourceUri: d.url, tabId: tabId, clientId: clientId, browser: browser }, convId);
     }
     if (typeof showToast === 'function') showToast('Page content added to context');
   } catch (e) {
@@ -3621,7 +3616,7 @@ async function extGrabPage(tabId, browser, clientId) {
           (url ? 'Source: ' + url + '\n' : '') +
           (title ? 'Title: ' + title + '\n\n' : '') +
           'Full page text extraction was blocked for this tab. Use the "Attach snapshot" action if you need a screenshot.';
-        addAttachment({ type: 'url', extSource: 'page', name: (browser ? browser + ': ' : '') + title, content: infoText, sourceUri: url, tabId: tabId, clientId: clientId, browser: browser });
+        addAttachment({ type: 'url', extSource: 'page', name: (browser ? browser + ': ' : '') + title, content: infoText, sourceUri: url, tabId: tabId, clientId: clientId, browser: browser }, convId);
       }
 
       if (typeof showToast === 'function') showToast('Tab added (metadata only — extraction blocked).');
@@ -3637,6 +3632,7 @@ async function extGrabPage(tabId, browser, clientId) {
 }
 
 async function extGrabSnapshot(tabId, browser, clientId) {
+  var convId = state.currentId;
   _extTabMenuOpen = false;
   var menu = document.getElementById('ext-tab-menu');
   if (menu) menu.style.display = 'none';
@@ -3669,7 +3665,7 @@ async function extGrabSnapshot(tabId, browser, clientId) {
     var shortSnap = snapTitle.length > 40 ? snapTitle.slice(0, 37) + '…' : snapTitle;
 
     if (typeof addAttachment === 'function') {
-      addAttachment({ type: 'image', extSource: 'snapshot', name: 'Snapshot — ' + shortSnap, base64: b64, mime: mime });
+      addAttachment({ type: 'image', extSource: 'snapshot', name: 'Snapshot — ' + shortSnap, base64: b64, mime: mime }, convId);
     }
     if (typeof showToast === 'function') showToast('Screenshot added to context');
   } catch (e) {

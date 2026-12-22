@@ -95,6 +95,7 @@ window.toggleTodoBar = toggleTodoBar;
 // Restore todo bar from the latest plan in a conversation
 function restoreTodoBar(conv) {
   if (!conv || !Array.isArray(conv.messages)) { clearTodoBar(); return; }
+  if (conv._streaming && conv._livePlan) return updateTodoBar(conv._livePlan, true);
   var lastPlan = null;
   for (var i = conv.messages.length - 1; i >= 0; i--) {
     var m = conv.messages[i];
@@ -200,7 +201,9 @@ function showFileEditsBar(files, convId) {
 }
 window.showFileEditsBar = showFileEditsBar;
 
-function hideFileEditsBar() {
+function hideFileEditsBar(preserve) {
+  var owner = _febConvId && getConv(_febConvId);
+  if (owner && !preserve) delete owner._fileEdits;
   var bar = document.getElementById('file-edits-bar');
   if (bar) bar.classList.remove('visible');
 }
@@ -214,15 +217,19 @@ function toggleFileEditsBar() {
 window.toggleFileEditsBar = toggleFileEditsBar;
 
 async function _fileEditsUndo() {
-  if (!_febConvId) return;
+  var ownerId = _febConvId;
+  if (!ownerId || ownerId !== state.currentId) return;
   try {
     var r = await fetch('/api/undo-edits', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ convId: _febConvId }),
+      body: JSON.stringify({ convId: ownerId }),
     });
     var j = await r.json().catch(function() { return {}; });
     if (j.ok) {
+      var owner = getConv(ownerId);
+      if (owner) delete owner._fileEdits;
+      if (state.currentId !== ownerId) return;
       var msg = 'Reverted ' + (j.restored || []).join(', ');
       if (typeof _showToast === 'function') _showToast(msg);
       hideFileEditsBar();
@@ -246,6 +253,8 @@ window._fileEditsUndo = _fileEditsUndo;
 // ── Diff modal ───────────────────────────────────────────────────────────
 
 async function openFileEditsDiffModal() {
+  var ownerId = _febConvId;
+  if (!ownerId || ownerId !== state.currentId) return;
   var modal = document.getElementById('file-edits-diff-modal');
   if (!modal) return;
 
@@ -258,12 +267,14 @@ async function openFileEditsDiffModal() {
   try {
     var r = await fetch('/api/undo-edits/diff?convId=' + encodeURIComponent(_febConvId || ''));
     var j = await r.json().catch(function() { return {}; });
+    if (state.currentId !== ownerId) return;
     if (!j.ok || !Array.isArray(j.files)) throw new Error(j.error || 'Failed to load diff');
     _febDiffData = j.files;
     _febDiffTabIdx = 0;
     _renderDiffTabs();
     _renderDiffContent(_febDiffTabIdx);
   } catch (e) {
+    if (state.currentId !== ownerId) return;
     document.getElementById('file-edits-diff-content').innerHTML =
       '<span style="color:var(--fau-danger,#e06c75)">Error: ' + escHtml(e.message) + '</span>';
   }

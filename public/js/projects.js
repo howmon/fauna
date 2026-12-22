@@ -241,6 +241,11 @@ function enterProjectSidebar(id, e) {
   _expandedProjects[id] = true;
   _saveExpandedProjects();
   if (state.activeProjectId !== id) {
+    if (typeof _runLogESrc !== 'undefined' && _runLogESrc) {
+      _runLogESrc.close();
+      _runLogESrc = null;
+      _runOpenLogId = null;
+    }
     setActiveProject(id, { navigate: false });
   }
   openProjSidebarPanel();
@@ -637,6 +642,14 @@ function updateProjectIndicator() {
 async function setActiveProject(id, opts) {
   opts = opts || {};
   var navigate = opts.navigate !== false;
+  if (state.activeProjectId !== id) {
+    if (typeof _dismissProjCtxMenu === 'function') _dismissProjCtxMenu();
+    if (typeof _openFileTabs !== 'undefined') {
+      _openFileTabs = [];
+      _activeFileTabKey = null;
+    }
+    state.projectContextEnabled = {};
+  }
   if (_projFileSearchState.agentRunning && state.activeProjectId !== id) cancelProjectAgentSearch();
   // Remember a restored project's visit too, even if it was never clicked this session.
   if (state.activeProjectId && !_projectVisits.has(state.activeProjectId)) {
@@ -2008,8 +2021,19 @@ function _treeRenderLevel(st, path, depth) {
   }).join('');
 }
 
+function _treeOwner(st) {
+  var projectId = state.activeProjectId;
+  var srcId = st.srcId;
+  var cache = st.dirCache;
+  return {
+    base: '/api/projects/' + encodeURIComponent(projectId) + '/sources/' + encodeURIComponent(srcId),
+    current: function() { return state.activeProjectId === projectId && st.srcId === srcId && st.dirCache === cache; }
+  };
+}
+
 async function _treeToggleDir(stId, path) {
   var st = _treeGetStById(stId);
+  var owner = _treeOwner(st);
   if (st.expanded[path]) {
     delete st.expanded[path];
     _treeRender(st);
@@ -2018,10 +2042,15 @@ async function _treeToggleDir(stId, path) {
   st.expanded[path] = true;
   if (!st.dirCache[path]) {
     try {
-      var r = await fetch('/api/projects/' + state.activeProjectId + '/sources/' + st.srcId + '/files?path=' + encodeURIComponent(path));
+      var r = await fetch(owner.base + '/files?path=' + encodeURIComponent(path));
       var files = await r.json();
+      if (!owner.current()) return;
       st.dirCache[path] = r.ok ? files : [];
-    } catch(e) { st.dirCache[path] = []; }
+    } catch(e) {
+      if (!owner.current()) return;
+      _showToast('Could not load folder: ' + e.message, true);
+      delete st.expanded[path];
+    }
   }
   _treeRender(st);
 }
@@ -2122,7 +2151,7 @@ var _pendingUploadDir = { hub: '', explorer: '', sidebar: '' };
 function _triggerProjectUpload(stId, dirPath) {
   var st = _treeGetStById(stId);
   if (!st.srcId) { _showToast('Open a source first', true); return; }
-  _pendingUploadDir[stId] = dirPath || '';
+  _pendingUploadDir[stId] = { dir: dirPath || '', owner: _treeOwner(st) };
   var inputId = stId === 'hub' ? 'proj-hub-upload-input' : stId === 'sidebar' ? 'proj-sp-upload-input' : 'proj-explorer-upload-input';
   var input = document.getElementById(inputId);
   if (!input) { _showToast('Upload control missing', true); return; }
@@ -2134,9 +2163,11 @@ function _triggerProjectUpload(stId, dirPath) {
 async function _handleProjectUploadPick(stId, inputEl) {
   var st = _treeGetStById(stId);
   var files = Array.from((inputEl && inputEl.files) || []);
-  var baseDir = _pendingUploadDir[stId] || '';
+  var pending = _pendingUploadDir[stId];
+  delete _pendingUploadDir[stId];
   if (!files.length) return;
-  await _treeUploadFlatFiles(st, baseDir, files, false);
+  if (!pending || !pending.owner.current()) return _showToast('Source changed. Select the files again.', true);
+  await _treeUploadFlatFiles(st, pending.dir, files, false);
   if (inputEl) inputEl.value = '';
 }
 
@@ -2290,6 +2321,7 @@ async function _treeRevealInFinder(st, relPath) {
 
 async function _treeAddToContext(st, relPath, isDir) {
   if (!st.srcId) return;
+  var convId = state.currentId;
   try {
     var url = '/api/projects/' + encodeURIComponent(state.activeProjectId) +
       '/sources/' + encodeURIComponent(st.srcId) +
@@ -2301,8 +2333,8 @@ async function _treeAddToContext(st, relPath, isDir) {
     var name = relPath.split('/').filter(Boolean).pop() || absPath;
     if (isDir) name = name + '/';
     if (typeof addAttachment === 'function') {
-      addAttachment({ type: 'file', name: name, sourceUri: absPath, content: '' });
-      _showToast('Added to chat context');
+      addAttachment({ type: 'file', name: name, sourceUri: absPath, content: '' }, convId);
+      if (state.currentId === convId) _showToast('Added to chat context');
     }
   } catch (e) { _showToast('Failed: ' + e.message, true); }
 }
@@ -2347,6 +2379,7 @@ function _projCopyToClipboard(text) {
 
 async function _treeRenameEntry(st, relPath, isDir) {
   if (!st.srcId) return;
+  var owner = _treeOwner(st);
   var oldName = relPath.split('/').pop();
   var parent = relPath.split('/').slice(0, -1).join('/');
   var newName = await _projPrompt({
@@ -2371,8 +2404,8 @@ async function _treeRenameEntry(st, relPath, isDir) {
   newName = newName.trim();
   var newRel = parent ? (parent + '/' + newName) : newName;
   try {
-    var url = '/api/projects/' + encodeURIComponent(state.activeProjectId) +
-      '/sources/' + encodeURIComponent(st.srcId) + '/entry';
+    if (!owner.current()) throw new Error('Source changed. Select the item again.');
+    var url = owner.base + '/entry';
     var r = await fetch(url, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
@@ -2380,6 +2413,7 @@ async function _treeRenameEntry(st, relPath, isDir) {
     });
     var j = await r.json().catch(function() { return {}; });
     if (!r.ok) { _showToast('Rename failed: ' + (j.error || ('HTTP ' + r.status)), true); return; }
+    if (!owner.current()) return;
     if (!isDir && st.openedFiles && st.openedFiles[relPath]) {
       st.openedFiles[newRel] = st.openedFiles[relPath];
       delete st.openedFiles[relPath];
@@ -2397,16 +2431,17 @@ async function _treeRenameEntry(st, relPath, isDir) {
 
 async function _treeDeleteEntry(st, relPath, isDir) {
   if (!st.srcId) return;
+  var owner = _treeOwner(st);
   var label = isDir ? ('folder "' + relPath + '" and all its contents') : ('file "' + relPath + '"');
   var ok = await _projConfirm('Permanently delete ' + label + '? This cannot be undone.');
   if (!ok) return;
   try {
-    var url = '/api/projects/' + encodeURIComponent(state.activeProjectId) +
-      '/sources/' + encodeURIComponent(st.srcId) +
-      '/entry?path=' + encodeURIComponent(relPath);
+    if (!owner.current()) throw new Error('Source changed. Select the item again.');
+    var url = owner.base + '/entry?path=' + encodeURIComponent(relPath);
     var r = await fetch(url, { method: 'DELETE' });
     var j = await r.json().catch(function() { return {}; });
     if (!r.ok) { _showToast('Delete failed: ' + (j.error || ('HTTP ' + r.status)), true); return; }
+    if (!owner.current()) return;
     if (st.openedFiles) {
       Object.keys(st.openedFiles).forEach(function(k) {
         if (k === relPath || (isDir && k.indexOf(relPath + '/') === 0)) {
@@ -2440,15 +2475,16 @@ function _treeReadDataTransferEntries(dt) {
 // Recursively walk a FileSystemEntry and POST every File found. Returns
 // counts so we can summarise in a single toast at the end.
 async function _treeUploadEntries(st, baseDir, entries, overwrite) {
+  var owner = _treeOwner(st);
   var stats = { uploaded: 0, skipped: 0, failed: 0, dirs: new Set([baseDir]) };
   for (var i = 0; i < entries.length; i++) {
-    await _treeWalkEntry(st, baseDir, entries[i], overwrite, stats);
+    await _treeWalkEntry(owner, baseDir, entries[i], overwrite, stats);
   }
-  await _treeRefreshDirs(st, Array.from(stats.dirs));
+  if (owner.current()) await _treeRefreshDirs(st, Array.from(stats.dirs));
   _treeSummariseUpload(stats);
 }
 
-async function _treeWalkEntry(st, baseDir, entry, overwrite, stats) {
+async function _treeWalkEntry(owner, baseDir, entry, overwrite, stats) {
   if (!entry) return;
   if (entry.isFile) {
     var file = await new Promise(function(resolve) { entry.file(resolve, function() { resolve(null); }); });
@@ -2458,7 +2494,7 @@ async function _treeWalkEntry(st, baseDir, entry, overwrite, stats) {
     var rel = _joinPath(baseDir, relInner);
     var parent = rel.split('/').slice(0, -1).join('/');
     stats.dirs.add(parent);
-    var ok = await _treeUploadOne(st, rel, file, overwrite);
+    var ok = await _treeUploadOne(owner, rel, file, overwrite);
     if (ok === 'uploaded') stats.uploaded++;
     else if (ok === 'skipped') stats.skipped++;
     else stats.failed++;
@@ -2466,7 +2502,7 @@ async function _treeWalkEntry(st, baseDir, entry, overwrite, stats) {
     var reader = entry.createReader();
     var children = await _readAllDirEntries(reader);
     for (var i = 0; i < children.length; i++) {
-      await _treeWalkEntry(st, baseDir, children[i], overwrite, stats);
+      await _treeWalkEntry(owner, baseDir, children[i], overwrite, stats);
     }
   }
 }
@@ -2486,25 +2522,24 @@ function _readAllDirEntries(reader) {
 }
 
 async function _treeUploadFlatFiles(st, baseDir, files, overwrite) {
+  var owner = _treeOwner(st);
   var stats = { uploaded: 0, skipped: 0, failed: 0, dirs: new Set([baseDir]) };
   for (var i = 0; i < files.length; i++) {
     var f = files[i];
     var rel = _joinPath(baseDir, f.name);
-    var ok = await _treeUploadOne(st, rel, f, overwrite);
+    var ok = await _treeUploadOne(owner, rel, f, overwrite);
     if (ok === 'uploaded') stats.uploaded++;
     else if (ok === 'skipped') stats.skipped++;
     else stats.failed++;
   }
-  await _treeRefreshDirs(st, Array.from(stats.dirs));
+  if (owner.current()) await _treeRefreshDirs(st, Array.from(stats.dirs));
   _treeSummariseUpload(stats);
 }
 
-async function _treeUploadOne(st, relPath, file, overwrite) {
+async function _treeUploadOne(owner, relPath, file, overwrite) {
   try {
     var buf = await file.arrayBuffer();
-    var url = '/api/projects/' + encodeURIComponent(state.activeProjectId) +
-      '/sources/' + encodeURIComponent(st.srcId) +
-      '/upload?path=' + encodeURIComponent(relPath) +
+    var url = owner.base + '/upload?path=' + encodeURIComponent(relPath) +
       (overwrite ? '&overwrite=1' : '');
     var r = await fetch(url, {
       method: 'POST',
@@ -2524,19 +2559,22 @@ async function _treeUploadOne(st, relPath, file, overwrite) {
 }
 
 async function _treeRefreshDirs(st, dirs) {
+  var owner = _treeOwner(st);
   var unique = Array.from(new Set(dirs));
   // Shallowest first so a parent's cache is loaded before its newly-added subdirs.
   unique.sort(function(a, b) { return a.split('/').length - b.split('/').length; });
   for (var i = 0; i < unique.length; i++) {
     var dir = unique[i];
     try {
-      var r = await fetch('/api/projects/' + encodeURIComponent(state.activeProjectId) +
-        '/sources/' + encodeURIComponent(st.srcId) +
-        '/files?path=' + encodeURIComponent(dir));
+      var r = await fetch(owner.base + '/files?path=' + encodeURIComponent(dir));
       var files = await r.json();
+      if (!owner.current()) return;
       st.dirCache[dir] = r.ok ? files : [];
       if (dir) st.expanded[dir] = true;
-    } catch (_) {}
+    } catch (error) {
+      if (!owner.current()) return;
+      _showToast('Could not refresh folder: ' + error.message, true);
+    }
   }
   _treeRender(st);
 }
@@ -2609,6 +2647,7 @@ window.refreshProjectFileTree = function refreshProjectFileTree() {
 // the tree is re-rendered, and (for files) the new file is opened.
 async function newProjectEntry(stId, parentPath, type) {
   var st = _treeGetStById(stId);
+  var owner = _treeOwner(st);
   if (!st.srcId) { _showToast('Open a source first', true); return; }
   if (!state.activeProjectId) return;
   var label = type === 'dir' ? 'New folder name' : 'New file name';
@@ -2635,24 +2674,17 @@ async function newProjectEntry(stId, parentPath, type) {
   if (!name) return;
   var relPath = parentPath ? (parentPath.replace(/\/+$/, '') + '/' + name) : name;
   try {
-    var r = await fetch('/api/projects/' + encodeURIComponent(state.activeProjectId) +
-      '/sources/' + encodeURIComponent(st.srcId) + '/entry', {
+    if (!owner.current()) throw new Error('Source changed. Select the folder again.');
+    var r = await fetch(owner.base + '/entry', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ path: relPath, type: type }),
     });
     var data = null; try { data = await r.json(); } catch (_) {}
     if (!r.ok) throw new Error((data && data.error) || ('HTTP ' + r.status));
     // Refresh the parent dir's cache so the new entry shows up.
-    var parentKey = parentPath || '';
-    try {
-      var rl = await fetch('/api/projects/' + encodeURIComponent(state.activeProjectId) +
-        '/sources/' + encodeURIComponent(st.srcId) + '/files?path=' + encodeURIComponent(parentKey));
-      var files = await rl.json();
-      st.dirCache[parentKey] = rl.ok ? files : [];
-    } catch (_) {}
-    // Make sure the parent is expanded so the new row is visible.
-    if (parentKey) st.expanded[parentKey] = true;
-    _treeRender(st);
+    if (!owner.current()) return;
+    await _treeRefreshDirs(st, [parentPath || '']);
+    if (!owner.current()) return;
     _showToast((type === 'dir' ? 'Created folder ' : 'Created file ') + relPath);
     // Auto-open new files for editing.
     if (type === 'file') {
@@ -2677,6 +2709,7 @@ var _explorerMonacoBaseline = '';
 // ── Multi-file tab state ───────────────────────────────────────────────────
 var _openFileTabs = [];        // [{srcId, filePath, modified}]
 var _activeFileTabKey = null;  // "filePath::srcId"
+var _editorFiles = { hub: null, explorer: null };
 
 function _fileTabKey(srcId, filePath) { return filePath + '::' + srcId; }
 
@@ -2803,6 +2836,7 @@ var _MONO_LANG = {
 
 async function openProjectFile(srcId, filePath) {
   if (!state.activeProjectId) return;
+  var file = _editorFiles.hub = { projectId: state.activeProjectId, srcId, filePath };
   // Track in multi-tab state
   _openFileTabEntry(srcId, filePath);
   var viewerEl = document.getElementById('proj-file-viewer');
@@ -2824,6 +2858,7 @@ async function openProjectFile(srcId, filePath) {
   try {
     var r = await fetch('/api/projects/' + state.activeProjectId + '/sources/' + srcId + '/file?path=' + encodeURIComponent(filePath));
     var data = await r.json();
+    if (_editorFiles.hub !== file || file.projectId !== state.activeProjectId || !viewerEl.isConnected) return;
     if (!r.ok) {
       viewerEl.innerHTML = '<div class="proj-hub-error">' + _projEsc(data.error) + '</div>';
       _projMonacoEditor = null;
@@ -2842,7 +2877,7 @@ async function openProjectFile(srcId, filePath) {
       if (data.type === 'text') {
         var canEdit = _activeProject() && _activeProject().allowFileEditing;
         headerBtns =
-          (canEdit ? '<button class="proj-icon-btn proj-save-btn" onclick="saveProjectFile()" title="Save file" disabled><i class="ti ti-device-floppy"></i> Save</button>' : '') +
+          (canEdit ? '<button class="proj-icon-btn proj-save-btn" onclick="saveProjectFile(\'hub\')" title="Save file" disabled><i class="ti ti-device-floppy"></i> Save</button>' : '') +
           (canEdit ? '<button class="proj-icon-btn" onclick="projUndoFile()" title="Undo"><i class="ti ti-arrow-back-up"></i></button>' : '') +
           (canEdit ? '<button class="proj-icon-btn" onclick="projRedoFile()" title="Redo"><i class="ti ti-arrow-forward-up"></i></button>' : '') +
           '<button class="proj-icon-btn" onclick="saveFileAsContext(\'' + _projEsc(srcId) + '\',\'' + _projEsc(filePath) + '\')" title="Save as context"><i class="ti ti-folder-plus"></i> Save to Project</button>' +
@@ -2938,6 +2973,7 @@ async function openProjectFile(srcId, filePath) {
 }
 
 function _mountProjectMonaco(content, lang) {
+  var file = _editorFiles.hub;
   var container = document.getElementById('proj-monaco-container');
   if (!container) return;
   _projMonacoBaseline = content;
@@ -2949,6 +2985,7 @@ function _mountProjectMonaco(content, lang) {
     if (model) {
       monaco.editor.setModelLanguage(model, lang);
       _projMonacoEditor.setValue(content);
+      file.editor = _projMonacoEditor;
     }
     return;
   }
@@ -2961,10 +2998,11 @@ function _mountProjectMonaco(content, lang) {
 
   require.config({ paths: { vs: '/vendor/monaco-editor/min/vs' } });
   require(['vs/editor/editor.main'], function() {
+    if (!container.isConnected || _editorFiles.hub !== file || state.activeProjectId !== file.projectId) return;
     _projMonacoLoaded = true;
     // Clear any fallback content
     container.innerHTML = '';
-    _projMonacoEditor = monaco.editor.create(container, {
+    file.editor = _projMonacoEditor = monaco.editor.create(container, {
       value: content,
       language: lang,
       theme: 'vs-dark',
@@ -2983,7 +3021,7 @@ function _mountProjectMonaco(content, lang) {
     });
     // Cmd+S (macOS) / Ctrl+S (Windows/Linux) saves the file from inside Monaco.
     _projMonacoEditor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, function() {
-      if (typeof saveProjectFile === 'function') saveProjectFile();
+      if (typeof saveProjectFile === 'function') saveProjectFile('hub');
     });
     _projMonacoEditor.onDidChangeModelContent(function() {
       _setProjectSaveDirty('hub', _projMonacoEditor.getValue() !== _projMonacoBaseline);
@@ -3024,16 +3062,16 @@ function projRedoFile() {
   if (ed) ed.trigger('keyboard', 'redo', null);
 }
 
-async function saveProjectFile() {
-  var srcId    = window._lastProjectFileSrcId;
-  var filePath = window._lastProjectFilePath;
-  if (!srcId || !filePath || !state.activeProjectId) return;
-  // Get content from whichever Monaco is active
-  var content = _explorerMonaco ? _explorerMonaco.getValue()
-              : _projMonacoEditor ? _projMonacoEditor.getValue()
-              : null;
-  if (content === null) { _showToast('Nothing to save', true); return; }
-  var scope = _explorerMonaco ? 'explorer' : 'hub';
+async function saveProjectFile(scope) {
+  scope = scope || (_explorerMonaco ? 'explorer' : 'hub');
+  var file = _editorFiles[scope];
+  var editor = scope === 'explorer' ? _explorerMonaco : _projMonacoEditor;
+  if (!file || !editor || file.editor !== editor || file.projectId !== state.activeProjectId) {
+    return _showToast('File changed. Reopen the file before saving.', true);
+  }
+  var srcId = file.srcId;
+  var filePath = file.filePath;
+  var content = editor.getValue();
   var baseline = scope === 'explorer' ? _explorerMonacoBaseline : _projMonacoBaseline;
   if (content === baseline) { _setProjectSaveDirty(scope, false); return; }
   try {
@@ -3042,10 +3080,11 @@ async function saveProjectFile() {
       body: JSON.stringify({ content })
     });
     if (!r.ok) throw new Error((await r.json()).error);
+    if (_editorFiles[scope] !== file || file.projectId !== state.activeProjectId || editor.getModel() === null) return;
     if (scope === 'explorer') _explorerMonacoBaseline = content;
     else _projMonacoBaseline = content;
     window._lastProjectFileContent = content;
-    _setProjectSaveDirty(scope, false);
+    _setProjectSaveDirty(scope, editor.getValue() !== content);
     _showToast('Saved \u2713 ' + filePath.split('/').pop());
   } catch(e) { _showToast('Save failed: ' + e.message, true); }
 }
@@ -3115,6 +3154,7 @@ async function explorerLoadTree(srcId /*, subPath ignored — tree always starts
 
 async function explorerOpenFile(srcId, filePath) {
   if (!state.activeProjectId) return;
+  var file = _editorFiles.explorer = { projectId: state.activeProjectId, srcId, filePath };
   var viewerEl = document.getElementById('proj-exp-viewer');
   if (!viewerEl) return;
   viewerEl.innerHTML = '<div class="proj-loading"><i class="ti ti-loader-2 spin"></i> Loading…</div>';
@@ -3122,6 +3162,7 @@ async function explorerOpenFile(srcId, filePath) {
   try {
     var r = await fetch('/api/projects/' + state.activeProjectId + '/sources/' + srcId + '/file?path=' + encodeURIComponent(filePath));
     var data = await r.json();
+    if (_editorFiles.explorer !== file || file.projectId !== state.activeProjectId || !viewerEl.isConnected) return;
     if (!r.ok) { viewerEl.innerHTML = '<div class="proj-hub-error">' + _projEsc(data.error) + '</div>'; return; }
     window._lastProjectFileContent = data.type === 'text' ? data.content : null;
     window._lastProjectFileSrcId = srcId;
@@ -3130,7 +3171,7 @@ async function explorerOpenFile(srcId, filePath) {
     var rawUrl = '/api/projects/' + state.activeProjectId + '/sources/' + encodeURIComponent(srcId) + '/raw?path=' + encodeURIComponent(filePath);
     var canEdit2 = _activeProject() && _activeProject().allowFileEditing;
     var headerBtns = data.type === 'text'
-      ? (canEdit2 ? '<button class="proj-icon-btn proj-save-btn" onclick="saveProjectFile()" title="Save file" disabled><i class="ti ti-device-floppy"></i> Save</button>' : '') +
+      ? (canEdit2 ? '<button class="proj-icon-btn proj-save-btn" onclick="saveProjectFile(\'explorer\')" title="Save file" disabled><i class="ti ti-device-floppy"></i> Save</button>' : '') +
         (canEdit2 ? '<button class="proj-icon-btn" onclick="projUndoFile()" title="Undo"><i class="ti ti-arrow-back-up"></i></button>' : '') +
         (canEdit2 ? '<button class="proj-icon-btn" onclick="projRedoFile()" title="Redo"><i class="ti ti-arrow-forward-up"></i></button>' : '') +
         '<button class="proj-icon-btn" onclick="saveFileAsContext(\'' + _projEsc(srcId) + '\',\'' + _projEsc(filePath) + '\')" title="Save as context"><i class="ti ti-folder-plus"></i> Save to Project</button>' +
@@ -3204,6 +3245,7 @@ async function explorerOpenFile(srcId, filePath) {
 }
 
 function _mountExplorerMonaco(content, lang) {
+  var file = _editorFiles.explorer;
   var container = document.getElementById('proj-exp-monaco');
   if (!container) return;
   _explorerMonacoBaseline = content;
@@ -3214,8 +3256,9 @@ function _mountExplorerMonaco(content, lang) {
   }
   require.config({ paths: { vs: '/vendor/monaco-editor/min/vs' } });
   require(['vs/editor/editor.main'], function() {
+    if (!container.isConnected || _editorFiles.explorer !== file || state.activeProjectId !== file.projectId) return;
     container.innerHTML = '';
-    _explorerMonaco = monaco.editor.create(container, {
+    file.editor = _explorerMonaco = monaco.editor.create(container, {
       value: content, language: lang,
       theme: 'vs-dark', readOnly: !(_activeProject() && _activeProject().allowFileEditing),
       fontSize: 13,
@@ -3228,7 +3271,7 @@ function _mountExplorerMonaco(content, lang) {
     });
     // Cmd+S (macOS) / Ctrl+S (Windows/Linux) saves the file from inside Monaco.
     _explorerMonaco.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, function() {
-      if (typeof saveProjectFile === 'function') saveProjectFile();
+      if (typeof saveProjectFile === 'function') saveProjectFile('explorer');
     });
     _explorerMonaco.onDidChangeModelContent(function() {
       _setProjectSaveDirty('explorer', _explorerMonaco.getValue() !== _explorerMonacoBaseline);
@@ -3237,18 +3280,20 @@ function _mountExplorerMonaco(content, lang) {
 }
 
 async function saveFileAsContext(srcId, filePath) {
-  if (!state.activeProjectId) return;
+  var projectId = state.activeProjectId;
+  if (!projectId) return;
   try {
-    var r = await fetch('/api/projects/' + state.activeProjectId + '/sources/' + srcId + '/file?path=' + encodeURIComponent(filePath));
+    var r = await fetch('/api/projects/' + projectId + '/sources/' + srcId + '/file?path=' + encodeURIComponent(filePath));
     var data = await r.json();
     if (!r.ok) throw new Error(data.error);
-    var r2 = await fetch('/api/projects/' + state.activeProjectId + '/contexts', {
+    var r2 = await fetch('/api/projects/' + projectId + '/contexts', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ type: 'file', name: filePath.split('/').pop(), content: data.content, srcId: srcId, path: filePath })
     });
     if (!r2.ok) throw new Error('Failed to save context');
-    await _refreshProject(state.activeProjectId);
+    await _refreshProject(projectId);
+    if (state.activeProjectId !== projectId) return;
     renderProjectContextBar();
     if (state.projectHubOpen) _renderProjectHubBody(_activeProject());
     _showToast('Saved as project context');
@@ -3618,6 +3663,7 @@ function openMoveConversationToProject() {
 
   var overlay = document.createElement('div');
   overlay.id = 'move-conv-proj-overlay';
+  overlay.moveConvId = conv.id;
   overlay.className = 'proj-picker-overlay';
   overlay.onclick = function(e) { if (e.target === overlay) overlay.remove(); };
 
@@ -3658,10 +3704,22 @@ function openMoveConversationToProject() {
 
 async function _linkConvToProject(projectId, overlay) {
   if (overlay) overlay.remove();
-  var conv = typeof getConv === 'function' && state.currentId ? getConv(state.currentId) : null;
-  if (!conv) return;
+  var conv = overlay && getConv(overlay.moveConvId);
+  if (!conv || conv.id !== state.currentId) return _showToast('Conversation changed. Move cancelled.', true);
 
   var oldProjectId = conv.projectId;
+  if (conv._streaming || (typeof _hasActiveConversationWork === 'function' && _hasActiveConversationWork())) {
+    return _showToast('Wait for this conversation to finish before moving it.', true);
+  }
+  if (oldProjectId !== projectId) {
+    delete conv._execution;
+    delete conv._fileEdits;
+    delete conv._workspace;
+    delete conv._discovery;
+    if (typeof hideFileEditsBar === 'function') hideFileEditsBar();
+    if (typeof _workspaceContext !== 'undefined') _workspaceContext = null;
+    if (typeof _convCwd !== 'undefined') delete _convCwd[conv.id];
+  }
   conv.projectId = projectId || undefined;
   if (!projectId) delete conv.projectId;
 
@@ -3685,9 +3743,11 @@ async function _linkConvToProject(projectId, overlay) {
 
 async function _createProjectAndMoveConv() {
   var overlay = document.getElementById('move-conv-proj-overlay');
-  if (overlay) overlay.remove();
-  window._pendingMoveConvId = state.currentId;
+  if (!overlay) return;
+  overlay.remove();
   openCreateProjectDialog();
+  var dialog = document.getElementById('proj-create-overlay');
+  if (dialog) dialog.moveConvId = overlay.moveConvId;
 }
 
 // Update the topbar "Move to Project" button visibility
@@ -3829,8 +3889,6 @@ var _runOpenLogId  = null; // which runId is showing logs
 // Terminal state
 var _termSessions  = [];  // [{ id, name, termId, projectId, ess }]
 var _termActiveId  = null; // id of active session
-var _termHistory   = [];
-var _termHistIdx   = -1;
 var _runBottomMode = 'terminal'; // 'terminal' | 'logs'
 
 function _termUidLocal() { return 'ts-' + Date.now() + '-' + Math.random().toString(36).slice(2,6); }
@@ -3857,22 +3915,28 @@ function _renderRunTabShell() {
 }
 
 async function _runTabLoad(proj) {
-  _runDetected = {};
-  _runStack = {};
+  var detected = _runDetected = {};
+  var stack = _runStack = {};
+  var root = document.getElementById('proj-run-root');
+  function current() {
+    return detected === _runDetected && state.activeProjectId === proj.id && root && root.isConnected;
+  }
   _runActiveList = [];
   _runOpenLogId = null;
   _runBottomMode = 'terminal';
   if (_runLogESrc) { try { _runLogESrc.close(); } catch(_) {} _runLogESrc = null; }
   // Keep sessions alive — just filter to this project's sessions
-  _termSessions = _termSessions.filter(function(s) { return s.projectId === proj.id; });
-  if (!_termActiveId || !_termSessions.find(function(s) { return s.id === _termActiveId; })) {
-    _termActiveId = _termSessions.length ? _termSessions[0].id : null;
+  var sessions = _termSessions.filter(function(s) { return s.projectId === proj.id; });
+  if (!sessions.some(function(s) { return s.id === _termActiveId; })) {
+    _termActiveId = sessions.length ? sessions[0].id : null;
   }
 
   // Fetch active runs
   try {
     var r = await fetch('/api/projects/' + proj.id + '/runs');
-    _runActiveList = await r.json();
+    var runs = await r.json();
+    if (!current()) return;
+    _runActiveList = runs;
   } catch(_) {}
 
   // Detect commands for each source in parallel
@@ -3881,12 +3945,13 @@ async function _runTabLoad(proj) {
       try {
         var r = await fetch('/api/projects/' + proj.id + '/sources/' + s.id + '/run-commands');
         var data = await r.json();
-        _runDetected[s.id] = Array.isArray(data) ? data : (data.commands || []);
-        _runStack[s.id] = Array.isArray(data) ? [] : (data.stack || []);
-      } catch(_) { _runDetected[s.id] = []; _runStack[s.id] = []; }
+        detected[s.id] = Array.isArray(data) ? data : (data.commands || []);
+        stack[s.id] = Array.isArray(data) ? [] : (data.stack || []);
+      } catch(error) { console.warn('Run command detection failed:', error); detected[s.id] = []; stack[s.id] = []; }
     }));
   }
 
+  if (!current()) return;
   _runRender(proj);
   // Start embedded terminal shell
   _runStartTerminal(proj);
@@ -3997,7 +4062,7 @@ async function _termNewSession(proj, name, initCmd) {
   proj = proj || _activeProject();
   if (!proj) return;
   var label = name || ('Terminal ' + (_termSessions.filter(function(s){ return s.projectId === proj.id; }).length + 1));
-  var sess = { id: _termUidLocal(), name: label, termId: null, projectId: proj.id, ess: null, localBuf: '' };
+  var sess = { id: _termUidLocal(), name: label, termId: null, projectId: proj.id, ess: null, localBuf: '', history: [], historyIndex: -1 };
   _termSessions.push(sess);
   _termActiveId = sess.id;
   // Render pane so the output div exists before we write to it
@@ -4010,6 +4075,10 @@ async function _termNewSession(proj, name, initCmd) {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
     var d = await r.json();
     sess.termId = d.termId;
+    if (!_termSessions.includes(sess)) {
+      await fetch('/api/projects/' + sess.projectId + '/terminal/' + sess.termId, { method: 'DELETE' });
+      return;
+    }
   } catch(e) {
     _termWriteToSession(sess, '<span style="color:#f87171">[Failed: ' + e.message + ']</span>\n');
     return;
@@ -4028,6 +4097,7 @@ async function _termNewSession(proj, name, initCmd) {
 }
 
 function _termSwitchSession(id) {
+  if (!_termSessions.some(s => s.id === id && s.projectId === state.activeProjectId)) return;
   var prev = _termSessions.find(function(s) { return s.id === _termActiveId; });
   if (prev && prev.ess) { try { prev.ess.close(); } catch(_) {} prev.ess = null; }
   _termActiveId = id;
@@ -4060,12 +4130,16 @@ async function _termCloseSession(id) {
   if (!sess) return;
   if (sess.ess) { try { sess.ess.close(); } catch(_) {} }
   var proj = _activeProject();
-  if (proj && sess.termId) {
-    try { await fetch('/api/projects/' + proj.id + '/terminal/' + sess.termId, { method: 'DELETE' }); } catch(_) {}
+  if (sess.termId) {
+    try { await fetch('/api/projects/' + sess.projectId + '/terminal/' + sess.termId, { method: 'DELETE' }); }
+    catch(error) { return _showToast('Terminal close failed: ' + error.message, true); }
+    sess.termId = null;
   }
   _termSessions = _termSessions.filter(function(s) { return s.id !== id; });
+  if (state.activeProjectId !== sess.projectId) return;
   if (_termActiveId === id) {
-    _termActiveId = _termSessions.length ? _termSessions[_termSessions.length-1].id : null;
+    var sessions = _termSessions.filter(s => s.projectId === sess.projectId);
+    _termActiveId = sessions.length ? sessions[sessions.length-1].id : null;
   }
   if (proj) {
     _runRenderBottom(proj);
@@ -4079,9 +4153,10 @@ async function _termCloseSession(id) {
 function _termDestroyAll() {
   _termSessions.forEach(function(sess) {
     if (sess.ess) { try { sess.ess.close(); } catch(_) {} }
-    var proj = _activeProject();
-    if (proj && sess.termId) {
-      fetch('/api/projects/' + proj.id + '/terminal/' + sess.termId, { method: 'DELETE' }).catch(function(){});
+    if (sess.termId) {
+      fetch('/api/projects/' + sess.projectId + '/terminal/' + sess.termId, { method: 'DELETE' })
+        .catch(function(error) { console.warn('Terminal close failed:', error); });
+      sess.termId = null;
     }
   });
   _termSessions = [];
@@ -4114,7 +4189,7 @@ function _termConnectSSE(sess) {
         text = text.replace(/^Last login:.*\n?/m, '');
         sess.localBuf += text;
         if (sess.localBuf.length > 200000) sess.localBuf = sess.localBuf.slice(-150000);
-        if (sess.id === _termActiveId) {
+        if (sess.id === _termActiveId && sess.projectId === state.activeProjectId) {
           var out = document.getElementById('proj-terminal-output');
           if (out) {
             var span = document.createElement('span');
@@ -4286,6 +4361,7 @@ async function startProjectRun(srcId) {
     var data = await r.json();
     if (!r.ok) throw new Error(data.error);
     _showToast('Started: ' + cmd.split(' ')[0]);
+    if (state.activeProjectId !== proj.id) return;
     // Refresh run list
     await _runRefresh();
     // Auto-open logs for the new run
@@ -4350,12 +4426,15 @@ async function _runRefresh() {
   if (!proj || state.projectHubTab !== 'run') return;
   try {
     var r = await fetch('/api/projects/' + proj.id + '/runs');
-    _runActiveList = await r.json();
-  } catch(_) {}
+    var runs = await r.json();
+    if (state.activeProjectId !== proj.id || state.projectHubTab !== 'run') return;
+    _runActiveList = runs;
+  } catch(error) { console.warn('Run refresh failed:', error); return; }
   _runRender(proj);
 }
 
 function _runLogOpen(runId, projectId, scroll) {
+  if (projectId !== state.activeProjectId) return;
   _runOpenLogId = runId;
   _runBottomMode = 'logs';
   if (_runLogESrc) { try { _runLogESrc.close(); } catch(_) {} _runLogESrc = null; }
@@ -4371,9 +4450,11 @@ function _runLogOpen(runId, projectId, scroll) {
 
   var _logRetry = 0;
   (function connectLog() {
+    if (state.activeProjectId !== projectId || _runOpenLogId !== runId || !body.isConnected) return;
     var es = new EventSource('/api/projects/' + projectId + '/runs/' + runId + '/logs');
     _runLogESrc = es;
     es.onmessage = function(e) {
+      if (_runLogESrc !== es || projectId !== state.activeProjectId) return;
       _logRetry = 0;
       var d = JSON.parse(e.data);
       if (d.line !== undefined) {
@@ -4394,6 +4475,7 @@ function _runLogOpen(runId, projectId, scroll) {
     };
     es.onerror = function() {
       try { es.close(); } catch(_) {}
+      if (_runLogESrc !== es) return;
       _runLogESrc = null;
       // Only reconnect if we're still showing this log and the body element still exists
       if (_runOpenLogId !== runId || !document.getElementById('proj-run-log-body')) return;
@@ -4529,26 +4611,26 @@ function _termAppend(raw) {
 
 function _termKeydown(e) {
   var sess = _termSessions.find(function(s) { return s.id === _termActiveId; });
-  if (!sess) return;
+  if (!sess || sess.projectId !== state.activeProjectId) return;
   if (e.key === 'Enter') {
     var inp = e.target;
     var cmd = inp.value;
     inp.value = '';
-    _termHistIdx = -1;
-    if (cmd.trim()) { _termHistory.unshift(cmd); if (_termHistory.length > 200) _termHistory.pop(); }
+    sess.historyIndex = -1;
+    if (cmd.trim()) { sess.history.unshift(cmd); if (sess.history.length > 200) sess.history.pop(); }
     _termWriteToSession(sess, '<span class="proj-terminal-echo">$ ' + _projEsc(cmd) + '</span>\n');
     if (cmd.trim() === 'clear' || cmd.trim() === 'cls') { _termClearSession(sess); return; }
     _termSendToSession(sess, sess.projectId, cmd + '\n');
   } else if (e.key === 'ArrowUp') {
     e.preventDefault();
-    if (_termHistory.length) {
-      _termHistIdx = Math.min(_termHistIdx + 1, _termHistory.length - 1);
-      e.target.value = _termHistory[_termHistIdx];
+    if (sess.history.length) {
+      sess.historyIndex = Math.min(sess.historyIndex + 1, sess.history.length - 1);
+      e.target.value = sess.history[sess.historyIndex];
     }
   } else if (e.key === 'ArrowDown') {
     e.preventDefault();
-    if (_termHistIdx > 0) { _termHistIdx--; e.target.value = _termHistory[_termHistIdx]; }
-    else { _termHistIdx = -1; e.target.value = ''; }
+    if (sess.historyIndex > 0) { sess.historyIndex--; e.target.value = sess.history[sess.historyIndex]; }
+    else { sess.historyIndex = -1; e.target.value = ''; }
   } else if (e.key === 'c' && e.ctrlKey) {
     e.preventDefault();
     _termSendToSession(sess, sess.projectId, '\x03');
@@ -4561,6 +4643,7 @@ function _termKeydown(e) {
 
 async function _termSendToSession(sess, projectId, data) {
   if (!sess || !sess.termId) return;
+  if (sess.projectId !== projectId) return _showToast('Terminal belongs to a different project.', true);
   try {
     await fetch('/api/projects/' + projectId + '/terminal/' + sess.termId + '/input', {
       method: 'POST',
@@ -4578,7 +4661,7 @@ function _termWriteToSession(sess, html) {
   sess.localBuf += tmp.textContent;
   if (sess.localBuf.length > 200000) sess.localBuf = sess.localBuf.slice(-150000);
   // Only paint to DOM if visible
-  if (sess.id === _termActiveId) {
+  if (sess.id === _termActiveId && sess.projectId === state.activeProjectId) {
     var out = document.getElementById('proj-terminal-output');
     if (out) {
       var span = document.createElement('span');
@@ -6382,6 +6465,7 @@ function _deleteProjectConversations(projectId) {
     .map(function(c) { return c.id; });
   if (!ids.length) return;
   ids.forEach(function(id) {
+    releaseConversationWork(getConv(id));
     if (typeof _destroyConvBrowserTabs === 'function') _destroyConvBrowserTabs(id);
     if (typeof purgeConvDom === 'function') purgeConvDom(id);
     fetch('/api/conversations/' + id, { method: 'DELETE' }).catch(function() {});
@@ -6389,9 +6473,14 @@ function _deleteProjectConversations(projectId) {
   state.conversations = state.conversations.filter(function(c) { return c.projectId !== projectId; });
   if (typeof saveConversations === 'function') saveConversations();
   if (ids.includes(state.currentId)) {
-    state.currentId = null;
     if (state.conversations.length && typeof loadConversation === 'function') loadConversation(state.conversations[0].id);
-    else if (typeof showEmpty === 'function') showEmpty();
+    else {
+      state.currentId = null;
+      clearAttachments();
+      document.getElementById('msg-input').value = '';
+      closeBrowserPane();
+      showEmpty();
+    }
   }
   if (typeof renderConvList === 'function') renderConvList();
 }
@@ -6574,6 +6663,7 @@ function pickNewProjColor(color) {
 }
 
 async function submitCreateProject() {
+  var overlay = document.getElementById('proj-create-overlay');
   var name = (document.getElementById('proj-new-name') || {}).value;
   if (!name || !name.trim()) { _showToast('Name is required', true); return; }
   var desc    = (document.getElementById('proj-new-desc') || {}).value || '';
@@ -6605,7 +6695,15 @@ async function submitCreateProject() {
       } catch(_) {}
     }
     state.projects.push(proj);
-    var overlay = document.getElementById('proj-create-overlay');
+    if (overlay && overlay.moveConvId) {
+      await _linkConvToProject(proj.id, overlay);
+      renderProjectSidebarList();
+      _renderAllProjectsPage();
+      if (getConv(overlay.moveConvId)?.projectId === proj.id && state.currentId === overlay.moveConvId) {
+        await setActiveProject(proj.id, { navigate: false });
+      }
+      return;
+    }
     if (overlay) overlay.remove();
     await setActiveProject(proj.id, { navigate: false });
     renderProjectSidebarList();
@@ -6631,23 +6729,6 @@ async function submitCreateProject() {
       } catch(_) {}
     }
 
-    // Handle pending conversation move (from _createProjectAndMoveConv)
-    if (window._pendingMoveConvId) {
-      var convId = window._pendingMoveConvId;
-      window._pendingMoveConvId = null;
-      var conv = typeof getConv === 'function' ? getConv(convId) : null;
-      if (conv) {
-        conv.projectId = proj.id;
-        if (typeof saveConversations === 'function') saveConversations();
-        if (typeof renderConvList === 'function') renderConvList();
-        fetch('/api/projects/' + proj.id + '/conversations', {
-          method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ convId: convId })
-        }).catch(function(){});
-        _showToast('Conversation moved to ' + proj.name);
-        _updateMoveToProjectBtn();
-      }
-    }
   } catch(e) { _showToast('Error: ' + e.message, true); }
 }
 

@@ -57,11 +57,11 @@ function _wfAddCreatedFileArtifact(widget, filePath, content, opts) {
   var startedAt = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
   var type = opts.type || _wfArtifactType(filePath);
   var title = opts.title || _wfFileName(filePath);
-  var artifact = { type: type, title: title, path: filePath };
+  var artifact = { type: type, title: title, path: filePath, convId: widget.dataset.convId };
   if (content != null && type !== 'pdf') artifact.content = content;
   var id = addArtifact(artifact);
   var container = _wfArtifactContainer(widget);
-  injectArtifactCard(id, container);
+  injectArtifactCard(id, container, artifact.convId);
   var endedAt = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
   dbg('write-file artifact: id=' + id + ' type=' + type + ' path=' + filePath + ' content=' + (content ? content.length : 0) + 'ch ms=' + (endedAt - startedAt).toFixed(1), 'info');
   return id;
@@ -72,8 +72,8 @@ function _wfAddCreatedFilesArtifact(widget, files) {
   var paths = files.map(function(f) { return f.path; }).filter(Boolean);
   if (!paths.length) return null;
   var title = paths.length === 1 ? _wfFileName(paths[0]) : paths.length + ' created files';
-  var id = addArtifact({ type: 'files', title: title, content: paths.join('\n') });
-  injectArtifactCard(id, _wfArtifactContainer(widget));
+  var id = addArtifact({ type: 'files', title: title, content: paths.join('\n'), convId: widget.dataset.convId });
+  injectArtifactCard(id, _wfArtifactContainer(widget), widget.dataset.convId);
   dbg('write-file artifact: id=' + id + ' type=files count=' + paths.length + ' paths=' + paths.join(', '), 'info');
   return id;
 }
@@ -129,25 +129,26 @@ function extractAndRenderWriteFile(messageEl, isHistoryLoad, convId) {
     var isPlan    = mode === 'file-plan' || code.classList.contains('language-file-plan');
 
     function addActiveAgentContext(body) {
-      if (typeof isAgentActive === 'function' && isAgentActive()) {
-        body.agentName = typeof getActiveAgentName === 'function' ? getActiveAgentName() : undefined;
-        body.permissions = typeof getActiveAgentPermissions === 'function' ? getActiveAgentPermissions() : undefined;
+      if (execution?.agent) {
+        body.agentName = execution.agent.name;
+        body.permissions = execution.agent.permissions;
       }
       return body;
     }
 
     function getWriteCwd() {
-      var cwd = _convCwd[wid];
-      if (!cwd && typeof _activeProject === 'function') {
-        var activeProj = _activeProject();
-        if (activeProj && activeProj.rootPath) cwd = activeProj.rootPath;
-      }
+      var cwd = _convCwd[wid] || execution?.cwd;
       if (!cwd && state.defaultSavePath) cwd = state.defaultSavePath;
       return cwd;
     }
 
     // Resolve relative paths against conversation CWD (write-file / append-file only)
     var wid = convId || state.currentId || '';
+    var owner = getConv(wid);
+    var execution = owner?._execution;
+    if (!isHistoryLoad && (!owner || (execution && execution.projectId !== (owner.projectId || null)))) {
+      throw new Error('Cannot write files: the originating conversation or project changed.');
+    }
     if (!isReplace && !isPatch && !isPlan && filePath && !filePath.startsWith('/') && !filePath.startsWith('~')) {
       var cwd = getWriteCwd();
       filePath = cwd ? cwd.replace(/\/$/, '') + '/' + filePath
@@ -295,7 +296,7 @@ function extractAndRenderWriteFile(messageEl, isHistoryLoad, convId) {
       promise = _wfFetchWithTimeout('/api/replace-string', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(addActiveAgentContext({ path: filePath, old_string: oldStr, new_string: newStr, cwd: _convCwd[wid] || undefined }))
+        body: JSON.stringify(addActiveAgentContext({ path: filePath, old_string: oldStr, new_string: newStr, cwd: getWriteCwd() || undefined }))
       }, 30000).then(function(r) { return r.json(); }).then(function(d) {
         if (!d.ok) throw new Error(d.error || 'replace failed');
         updateWriteFileStatus('wf-block done', 'replaced');
@@ -310,7 +311,7 @@ function extractAndRenderWriteFile(messageEl, isHistoryLoad, convId) {
       promise = _wfFetchWithTimeout('/api/apply-patch', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(addActiveAgentContext({ path: filePath, patch: content, cwd: _convCwd[wid] || undefined }))
+        body: JSON.stringify(addActiveAgentContext({ path: filePath, patch: content, cwd: getWriteCwd() || undefined }))
       }, 30000).then(function(r) { return r.json(); }).then(function(d) {
         if (!d.ok) throw new Error(d.error || 'patch failed');
         var n = d.results ? d.results.length : 0;
@@ -326,12 +327,12 @@ function extractAndRenderWriteFile(messageEl, isHistoryLoad, convId) {
 
     } else {
       var apiUrl = isAppend ? '/api/append-file' : '/api/write-file';
-      var writeBody = addActiveAgentContext({ path: filePath, content: content || '', cwd: _convCwd[wid] || undefined });
+      var writeBody = addActiveAgentContext({ path: filePath, content: content || '', cwd: getWriteCwd() || undefined });
       var useRawStreamWrite = !isAppend && (content || '').length > 256 * 1024;
       if (useRawStreamWrite) {
         var params = new URLSearchParams();
         params.set('path', filePath);
-        if (_convCwd[wid]) params.set('cwd', _convCwd[wid]);
+        if (writeBody.cwd) params.set('cwd', writeBody.cwd);
         if (writeBody.agentName) params.set('agentName', writeBody.agentName);
         dbg('write-file request: transport=raw-stream chars=' + (content || '').length + ' path=' + filePath + ' cwd=' + (_convCwd[wid] || ''), 'info');
         promise = _wfFetchWithTimeout('/api/write-file-stream?' + params.toString(), {

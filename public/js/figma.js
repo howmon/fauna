@@ -388,7 +388,7 @@ function getFigmaContext() {
 
 // ── Figma-exec block execution ────────────────────────────────────────────
 
-function extractAndRenderFigmaExec(html, messageEl, autoRun) {
+function extractAndRenderFigmaExec(html, messageEl, autoRun, convId) {
   // After markdown rendering, replace <code class="language-figma-exec"> blocks
   // with interactive execution widgets
   var container = messageEl.querySelector('.prose') || messageEl;
@@ -409,6 +409,7 @@ function extractAndRenderFigmaExec(html, messageEl, autoRun) {
       '<div class="figma-exec-code">' + escHtml(rawCode) + '</div>' +
       '<div class="figma-exec-result" id="' + execId + '" style="display:none"></div>';
     widget.dataset.code = rawCode;
+    widget.dataset.convId = convId || state.currentId;
     pre.parentNode.replaceChild(widget, pre);
     execIds.push(execId);
   });
@@ -447,6 +448,8 @@ async function runFigmaExec(execId, opts) {
     return;
   }
   var code   = widget.dataset.code;
+  var convId = widget.dataset.convId;
+  var execution = getConv(convId)?._execution;
   var runBtn = widget.querySelector('.figma-exec-run');
   if (runBtn) {
     runBtn.disabled = true;
@@ -467,18 +470,18 @@ async function runFigmaExec(execId, opts) {
       var resultText = d.result !== undefined ? JSON.stringify(d.result, null, 2) : 'Done';
       resultEl.innerHTML = '<i class="ti ti-check"></i> ' + resultText;
       // Auto-feed success back to AI so it can verify
-      _autoFeedFigmaResult(code, true, resultText);
+      _autoFeedFigmaResult(code, true, resultText, convId, execution);
     } else {
       resultEl.className = 'figma-exec-result err';
       var errText = d.error || 'Execution failed';
       resultEl.innerHTML = '<i class="ti ti-x"></i> ' + errText;
       // Auto-feed error back to AI so it can fix
-      _autoFeedFigmaResult(code, false, errText);
+      _autoFeedFigmaResult(code, false, errText, convId, execution);
     }
   } catch (e) {
     resultEl.className = 'figma-exec-result err';
     resultEl.innerHTML = '<i class="ti ti-x"></i> ' + e.message;
-    _autoFeedFigmaResult(code, false, e.message);
+    _autoFeedFigmaResult(code, false, e.message, convId, execution);
   } finally {
     delete resultEl.dataset.running;
     if (runBtn) {
@@ -488,9 +491,9 @@ async function runFigmaExec(execId, opts) {
   }
 }
 
-function _autoFeedFigmaResult(code, success, detail) {
-  var targetConv = typeof getConv === 'function' ? getConv(state.currentId) : null;
-  if (!targetConv) return;
+function _autoFeedFigmaResult(code, success, detail, convId, execution) {
+  var targetConv = getConv(convId);
+  if (!targetConv || targetConv._cancelled || targetConv._execution !== execution) return;
   // Cap auto-feed depth to prevent loops
   var depth = targetConv._autoFeedDepth || 0;
   if (depth >= 10) return;
@@ -500,8 +503,8 @@ function _autoFeedFigmaResult(code, success, detail) {
     ? '**Figma execution result:** ✓ Success\n```\n' + preview + '\n```\nVerify the result is correct. If more Figma operations are needed, continue. If done, summarize what was created.'
     : '**Figma execution result:** ✗ Error\n```\n' + preview + '\n```\nThe Figma operation failed. Diagnose the error and fix it.';
   setTimeout(function() {
-    if (typeof sendDirectMessage === 'function') {
-      sendDirectMessage(msg, { fromAutoFeed: true, isAutoFeed: true, targetConvId: state.currentId });
+    if (getConv(convId) === targetConv && targetConv._execution === execution && !targetConv._cancelled && typeof sendDirectMessage === 'function') {
+      sendDirectMessage(msg, { fromAutoFeed: true, isAutoFeed: true, targetConvId: convId });
     }
   }, 600);
 }

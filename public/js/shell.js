@@ -454,6 +454,7 @@ function updateMessageShellVerification(msgEl) {
     return;
   }
 
+  var visible = !widgets[0].dataset.convId || widgets[0].dataset.convId === state.currentId;
   var verificationWidgets = widgets.filter(function(widget) {
     var resultEl = widget.querySelector('.shell-exec-result');
     if (resultEl && resultEl.classList.contains('running')) return true;
@@ -465,7 +466,7 @@ function updateMessageShellVerification(msgEl) {
   if (!verificationWidgets.length) {
     if (banner) banner.remove();
     _updateShellNarrativeVisibility(msgEl, false);
-    if (typeof setBusy === 'function') setBusy(false);
+    if (visible && typeof setBusy === 'function') setBusy(false);
     return;
   }
 
@@ -490,7 +491,7 @@ function updateMessageShellVerification(msgEl) {
     banner.className = 'msg-shell-verification pending';
     banner.innerHTML = '<i class="ti ti-hourglass"></i><span>Shell commands pending verification. Ignore assistant claims below until command results appear.</span>';
     _updateShellNarrativeVisibility(msgEl, true);
-    if (typeof setBusy === 'function') setBusy(true);
+    if (visible && typeof setBusy === 'function') setBusy(true);
     return;
   }
 
@@ -498,7 +499,7 @@ function updateMessageShellVerification(msgEl) {
     banner.className = 'msg-shell-verification pending';
     banner.innerHTML = '<i class="ti ti-loader"></i><span>Shell verification in progress — ' + completed + ' of ' + verificationWidgets.length + ' command' + (verificationWidgets.length === 1 ? '' : 's') + ' produced results.</span>';
     _updateShellNarrativeVisibility(msgEl, true);
-    if (typeof setBusy === 'function') setBusy(true);
+    if (visible && typeof setBusy === 'function') setBusy(true);
     return;
   }
 
@@ -942,6 +943,10 @@ function extractAndRenderShellExec(html, messageEl, noAutoRun, convId) {
     widget.dataset.execId = execId;
     widget.dataset.shellKey = shellKey;
     widget.dataset.convId = convId || state.currentId || ''; // route auto-feed to correct conv
+    if (!noAutoRun && targetConv?._execution) {
+      var execution = targetConv._execution;
+      widget._execution = { agent: execution.agent, projectId: execution.projectId, cwd: execution.cwd };
+    }
     widget.dataset.autoRun = autoRun ? 'true' : 'false';
     // Subsequent auto-run blocks are kicked off by the prior block's completion
     // handler — mark them so we can find the next one in DOM order.
@@ -1066,8 +1071,10 @@ function hasPendingShellVerificationForCurrentConversation() {
   });
 }
 
-function stopActiveShellWorkForCurrentConversation() {
-  var activeWidgets = Array.from(document.querySelectorAll('.shell-exec-block')).filter(_shellWidgetBelongsToActiveConversation);
+function stopActiveShellWorkForCurrentConversation(convId) {
+  var activeWidgets = Array.from(document.querySelectorAll('.shell-exec-block')).filter(function(widget) {
+    return convId ? widget.dataset.convId === convId : _shellWidgetBelongsToActiveConversation(widget);
+  });
   var stopped = 0;
   activeWidgets.forEach(function(widget) {
     var execId = widget.dataset.execId;
@@ -1340,6 +1347,11 @@ async function runShellExec(execId, opts) {
   execId = widget.dataset.execId || execId;
   var code     = widget.dataset.code;
   var convId2  = widget.dataset.convId || state.currentId;
+  var owner = getConv(convId2);
+  if (!owner) return dbg('Shell conversation no longer exists', 'warn');
+  if (!widget._execution && convId2 !== state.currentId) return dbg('Missing background shell execution context', 'warn');
+  var execution = widget._execution || captureExecution(owner, []);
+  if (execution.projectId !== (owner.projectId || null)) return showToast('Project changed. Run the command again in the intended project.');
   var runBtn   = document.getElementById(execId + '-run');
   var feedBtn  = document.getElementById(execId + '-feed');
   var resultEl = document.getElementById(execId + '-result');
@@ -1356,10 +1368,10 @@ async function runShellExec(execId, opts) {
   dbg('▶ runShellExec: ' + code.slice(0,80), 'cmd');
 
   // ── Agent sandbox check ──────────────────────────────────────────────
-  if (typeof isAgentActive === 'function' && isAgentActive()) {
-    var perm = checkAgentPermission('shell');
+  if (execution.agent) {
+    var perm = checkAgentPermission('shell', execution.agent);
     if (!perm.allowed) {
-      showSandboxBlock(perm.reason);
+      showSandboxBlock(perm.reason, convId2);
       resultEl.style.display = 'block';
       resultEl.className = 'shell-exec-result';
       resultEl.innerHTML = '<span class="se-err"><i class="ti ti-shield-check"></i> ' + escHtml(perm.reason) + '</span>';
@@ -1400,24 +1412,16 @@ async function runShellExec(execId, opts) {
   try {
     // Route through sandbox endpoint when an agent is active
     var endpoint = '/api/shell-exec';
-    // Resolve working directory: prefer conversation CWD, then active project source root
-    var shellCwd = _convCwd[convId2] || '';
-    if (!shellCwd && state.activeProjectId) {
-      var activeProj = typeof _activeProject === 'function' ? _activeProject() : null;
-      if (activeProj && activeProj.sources) {
-        var firstLocal = activeProj.sources.find(function(s) { return s.type === 'local' && s.path; });
-        if (firstLocal) shellCwd = firstLocal.path;
-      }
-    }
+    var shellCwd = _convCwd[convId2] || execution.cwd;
     var bodyObj = { command: code, killId: killId, stream: true,
-      conversationId: convId2, projectId: (getConv(convId2) || {}).projectId || null };
+      conversationId: convId2, projectId: execution.projectId };
     // Bypass permissions if settings toggle is on, session-allow-all is active, or re-running after approval
     if (state.bypassCommandPermissions || state._sessionAllowAllCommands || opts._bypassPermissions) {
       bodyObj.bypassPermissions = true;
     }
     if (shellCwd) bodyObj.cwd = shellCwd;
-    if (typeof isAgentActive === 'function' && isAgentActive()) {
-      var sb = getSandboxedEndpoint('/api/shell-exec');
+    if (execution.agent) {
+      var sb = getSandboxedEndpoint('/api/shell-exec', execution.agent);
       endpoint = sb.url;
       Object.assign(bodyObj, sb.extra);
     }
@@ -1564,8 +1568,8 @@ async function runShellExec(execId, opts) {
     dbg('◀ shell exit=' + exitCode + ' stdout=' + (d.stdout||'').length + 'ch stderr=' + (d.stderr||'').length + 'ch', exitCode === 0 ? 'ok' : 'warn');
 
     // Auto-track CWD from successful shell commands (for chat-first repo detection)
-    if (exitCode === 0 && d.cwd && state.currentId) {
-      _convCwd[state.currentId] = d.cwd;
+    if (exitCode === 0 && d.cwd && getConv(convId2) === owner && (owner.projectId || null) === execution.projectId) {
+      _convCwd[convId2] = d.cwd;
     }
 
     resultEl.className = 'shell-exec-result';
@@ -1685,7 +1689,7 @@ async function runShellExec(execId, opts) {
       runBtn.innerHTML = '<i class="ti ti-player-play"></i> Run';
     }
   }
-  scrollBottom();
+  if (state.currentId === convId2) scrollBottom();
 }
 
 async function feedShellResultToAI(execId, opts) {

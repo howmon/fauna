@@ -68,6 +68,11 @@ async function generateBranchName(description, opts) {
 var _workspaceContext = null;
 
 async function discoverWorkspace(cwd) {
+  var owner = getConv(state.currentId);
+  if (!owner) return null;
+  var request = owner._discovery = {};
+  delete owner._workspace;
+  _workspaceContext = null;
   cwd = cwd || (_convCwd[state.currentId] || '');
   if (!cwd) {
     var picked = await _showRepoPicker('/discover');
@@ -82,8 +87,10 @@ async function discoverWorkspace(cwd) {
       body: JSON.stringify({ cwd: cwd, includeInterop: includeInterop })
     });
     var data = await res.json();
-    if (data.ok) {
-      _workspaceContext = data.context;
+    if (data.ok && owner._discovery === request && getConv(owner.id) === owner) {
+      owner._workspace = data.context;
+      if (state.currentId !== owner.id) return null;
+      _workspaceContext = owner._workspace;
       showToast('Workspace detected: ' + (data.context.name || data.context.type || cwd));
       return data.context;
     }
@@ -507,14 +514,15 @@ function handleSlashCommand(text) {
     var create = /--create/i.test(trimmed);
     var cwdM = trimmed.match(/--cwd\s+(\S+)/);
     if (desc) {
+      var branchOwner = getConv(state.currentId);
       generateBranchName(desc, { create: create, cwd: cwdM ? cwdM[1] : undefined }).then(function(name) {
         if (name) {
           // Insert the branch name into chat as a system message
-          var conv = getConv(state.currentId);
-          if (conv) {
+          var conv = branchOwner;
+          if (conv && getConv(conv.id) === conv) {
             conv.messages.push({ role: 'assistant', content: '**Branch name:** `' + name + '`' + (create ? ' ✓ created' : '\n\nUse `--create` to create it, or run:\n```bash\ngit checkout -b ' + name + '\n```') });
             saveConversations();
-            showMessages();
+            if (state.currentId === conv.id) showMessages();
           }
         }
       });
@@ -915,7 +923,7 @@ async function _showRepoPicker(commandLabel) {
         el.querySelectorAll('.repo-picker-item').forEach(function(btn) {
           btn.addEventListener('click', function() {
             var p = this.dataset.path;
-            _convCwd[state.currentId] = p;
+            _convCwd[conv.id] = p;
             el.innerHTML = '<div class="repo-picker-header"><i class="ti ti-check"></i> Using: <code>' + p.replace(home, '~') + '</code></div>';
             resolve(p);
           });
@@ -928,7 +936,7 @@ async function _showRepoPicker(commandLabel) {
             var v = pathInput.value.trim();
             if (!v) return;
             if (v.startsWith('~')) v = home + v.slice(1);
-            _convCwd[state.currentId] = v;
+            _convCwd[conv.id] = v;
             el.innerHTML = '<div class="repo-picker-header"><i class="ti ti-check"></i> Using: <code>' + v + '</code></div>';
             resolve(v);
           });
