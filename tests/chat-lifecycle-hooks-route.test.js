@@ -2882,6 +2882,65 @@ describe('POST /api/chat lifecycle hooks', () => {
     )).toBe(true);
   });
 
+  it('lets a silent fetch, merge and build plan reach its final artifact check and finish', async () => {
+    llm.supportsTools = true;
+    const shell = vi.spyOn(shellRunner, 'runShell').mockResolvedValue({
+      ok: true, exitCode: 0, stdout: 'ok', stderr: '', cwd: workspaceRoot,
+    });
+    const steps = [
+      ['Fetch branch', 'git fetch origin feature/ArchV2'],
+      ['Merge branch', 'git merge --no-edit origin/feature/ArchV2'],
+      ['Build app', 'SKIP_NOTARIZE=1 npm run build'],
+      ['Verify app', 'test -d dist/mac-arm64/Fauna.app && git status --short'],
+    ];
+    for (let i = 0; i <= steps.length; i++) {
+      const items = steps.map(([title], index) => ({
+        id: index + 1, title, ...(index ? { dependsOn: [index] } : {}),
+        status: index < i ? 'completed' : index === i ? 'in-progress' : 'not-started',
+      }));
+      llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_plan', { items }, `plan-${i}`));
+      if (i < steps.length) {
+        llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_substep', { stepId: i + 1, message: steps[i][0] }, `step-${i}`))
+          .mockResolvedValueOnce(mockToolCallStream('fauna_shell_exec', { command: steps[i][1] }, `command-${i}`));
+      }
+    }
+    llm.create.mockImplementation(() => mockStopStream('The app was built and checked.'));
+    const res = await app.invoke('POST', '/api/chat', { body: { taskCwd: workspaceRoot,
+      messages: [{ role: 'user', content: 'pull in the most recent from feature/ArchV2 branch and build .app' }],
+    } });
+    const events = parseSse(res.chunks);
+    expect(shell).toHaveBeenCalledTimes(4);
+    expect(events.findLast(e => e.type === 'plan_update').items.map(i => i.status)).toEqual(steps.map(() => 'completed'));
+    expect(events.filter(e => e.finish_reason === 'loop_stopped' || e.status === 'BLOCKED')).toEqual([]);
+    expect(events).toContainEqual(expect.objectContaining({ type: 'content', content: 'The app was built and checked.' }));
+  });
+
+  it('does not reuse a local build for a subsequent default build', async () => {
+    llm.supportsTools = true;
+    write(path.join(workspaceRoot, 'package.json'), JSON.stringify({ scripts: {
+      build: `node -e "require('fs').appendFileSync('builds.txt', (process.env.SKIP_NOTARIZE || 'default') + '\\\\n')"`,
+    } }));
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_shell_exec', { command: 'SKIP_NOTARIZE=1 npm run build' }, 'local'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_shell_exec', { command: 'npm run build' }, 'release'))
+      .mockImplementation(() => mockStopStream('Both build commands completed.'));
+    await app.invoke('POST', '/api/chat', { body: { taskCwd: workspaceRoot,
+      messages: [{ role: 'user', content: 'Run the local and default builds.' }],
+    } });
+    expect(fs.readFileSync(path.join(workspaceRoot, 'builds.txt'), 'utf8')).toBe(`1\n${process.env.SKIP_NOTARIZE || 'default'}\n`);
+  });
+
+  it('still stops silent plan bookkeeping without any actual task progress', async () => {
+    llm.supportsTools = true;
+    for (let i = 0; i < 8; i++) {
+      llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_substep', { stepId: 1, message: `Checking ${i}` }, `note-${i}`));
+    }
+    llm.create.mockImplementation(() => mockStopStream('Finished.'));
+    const res = await app.invoke('POST', '/api/chat', { body: {
+      messages: [{ role: 'user', content: 'Inspect the repository.' }],
+    } });
+    expect(parseSse(res.chunks)).toContainEqual(expect.objectContaining({ type: 'done', finish_reason: 'loop_stopped' }));
+  });
+
   it('removes tools from the final response after repeated narration trips the hard stop', async () => {
     llm.supportsTools = true;
     for (let index = 0; index < 5; index++) {

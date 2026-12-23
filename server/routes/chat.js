@@ -3138,14 +3138,9 @@ export function registerChatRoute(app, {
         for (const re of TEMPLATE_PHRASES) { if (re.test(s)) n++; }
         return n;
       };
-      // Silent-burst guard: count consecutive tool_calls iterations where the
-      // model emitted ZERO prose. The narration-repetition guard only fires
-      // when there IS narration to compare; a death-spiral that emits no text
-      // at all (claude-opus-4.6 firing 27 sequential read_file calls over
-      // 9 minutes with finishReason='tool_calls' on every round) slips past
-      // every other guard and the user sees a frozen pill until they abort.
-      // Repro: transcript fauna-TypeError-Undefined-Map-in-React-2026-06-16.
-      let silentBursts = 0;            // iterations in a row with empty assistantText + tool_calls
+      // A quiet build can span many rounds. Repeating a command with a new
+      // call ID or different timing output is not another milestone.
+      let silentBursts = 0;
       let silentBurstNudgeFired = false; // only inject the coaching nudge once per request
       let orchestratorNudgeCount = 0; // orchestrator emitted no [DELEGATE:] — re-prompt
       // Widget-claim verifier state. We track whether `fauna_emit_widget`
@@ -3447,6 +3442,7 @@ export function registerChatRoute(app, {
         return true;
       };
       const _isValidationShellCommand = (command) => command === 'npm run verify:deployment'
+        || /^SKIP_NOTARIZE=[01]\s+npm\s+run\s+build$/.test(String(command || '').trim())
         || /(?:^|&&)\s*(?:\.\/node_modules\/\.bin\/|npx\s+)?(?:(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:test|lint|typecheck|check|build)|node\s+--(?:test|check)|tsc|eslint|vitest|jest|pytest|python\d*\s+-m\s+(?:pytest|unittest)|php\s+artisan\s+test|cargo\s+test|go\s+test|mvn\s+test|gradle\s+test)\b/i.test(String(command || ''));
       const _isRuntimeVerificationTool = (toolName, args) => {
         if (toolName === 'fauna_browser') {
@@ -4209,6 +4205,7 @@ export function registerChatRoute(app, {
         } else if (finishReason === 'tool_calls' && pendingCalls.length > 0) {
           const calls = pendingCalls.filter(tc => tc && tc.function?.name);
           const newInspections = new Set();
+          let roundAdvanced = false;
           if (!calls.length) { send({ type: 'done', finish_reason: finishReason }); continueLoop = false; break; }
           // Include the streamed preamble in the assistant turn so the model can
           // see its own previous narration next iteration. Without this, the
@@ -4757,7 +4754,10 @@ export function registerChatRoute(app, {
                   || (toolName === 'fauna_browser' && passedBrowserVerification(browserVerification));
                 const observation = crypto.createHash('sha256').update(changed ? callKey : toolName);
                 if (!changed) observation.update(originalToolContent);
-                if (!requiresImplementation || changed) recovery.progress(observation.digest('hex'));
+                if (!requiresImplementation || changed) {
+                  const fresh = recovery.progress(observation.digest('hex'));
+                  if (changed && fresh) roundAdvanced = true;
+                }
               }
               // Entity-card artifacts for files created via the write tools —
               // the client-side ```write-file render path never runs for a
@@ -5145,17 +5145,9 @@ export function registerChatRoute(app, {
               content: pauseInstruction,
             });
           }
-          // Silent-burst tally: this iteration ended in tool_calls. If the
-          // model emitted no prose at all, count it. Reset the counter on
-          // any non-empty preamble so an occasional silent round doesn't
-          // accumulate. Threshold rationale: 4 = ~30s of silent reads at
-          // typical opus-4.6 cadence (enough to be a real spiral, not a
-          // legitimate multi-file scan); 7 = hard-stop ceiling.
-          if (preambleForCtx.length === 0) {
-            silentBursts++;
-          } else {
-            silentBursts = 0;
-          }
+          // Count only after all parallel results settle. Plans and substeps
+          // alone cannot reset the guard or satisfy verification.
+          silentBursts = preambleForCtx || roundAdvanced ? 0 : silentBursts + 1;
           const recoveryTool = !requiresUserActionThisTurn && !defect.incident && _writeIntentTurn && !mutatingToolUsed
             && (!requiresImplementation || managementToolUsed || (inspectionResults.size > 0 && !redirectedSearch))
             && !mutationRecoveryAttempted && llmSupports.tools
