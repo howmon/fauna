@@ -37,12 +37,14 @@ it.runIf(process.platform === 'darwin')('captures guest HTTP failures and login 
       document.body.appendChild(guest);
       await loaded;
       await guest.executeJavaScript("fetch('/missing?token=PRIVATE').then(r => r.text())");
+      await guest.executeJavaScript("Promise.all(Array.from({length: 20}, (_, i) => fetch('/ok/' + i).then(r => r.text())))");
       return guest.getWebContentsId();
     }, `http://127.0.0.1:${server.address().port}`);
     const result = await app.evaluate((_, id) => {
       const { network, win } = globalThis.fixture;
       return [network.read(win.webContents, id), network.read(null, id)];
     }, id);
+    expect(result[0].requests.map(entry => entry.status)).not.toContain(200);
     expect(result[0].requests).toEqual(expect.arrayContaining([
       expect.objectContaining({ status: 302, signIn: true }),
       expect.objectContaining({ status: 404, method: 'GET', url: expect.stringMatching(/\/missing$/) }),

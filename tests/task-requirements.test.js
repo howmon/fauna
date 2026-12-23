@@ -3,6 +3,16 @@ import { buildTaskRequirements, isImplementationIntent } from '../server/lib/tas
 import { profileRequest } from '../server/lib/request-profiler.js';
 
 describe('task requirements', () => {
+  it('keeps a page clarification attached to the preceding read-only HTTP report only', () => {
+    const user = content => ({ role: 'user', content });
+    const report = 'why do i see unable to load service charge. And when i force creation it goes into 404 not found';
+    const messages = [user('from invoice page i mean\n\n[Current date and time: Tuesday]')];
+    const stored = { messages: [user('delete the old file'), user(report)] };
+    expect(buildTaskRequirements(messages, stored)).toMatchObject({ readOnly: true, intent: report + '\nfrom invoice page i mean' });
+    expect(profileRequest({ messages, stored })).toMatchObject({ mode: 'read_only', taskKind: 'engineering' });
+    expect(profileRequest({ messages })).toMatchObject({ taskKind: 'conversation' });
+    expect(buildTaskRequirements([user(report), user('from invoice page delete it')]).intent).toBe('from invoice page delete it');
+  });
   it('restores only the matching page across a log investigation and a status question', () => {
     const user = content => ({ role: 'user', content });
     const original = user('Created an invoice of 150k but it shows 0 in the amount http://localhost:4000/invoice');

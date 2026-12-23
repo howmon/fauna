@@ -523,6 +523,36 @@ describe('POST /api/chat lifecycle hooks', () => {
     expect(fs.readFileSync(file, 'utf8')).toBe('original');
   });
 
+  it('investigates a clarified invoice 404 despite cancelled steps and an ordinary prose refusal', async () => {
+    vi.stubEnv('FAUNA_SMART_AGENT_V2', '1');
+    onTestFinished(() => vi.unstubAllEnvs());
+    llm.supportsTools = true;
+    write(path.join(workspaceRoot, 'invoice.php'), 'Unable to load service charge: /charges');
+    const items = [{ id: 1, title: 'Identify failure path', status: 'completed' },
+      { id: 2, title: 'Patch routes', status: 'cancelled' }, { id: 3, title: 'Verify flow', status: 'cancelled' }];
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_browser', { action: 'network' }, 'network'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_plan', { items, explanation: 'No filesystem tools.' }, 'cancel'))
+      .mockResolvedValueOnce(mockStopStream('I could not safely identify the exact endpoint. Continue with full code tools enabled.'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_grep', { query: 'Unable to load service charge', include: '*.php' }, 'find'))
+      .mockImplementation(() => mockStopStream('The source references /charges. The failing request is still unconfirmed.'));
+    const res = await app.invoke('POST', '/api/chat', {
+      body: { taskCwd: workspaceRoot, messages: [
+        { role: 'user', content: 'why do i see unable to load service charge. And when i force creation it goes into 404 not found' },
+        { role: 'user', content: 'from invoice page i mean' },
+      ] },
+      onEvent(event) {
+        if (event.type === 'client_tool_pending') void app.invoke('POST', '/api/client-tool-result', {
+          body: { callId: event.callId, result: { ok: true, requests: [{ status: 200, url: '/invoice' }] } },
+        });
+      },
+    });
+    expect(llm.create.mock.calls[3]?.[0].tool_choice?.function.name).toBe('fauna_grep');
+    expect(JSON.stringify(llm.create.mock.calls[4][0].messages)).toContain('Unable to load service charge: /charges');
+    expect(parseSse(res.chunks).filter(e => e.type === 'content').map(e => e.content)).toEqual([
+      'The source references /charges. The failing request is still unconfirmed.',
+    ]);
+  });
+
   it('pins a permitted network inspection after a text-only 404 approval and retains only statuses in activity', async () => {
     llm.supportsTools = true;
     llm.create.mockResolvedValueOnce(mockStopStream('Everything is verified.'))

@@ -522,7 +522,7 @@ export function buildToolActivityResult(toolName, args = {}, result) {
   }
   if (toolName === 'fauna_browser' && args.action === 'network' && parsed?.ok && Array.isArray(parsed.requests)) {
     const statuses = parsed.requests.map(entry => entry?.status).filter(Number.isInteger).slice(-15);
-    return { status: 'completed', summary: `Recent HTTP failures and redirects: ${parsed.requests.length}`,
+    return { status: 'completed', summary: `Recent network entries: ${parsed.requests.length}`,
       browserResult: { statuses, truncated: parsed.truncated === true } };
   }
   if (toolName === 'fauna_browser' && parsed && ['verify', 'snapshot', 'select', 'navigate'].includes(args.action)) {
@@ -1660,7 +1660,11 @@ export function registerChatRoute(app, {
       const pageIssue = !statusOnlyTurn && !isDelegation && reportedPageIssue(taskRequirements.intent);
       const routeReport = pageIssue?.symptom === '404' && !isImplementationIntent(taskRequirements.intent);
       const httpDiagnosis = (taskRequirements.readOnly || routeReport) && /\b404\b/.test(taskRequirements.intent)
-        && /\b(?:logs?|request|route|page|browser|http|url)\b/i.test(taskRequirements.intent);
+        && /\b(?:logs?|request|route|page|browser|http|url|unable to load)\b/i.test(taskRequirements.intent);
+      const investigateSource = httpDiagnosis && /\b(?:page|unable to load)\b/i.test(taskRequirements.intent)
+        && !/\b(?:only|without|no files?|don't|do not|avoid|skip)\b/i.test(taskRequirements.intent)
+        && verificationProjectRoot && (taskCwd || _projectRecord?.rootPath)
+        && !statusOnlyTurn && !isCLI && !noTools && !isProjectSearch;
       const inspectNetwork = httpDiagnosis && !/\b(?:logs? only|only (?:check |read )?(?:the )?(?:storage )?logs?|(?:do not|don't|no|without).{0,24}browser)\b/i.test(taskRequirements.intent);
       const reportedUrl = httpDiagnosis && taskRequirements.intent.match(/https?:\/\/[^\s?#]+/i)?.[0];
       const resumedWork = taskRequirements.state.continuation && previousRun?.taskContext?.goal === taskRequirements.state.goal
@@ -3172,6 +3176,7 @@ export function registerChatRoute(app, {
       let sourceRetryIssued = false;
       let pendingBrowserDiagnostic = null;
       let sourceInspected = false;
+      let projectSearchAttempted = false;
       let observed404 = false;
       let logAttempted = !!resumedWork?.logAttempted;
       let noOutputStreamRetries = 0;
@@ -3930,6 +3935,7 @@ export function registerChatRoute(app, {
         const networkOnly = pendingBrowserDiagnostic === 'network'
           || (inspectNetwork && params.tool_choice?.function?.name === 'fauna_browser');
         const sourceOnly = pendingBrowserDiagnostic === 'source';
+        const searchOnly = pendingBrowserDiagnostic === 'search';
         pendingBrowserDiagnostic = null;
         let diagnosticDispatched = false;
         const snapshotOnly = displayDefect && !taskActionSucceeded && recovery.count('DEFECT') > 0
@@ -4685,6 +4691,7 @@ export function registerChatRoute(app, {
                 persistBrowserVerification();
               }
               if (toolName === 'fauna_read_file' && !toolFailed && !postHooks.blocked) sourceInspected = true;
+              if (investigateSource && toolName === 'fauna_grep' && !postHooks.blocked) projectSearchAttempted = true;
               if (coverageFiles || runsCommand || toolName === 'fauna_browser' || toolName === 'fauna_read_file') {
                 let observed;
                 try { observed = JSON.parse(originalToolContent); }
@@ -4943,9 +4950,17 @@ export function registerChatRoute(app, {
               allMessages.push({ role: 'tool', tool_call_id: tc.id, content: 'Skipped: this retry allows only a snapshot of the current internal tab.' });
               continue;
             }
-            if ((networkOnly || sourceOnly) && diagnosticDispatched) {
+            if ((networkOnly || sourceOnly || searchOnly) && diagnosticDispatched) {
               allMessages.push({ role: 'tool', tool_call_id: tc.id, content: 'Skipped: only one diagnostic read is permitted for this retry.' });
               continue;
+            }
+            if (searchOnly) {
+              if (toolName !== 'fauna_grep') {
+                allMessages.push({ role: 'tool', tool_call_id: tc.id, content: 'Skipped: this retry permits only a project text search.' });
+                continue;
+              }
+              args.cwd = verificationProjectRoot;
+              args.includeIgnoredFiles = false;
             }
             if (sourceOnly) {
               const file = toolName === 'fauna_read_file' && typeof args.path === 'string'
@@ -4962,7 +4977,7 @@ export function registerChatRoute(app, {
               allMessages.push({ role: 'tool', tool_call_id: tc.id, content: 'Skipped: this diagnostic retry permits only internal network inspection.' });
               continue;
             }
-            if (networkOnly || sourceOnly) diagnosticDispatched = true;
+            if (networkOnly || sourceOnly || searchOnly) diagnosticDispatched = true;
             if (toolName === 'fauna_test_results' && !args.output) {
               args.command ||= 'npm test';
               args.cwd ||= verificationProjectRoot;
@@ -5397,6 +5412,13 @@ export function registerChatRoute(app, {
             && params.tools?.some(t => t.function?.name === 'fauna_browser') && !recovery.count('HTTP_REQUEST')) {
             forceToolChoice = 'fauna_browser';
             retry('HTTP_REQUEST', 'Inspect the current tab with fauna_browser action "network" before concluding. Do not navigate. If unavailable, state the limitation and request the failing URL.');
+          } else if (investigateSource && !isOrchestratorTurn && !sourceInspected && !projectSearchAttempted && !logAttempted
+            && !requiresUserActionThisTurn && !browserAccessBlocked && !toolsLockedForFinalResponse
+            && params.tools?.length && catalogPolicyAllows('fauna_grep')) {
+            addCatalogTools(['fauna_grep', 'fauna_read_file']);
+            pendingBrowserDiagnostic = 'search';
+            forceToolChoice = 'fauna_grep';
+            retry('HTTP_SOURCE', 'Search the current project for the reported error text or route with fauna_grep and an include pattern. Trace the caller and handler before answering. Do not edit or submit. Distinguish source evidence from a live 404.');
           } else if (httpDiagnosis && !observed404 && /\b(?:root cause (?:is|was)|caused by|404 (?:is|was) (?:because|due to)|fixed the 404)\b/i.test(visible)) {
             retry('HTTP_EVIDENCE', 'No matching HTTP 404 was observed. State what was checked, label hypotheses and request the missing request URL instead of claiming a cause or fix.');
           // If this was an implementation request, read/search/audit tools are

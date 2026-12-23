@@ -52,6 +52,16 @@ function displayTarget(report, prior) {
   return matches.size === 1 ? [...matches][0] : null;
 }
 
+const PAGE_CLARIFICATION = /^(?:(?:i mean|it happens)\s+)?(?:from|on|in)\s+(?:the\s+)?(?:[\w/-]+\s+){1,5}page(?:\s*,?\s*i mean)?[.!?]*$/i;
+
+export function contextualHttpReport(messages, stored) {
+  if (!Array.isArray(messages)) return null;
+  const latest = textOf(messages.findLast(message => message?.role === 'user'));
+  const report = PAGE_CLARIFICATION.test(latest) ? buildTaskRequirements(messages, stored).intent : latest;
+  return READ_ONLY_FOLLOWUP.test(report) && /\b404\b/.test(report)
+    && /\b(?:page|route|request|endpoint|unable to load)\b/i.test(report) ? report : null;
+}
+
 export function contextualDisplayDefect(messages, stored) {
   if (!Array.isArray(messages)) return false;
   const report = textOf(messages.findLast(message => message?.role === 'user'));
@@ -163,7 +173,9 @@ export function buildTaskRequirements(messages = [], stored = null, pendingTask 
   const bounded = !target && retained.length <= MAX_REQUESTS ? retained
     : activeBounded;
   const continuation = !!approval || retry || !latest || CONTINUATION.test(latest);
-  const refinement = TASK_REFINEMENT.test(latest);
+  const pageClarification = PAGE_CLARIFICATION.test(latest) && activeBounded.length === 2
+    && READ_ONLY_FOLLOWUP.test(activeBounded[0]) && /\b404\b/.test(activeBounded[0]);
+  const refinement = TASK_REFINEMENT.test(latest) || pageClarification;
   const current = approval && pendingTask?.intent ? pendingTask.intent
     : continuation || refinement ? activeBounded.join('\n') : latest;
   const intent = target && !/https?:\/\//i.test(current) && displayMismatch(current) ? `${current}\n${target}` : current;

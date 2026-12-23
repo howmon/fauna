@@ -1,4 +1,4 @@
-import { contextualDisplayDefect } from './task-requirements.js';
+import { contextualDisplayDefect, contextualHttpReport } from './task-requirements.js';
 
 const STATUS_RE = /^(?:status|progress|where (?:are we|did we get to)|what(?:'s| is) (?:running|left|the status))\??$/i;
 const CANCEL_RE = /^(?:cancel|stop|abort|never mind|nevermind)(?:\s+(?:it|that|the task))?[.!]?$/i;
@@ -49,10 +49,11 @@ function classifyTaskKind(text, previousTask, turnIntent) {
 }
 
 export function profileRequest({ messages = [], previousTask = null, noTools = false, stored = null } = {}) {
-  const text = latestUserText(messages);
+  const httpReport = contextualHttpReport(messages, stored);
+  const text = httpReport || latestUserText(messages);
   const displayDefect = !noTools && contextualDisplayDefect(messages, stored);
-  const turnIntent = displayDefect ? 'execute' : classifyTurnIntent(text, previousTask);
-  const taskKind = displayDefect ? 'engineering' : classifyTaskKind(text, previousTask, turnIntent);
+  const turnIntent = displayDefect ? 'execute' : httpReport ? 'answer' : classifyTurnIntent(text, previousTask);
+  const taskKind = displayDefect || httpReport ? 'engineering' : classifyTaskKind(text, previousTask, turnIntent);
   const mutating = turnIntent === 'execute';
   const freshness = LIVE_RE.test(text) ? 'live'
     : TODAY_RE.test(text) ? 'today'
