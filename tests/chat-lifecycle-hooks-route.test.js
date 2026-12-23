@@ -445,6 +445,84 @@ describe('POST /api/chat lifecycle hooks', () => {
     expect(runStore.get('blank').status).toBe('failed');
   });
 
+  it('checks network and project evidence before accepting a DOM blocker after an undefined evaluation', async () => {
+    llm.supportsTools = true;
+    const file = path.join(workspaceRoot, 'InvoiceController.php');
+    write(file, 'service_charge_id is required');
+    const blocked = 'BLOCKED: The form DOM is unavailable. I need the 422 payload.';
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_browser', { action: 'snapshot', selector: '#invoice_form' }, 'form'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_browser', { action: 'evaluate', js: 'document.title' }, 'eval'))
+      .mockResolvedValueOnce(mockStopStream(blocked))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_browser', { action: 'network' }, 'requests'))
+      .mockResolvedValueOnce(mockStopStream(blocked))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_read_file', { path: file }, 'source'))
+      .mockImplementation(() => mockStopStream('The request returned 422. The failing field is still unknown.'));
+    const results = [{ ok: true, matched: 1 }, { ok: true, result: '(undefined)' },
+      { ok: true, requests: [{ status: 422 }] }];
+    const res = await app.invoke('POST', '/api/chat', {
+      body: { taskCwd: workspaceRoot, messages: [{ role: 'user', content: 'here is the new error' }] },
+      onEvent(event) {
+        if (event.type === 'client_tool_pending') void app.invoke('POST', '/api/client-tool-result', {
+          body: { callId: event.callId, result: results.shift() },
+        });
+      },
+    });
+    const events = parseSse(res.chunks);
+    expect(events.some(e => e.browserResult?.statuses?.includes(422))).toBe(true);
+    expect(events.filter(e => e.type === 'content').map(e => e.content).join('')).toBe('The request returned 422. The failing field is still unknown.');
+    expect(llm.create.mock.calls[3][0].tool_choice.function.name).toBe('fauna_browser');
+    expect(llm.create.mock.calls[5][0].tool_choice.function.name).toBe('fauna_read_file');
+    expect(JSON.stringify(llm.create.mock.calls[6][0].messages)).toContain('service_charge_id is required');
+  });
+
+  it.each(['authentication_required', 'permission_denied', 'undefined'])('bounds browser fallback and respects %s', async code => {
+    llm.supportsTools = true;
+    const denied = code !== 'undefined';
+    const results = [{ ok: true, matched: 73 }, denied ? { ok: false, code, error: code } : { ok: true, result: '(undefined)' }];
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_browser', { action: 'snapshot' }, 'snap'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_browser', { action: 'evaluate', js: 'document.title' }, 'eval'))
+      .mockImplementation(() => mockStopStream('BLOCKED: Browser DOM is gone.'));
+    const res = await app.invoke('POST', '/api/chat', {
+      body: { taskCwd: workspaceRoot, messages: [{ role: 'user', content: 'here is the new error' }] },
+      onEvent(event) {
+        if (event.type !== 'client_tool_pending') return;
+        const result = results.shift();
+        void app.invoke('POST', '/api/client-tool-result', { body: { callId: event.callId, result } });
+      },
+    });
+    expect(llm.create).toHaveBeenCalledTimes(denied ? 3 : 5);
+    if (!denied) {
+      const events = parseSse(res.chunks);
+      expect(events.find(e => e.type === 'done').finish_reason).toBe('browser_diagnostics_incomplete');
+      expect(events.find(e => e.type === 'content').content).toContain('earlier snapshot found elements');
+    }
+  });
+
+  it('rejects a submit and a write even when the model ignores both diagnostic pins', async () => {
+    llm.supportsTools = true;
+    const file = path.join(workspaceRoot, 'unchanged.php');
+    write(file, 'original');
+    const blocked = 'BLOCKED: The browser form is inaccessible.';
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_browser', { action: 'evaluate', js: 'document.title' }, 'eval'))
+      .mockResolvedValueOnce(mockStopStream(blocked))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_browser', { action: 'click', selector: '#submit' }, 'submit'))
+      .mockResolvedValueOnce(mockStopStream(blocked))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_write_file', { path: file, content: 'changed' }, 'write'))
+      .mockImplementation(() => mockStopStream(blocked));
+    const res = await app.invoke('POST', '/api/chat', {
+      body: { taskCwd: workspaceRoot, messages: [{ role: 'user', content: 'here is the new error' }] },
+      onEvent(event) {
+        if (event.type === 'client_tool_pending') void app.invoke('POST', '/api/client-tool-result', {
+          body: { callId: event.callId, result: { ok: true, result: '(undefined)' } },
+        });
+      },
+    });
+    const events = parseSse(res.chunks);
+    expect(events.filter(e => e.type === 'client_tool_pending')).toHaveLength(1);
+    expect(events.find(e => e.type === 'done').finish_reason).toBe('browser_diagnostics_incomplete');
+    expect(fs.readFileSync(file, 'utf8')).toBe('original');
+  });
+
   it('pins a permitted network inspection after a text-only 404 approval and retains only statuses in activity', async () => {
     llm.supportsTools = true;
     llm.create.mockResolvedValueOnce(mockStopStream('Everything is verified.'))
@@ -2073,6 +2151,29 @@ describe('POST /api/chat lifecycle hooks', () => {
     steps: [{ action: 'click', selector: '#submit' },
       { action: 'assert', selector: '#outcome', property: 'text', expected: 'After' }],
   };
+
+  it('requests a plan update after a verified approval continuation rather than publishing an unfinished answer', async () => {
+    llm.supportsTools = true;
+    const item = { id: 1, title: 'Verify create and index flow', status: 'in-progress' };
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_plan', { items: [item] }, 'plan'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_browser', browserArgs, 'verify'))
+      .mockResolvedValueOnce(mockStopStream('Premature answer.'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_plan', { items: [{ ...item, status: 'completed' }] }, 'finish'))
+      .mockImplementation(() => mockStopStream('The browser check passed.'));
+    const res = await app.invoke('POST', '/api/chat', {
+      body: { taskCwd: workspaceRoot, messages: [
+        { role: 'user', content: 'Verify the invoice form in the browser.' },
+        { role: 'user', content: '[Fauna orchestration approval: session] Continue the unfinished task without an action limit for this session.' },
+      ] },
+      onEvent(event) {
+        if (event.type === 'client_tool_pending') void app.invoke('POST', '/api/client-tool-result', {
+          body: { callId: event.callId, result: browserEvidence },
+        });
+      },
+    });
+    expect(llm.create.mock.calls[3]?.[0].tool_choice).toMatchObject({ function: { name: 'fauna_plan' } });
+    expect(parseSse(res.chunks).filter(e => e.type === 'content').map(e => e.content)).toEqual(['The browser check passed.']);
+  });
 
   it.each([false, true])('accepts an exact invoice cell failure and replay without manufacturing a click (contextual: %s)', async contextual => {
     llm.supportsTools = true;

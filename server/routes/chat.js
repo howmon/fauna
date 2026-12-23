@@ -88,7 +88,7 @@ import { loadAgentManifest } from '../lib/agent-manifest.js';
 import { buildCatalog, routeSkill } from '../../lib/skill-catalog.js';
 import { scrubSecrets } from '../lib/redactor.js';
 import { profileRequest } from '../lib/request-profiler.js';
-import { resolveTaskScope, TaskScopeError } from '../lib/task-scope.js';
+import { pathWithinRoot, resolveTaskScope, TaskScopeError } from '../lib/task-scope.js';
 import { ToolCatalog } from '../lib/tool-catalog.js';
 import { searchToolCatalog } from '../lib/tool-search.js';
 import { PromptBudgetManager } from '../lib/prompt-budget-manager.js';
@@ -3165,6 +3165,13 @@ export function registerChatRoute(app, {
       let missingRg = false;
       let unsupportedRouteColumns = false;
       let networkAttempted = false;
+      let domObserved = false;
+      let inconclusiveBrowserRead = false;
+      let browserAccessBlocked = false;
+      let networkRetryIssued = false;
+      let sourceRetryIssued = false;
+      let pendingBrowserDiagnostic = null;
+      let sourceInspected = false;
       let observed404 = false;
       let logAttempted = !!resumedWork?.logAttempted;
       let noOutputStreamRetries = 0;
@@ -3920,7 +3927,11 @@ export function registerChatRoute(app, {
         }
         // Always consume the pin so it never leaks into a follow-up turn.
         forceToolChoice = null;
-        const networkOnly = inspectNetwork && params.tool_choice?.function?.name === 'fauna_browser';
+        const networkOnly = pendingBrowserDiagnostic === 'network'
+          || (inspectNetwork && params.tool_choice?.function?.name === 'fauna_browser');
+        const sourceOnly = pendingBrowserDiagnostic === 'source';
+        pendingBrowserDiagnostic = null;
+        let diagnosticDispatched = false;
         const snapshotOnly = displayDefect && !taskActionSucceeded && recovery.count('DEFECT') > 0
           && params.tool_choice?.function?.name === 'fauna_browser';
         if (networkOnly || snapshotOnly) {
@@ -4673,6 +4684,7 @@ export function registerChatRoute(app, {
                 }
                 persistBrowserVerification();
               }
+              if (toolName === 'fauna_read_file' && !toolFailed && !postHooks.blocked) sourceInspected = true;
               if (coverageFiles || runsCommand || toolName === 'fauna_browser' || toolName === 'fauna_read_file') {
                 let observed;
                 try { observed = JSON.parse(originalToolContent); }
@@ -4685,8 +4697,24 @@ export function registerChatRoute(app, {
                     toolContent += `\n[Host] Use ${search} next, scoped to the relevant project files. Do not retry recursive shell searches.`;
                   }
                 }
+                if (toolName === 'fauna_browser' && (!args.target || args.target === 'internal')) {
+                  if (['navigate', 'switch_tab', 'close_tab', 'open_tab'].includes(args.action)) {
+                    domObserved = false;
+                    inconclusiveBrowserRead = false;
+                  }
+                  browserAccessBlocked ||= postHooks.blocked || ['authentication_required', 'permission_denied'].includes(observed?.code)
+                    || /permission (?:denied|is disabled)|not authorized|sign.in required/i.test(observed?.error || '');
+                  if (args.action === 'network') networkAttempted = true;
+                  if (args.action === 'verify' && passedBrowserVerification(browserVerification)) inconclusiveBrowserRead = false;
+                  if (!toolFailed && !postHooks.blocked && args.action === 'snapshot' && observed?.matched > 0) domObserved = true;
+                  if (['evaluate', 'eval', 'extract', 'snapshot'].includes(args.action)) {
+                    const missingReturn = ['evaluate', 'eval'].includes(args.action)
+                      && /^(?:undefined|\(undefined\))$/.test(String(observed?.result));
+                    inconclusiveBrowserRead = toolFailed || missingReturn || /^ERROR:/.test(observed?.result || '');
+                    if (missingReturn) toolContent += '\n[Host] No value returned. This does not establish DOM loss. Use snapshot or extract; evaluation requires an explicit return. Do not repeat side effects.';
+                  }
+                }
                 if (httpDiagnosis && toolName === 'fauna_browser' && args.action === 'network') {
-                  networkAttempted = true;
                   if (!toolFailed && Array.isArray(observed?.requests)) {
                     observed404 ||= observed.requests.some(entry => entry?.status === 404 && (reportedUrl
                       ? entry.url === reportedUrl
@@ -4915,10 +4943,26 @@ export function registerChatRoute(app, {
               allMessages.push({ role: 'tool', tool_call_id: tc.id, content: 'Skipped: this retry allows only a snapshot of the current internal tab.' });
               continue;
             }
-            if (networkOnly && (toolName !== 'fauna_browser' || args.action !== 'network' || (args.target && args.target !== 'internal'))) {
+            if ((networkOnly || sourceOnly) && diagnosticDispatched) {
+              allMessages.push({ role: 'tool', tool_call_id: tc.id, content: 'Skipped: only one diagnostic read is permitted for this retry.' });
+              continue;
+            }
+            if (sourceOnly) {
+              const file = toolName === 'fauna_read_file' && typeof args.path === 'string'
+                && path.resolve(verificationProjectRoot, args.path);
+              if (!file || !pathWithinRoot(file, verificationProjectRoot) || !fs.existsSync(file)
+                || !pathWithinRoot(fs.realpathSync(file), fs.realpathSync(verificationProjectRoot))) {
+                allMessages.push({ role: 'tool', tool_call_id: tc.id, content: 'Skipped: this retry requires an existing file within the current project.' });
+                continue;
+              }
+              args.path = file;
+              args.maxBytes = Math.min(16000, Math.max(1, Number(args.maxBytes) || 16000));
+            }
+            if (networkOnly && (toolName !== 'fauna_browser' || args.action !== 'network' || args.url || args.tabId || (args.target && args.target !== 'internal'))) {
               allMessages.push({ role: 'tool', tool_call_id: tc.id, content: 'Skipped: this diagnostic retry permits only internal network inspection.' });
               continue;
             }
+            if (networkOnly || sourceOnly) diagnosticDispatched = true;
             if (toolName === 'fauna_test_results' && !args.output) {
               args.command ||= 'npm test';
               args.cwd ||= verificationProjectRoot;
@@ -5238,7 +5282,11 @@ export function registerChatRoute(app, {
           const needsAction = promisedAt === toolCallCount || (taskRequirements.state.retry && !toolCallCount)
             || endsWithForwardPromise(assistantText);
           const failedValidation = failedValidations.values().next().value;
-          const pendingPlanItems = taskPlan && (autonomousMode || mutatingToolUsed || resumedWork
+          const browserBlocker = inconclusiveBrowserRead && !browserAccessBlocked && !requiresUserActionThisTurn
+            && !statusOnlyTurn && !isOrchestratorTurn && !isProjectSearch && !isCLI && !toolsLockedForFinalResponse
+            && params.tools?.length && /^BLOCKED\s*:/im.test(visible)
+            && /\b(?:DOM|browser|form|evaluate|payload|network|4\d\d|5\d\d)\b/i.test(visible);
+          const pendingPlanItems = taskPlan && (approval || autonomousMode || mutatingToolUsed || resumedWork
             || taskPlan.items.some(item => item.dependsOn?.length))
             ? taskPlan.items.filter(item => !['completed', 'cancelled'].includes(item.status)) : [];
           const needsValidation = codeMutationUsed || resumedWork?.changed || failedValidation;
@@ -5313,6 +5361,32 @@ export function registerChatRoute(app, {
               send({ type: 'done', finish_reason: 'resume_incomplete' });
               continueLoop = false;
             }
+          } else if (browserBlocker && !networkAttempted && !networkRetryIssued
+            && catalogPolicyAllows('fauna_browser')
+            && !/\b(?:no|without|avoid|skip|do not|don't)\b.{0,32}\bnetwork\b/i.test(taskRequirements.intent)) {
+            networkRetryIssued = true;
+            pendingBrowserDiagnostic = 'network';
+            addCatalogTools(['fauna_browser']);
+            forceToolChoice = 'fauna_browser';
+            retry('BROWSER_NETWORK', (domObserved ? 'A prior snapshot found elements. ' : '') +
+              'An inconclusive read does not establish DOM loss. Inspect the current internal tab with action "network" only. Do not navigate or submit. Status metadata cannot establish the failing field.');
+          } else if (browserBlocker && !sourceRetryIssued && !sourceInspected && !logAttempted
+            && verificationProjectRoot && (taskCwd || _projectRecord?.rootPath) && catalogPolicyAllows('fauna_read_file')
+            && !/\b(?:browser only|only (?:use )?(?:the )?browser|no files?|do not read|don't read)\b/i.test(taskRequirements.intent)) {
+            sourceRetryIssued = true;
+            pendingBrowserDiagnostic = 'source';
+            addCatalogTools(['fauna_read_file']);
+            forceToolChoice = 'fauna_read_file';
+            retry('BROWSER_SOURCE', 'Read a bounded relevant project source or log excerpt for the failing request. Do not edit or resubmit. Distinguish observed failures from unknowns and request only missing evidence.');
+          } else if (browserBlocker && (networkRetryIssued || sourceRetryIssued)) {
+            const error = (domObserved ? 'An earlier snapshot found elements, but the later read was inconclusive. ' : 'The browser read was inconclusive. ')
+              + (networkAttempted ? 'Network inspection was attempted. ' : '')
+              + (sourceInspected ? 'A project file was read. ' : '')
+              + 'The failure remains unverified. Share the failing request path and redacted error message if available.';
+            sendContent('BLOCKED: ' + error);
+            send({ type: 'task_result', status: 'BLOCKED', content: error });
+            send({ type: 'done', finish_reason: 'browser_diagnostics_incomplete' });
+            continueLoop = false;
           } else if (httpDiagnosis && !logAttempted && /\blogs?\b/i.test(taskRequirements.intent)
             && !isOrchestratorTurn && !noTools && !isCLI && !isProjectSearch && catalogPolicyAllows('fauna_read_file')
             && !recovery.count('HTTP_LOG')) {
@@ -5392,6 +5466,11 @@ export function registerChatRoute(app, {
           } else if (completionRequested && (planRejection || pendingPlanItems.length)) {
             const items = taskPlan?.items || [];
             if (recovery.count('PLAN') < 2) {
+              if (approval && !planRejection && pendingPlanItems.length && passedBrowserVerification(browserVerification)
+                && !failedValidation && catalogPolicyAllows('fauna_plan')) {
+                addCatalogTools(['fauna_plan']);
+                forceToolChoice = 'fauna_plan';
+              }
               retry('PLAN', 'The current checklist still has unresolved items. Verify and update; do not cancel required work.',
                 { pending: pendingPlanItems.map(item => [item.id, item.title || item.step]), ...planFrontier(items),
                   rejected: planRejection || undefined });
