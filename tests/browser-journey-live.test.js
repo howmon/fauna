@@ -6,6 +6,54 @@ import vm from 'node:vm';
 import { pathToFileURL } from 'node:url';
 import { chromium, _electron } from 'playwright-core';
 import { passedBrowserVerification } from '../lib/browser-verification.js';
+import { createServer } from 'node:http';
+
+it.runIf(process.platform === 'darwin')('captures guest HTTP failures and login redirects without URL secrets or cross-window access', async () => {
+  const server = createServer((req, res) => {
+    if (req.url === '/invoice') res.writeHead(302, { Location: '/login?token=PRIVATE' });
+    else if (req.url.startsWith('/missing')) res.writeHead(404);
+    else res.writeHead(200, { 'Content-Type': 'text/html' });
+    res.end('<body>test</body>');
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  let app;
+  try {
+    app = await _electron.launch({ args: [path.resolve('tests/fixtures/conversation-viewport-electron.cjs')] });
+    await app.firstWindow();
+    const created = app.waitForEvent('window');
+    await app.evaluate(async ({ BrowserWindow }, modulePath) => {
+      const load = process.getBuiltinModule('module').createRequire(modulePath);
+      const network = load(modulePath).createBrowserNetwork();
+      const win = new BrowserWindow({ show: false, webPreferences: { webviewTag: true } });
+      win.webContents.on('did-attach-webview', (_, wc) => network.attach(win.webContents, wc));
+      globalThis.fixture = { network, win };
+      await win.loadURL('about:blank');
+    }, path.resolve('lib/browser-network.js'));
+    const page = await created;
+    const id = await page.evaluate(async origin => {
+      const guest = document.createElement('webview');
+      const loaded = new Promise(resolve => guest.addEventListener('did-finish-load', resolve, { once: true }));
+      guest.src = origin + '/invoice';
+      document.body.appendChild(guest);
+      await loaded;
+      await guest.executeJavaScript("fetch('/missing?token=PRIVATE').then(r => r.text())");
+      return guest.getWebContentsId();
+    }, `http://127.0.0.1:${server.address().port}`);
+    const result = await app.evaluate((_, id) => {
+      const { network, win } = globalThis.fixture;
+      return [network.read(win.webContents, id), network.read(null, id)];
+    }, id);
+    expect(result[0].requests).toEqual(expect.arrayContaining([
+      expect.objectContaining({ status: 302, signIn: true }),
+      expect.objectContaining({ status: 404, method: 'GET', url: expect.stringMatching(/\/missing$/) }),
+    ]));
+    expect(JSON.stringify(result)).not.toContain('PRIVATE');
+    expect(result[1].ok).toBe(false);
+  } finally {
+    await app?.close();
+    server.close();
+  }
+}, 20000);
 
 it.runIf(process.platform === 'darwin')('waits for an attached Electron guest and a delayed invoice control', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'fauna-electron-dom-'));

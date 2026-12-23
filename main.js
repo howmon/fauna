@@ -17,6 +17,7 @@ import { createSelfUpdater } from './lib/self-updater.js';
 import { installV8SafetyFlags, V8_SAFETY_MODE } from './lib/v8-runtime-guard.js';
 import { nativeHttpsFetch } from './server/copilot/native-https-fetch.js';
 import { classifyWindowNavigation, loadWindowWhenReady } from './lib/window-startup.js';
+import { createBrowserNetwork } from './lib/browser-network.js';
 
 process.noDeprecation = true;
 // Raise the libuv thread pool before first use. The default of 4 threads is
@@ -33,6 +34,8 @@ if (v8SafetyEnabled) {
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT      = 3737;
+const browserNetwork = createBrowserNetwork();
+ipcMain.handle('fauna:browser-network', (event, id) => browserNetwork.read(event.sender, id));
 const IS_WIN    = process.platform === 'win32';
 const IS_MAC    = process.platform === 'darwin';
 const FAUNAMCP_REPO_URL = 'https://github.com/howmon/faunaMCP';
@@ -422,6 +425,7 @@ async function createWindow({ convId, projectId, bounds, blank, restored } = {})
   // navigation since emulation is cleared when the renderer/frame is replaced.
   win.webContents.on('did-attach-webview', (_e, wc) => {
     if (!wc) return;
+    browserNetwork.attach(win.webContents, wc);
     applyBrowserColorScheme(wc);
     wc.on('did-finish-load', () => applyBrowserColorScheme(wc));
     // Intercept popup windows opened by pages inside the in-app browser

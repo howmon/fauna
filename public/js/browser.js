@@ -1354,6 +1354,16 @@ async function executeBrowserAction(action, convId) {
 
   // Background turns own hidden tabs; never retarget them to the visible chat.
   var wv = getActiveWebview(convId);
+  if (action.action === 'network') {
+    if (!wv || !window.faunaApp?.browserNetwork) {
+      return { ok: false, code: 'target_unavailable', error: 'No attached in-app browser tab for this conversation.' };
+    }
+    await _waitForDomReady(wv);
+    if (getActiveWebview(convId) !== wv) throw new Error('Browser target changed during network inspection');
+    var network = await window.faunaApp.browserNetwork(wv.getWebContentsId());
+    if (getActiveWebview(convId) !== wv) throw new Error('Browser target changed during network inspection');
+    return { ...network, tabId: wv.id };
+  }
 
   if (wv && action.ref && ['click', 'type', 'select', 'hover'].includes(action.action)) {
     var resolved = await _inspectBrowserDom(wv, { ref: action.ref });

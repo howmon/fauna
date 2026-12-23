@@ -354,6 +354,7 @@ describe('POST /api/chat lifecycle hooks', () => {
       messages: [{ role: 'user', content: response + '\n\n[Remaining todos from the active plan:\n1. Verify the tenant upload\nContinue working through these unless the user asks for something different.]\n\n[Current date and time: Monday]' }] } });
     const events = parseSse(resumed.chunks);
     expect(events.some(event => event.type === 'tool_activity_result' && event.callId === 'real-read')).toBe(true);
+    expect(llm.create.mock.calls[1][0].tool_choice).toMatchObject({ function: { name: 'fauna_read_file' } });
     expect(runStore.get('resume-upload').taskContext).toMatchObject({ continuation: true, goal, requirements: [goal] });
     expect(JSON.stringify(llm.create.mock.calls[0][0].messages)).toContain(item.title);
     expect(events.filter(event => event.type === 'content').map(event => event.content).join('')).toBe('The log confirms the document was stored.');
@@ -370,6 +371,75 @@ describe('POST /api/chat lifecycle hooks', () => {
     expect(llm.create).toHaveBeenCalledTimes(2);
     expect(parseSse(res.chunks)).toContainEqual(expect.objectContaining({ type: 'task_result', status: 'BLOCKED' }));
     expect(runStore.get('blank').status).toBe('failed');
+  });
+
+  it('pins a permitted network inspection after a text-only 404 approval and retains only statuses in activity', async () => {
+    llm.supportsTools = true;
+    llm.create.mockResolvedValueOnce(mockStopStream('Everything is verified.'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_browser', { action: 'network' }, 'network'))
+      .mockImplementation(() => mockStopStream('GET /invoice returned 404. The cause is not established.'));
+    const res = await app.invoke('POST', '/api/chat', {
+      body: { taskCwd: workspaceRoot, messages: [
+        { role: 'user', content: 'check the storage log and see why i got the 404 i have now' },
+        { role: 'user', content: '[Fauna orchestration approval: session] Continue the unfinished task without an action limit for this session.' },
+      ] },
+      onEvent(event) {
+        if (event.type === 'client_tool_pending') void app.invoke('POST', '/api/client-tool-result', {
+          body: { callId: event.callId, result: { ok: true, requests: [{ status: 404, url: '/invoice?PRIVATE' }] } },
+        });
+      },
+    });
+    expect(llm.create.mock.calls[1][0].tool_choice).toMatchObject({ function: { name: 'fauna_browser' } });
+    expect(llm.create.mock.calls[1][0].tools.find(tool => tool.function.name === 'fauna_browser')
+      .function.parameters.properties.action.enum).toEqual(['network']);
+    const events = parseSse(res.chunks);
+    expect(events.find(e => e.type === 'tool_activity_result')).toMatchObject({ browserResult: { statuses: [404] } });
+    expect(JSON.stringify(events)).not.toMatch(/PRIVATE|Everything is verified/);
+  });
+
+  it('does not infer an invoice 404 from a login redirect or missing favicon after reading the storage log', async () => {
+    vi.stubEnv('FAUNA_SMART_AGENT_V2', '1');
+    onTestFinished(() => vi.unstubAllEnvs());
+    llm.supportsTools = true;
+    const file = path.join(workspaceRoot, 'storage/logs/laravel.log');
+    write(file, 'GET /invoice HTTP/1.1 302\nGET /login HTTP/1.1 200');
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_read_file', { path: file }, 'log'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_browser', { action: 'network' }, 'recent'))
+      .mockResolvedValueOnce(mockStopStream('The 404 was caused by the login route.'))
+      .mockImplementation(() => mockStopStream('Only a redirect was observed. Please provide the failing URL.'));
+    const res = await app.invoke('POST', '/api/chat', { body: { taskCwd: workspaceRoot,
+      messages: [{ role: 'user', content: 'Check the storage log and see why I got the 404.' }] },
+      onEvent(event) {
+        if (event.type === 'client_tool_pending') void app.invoke('POST', '/api/client-tool-result', {
+          body: { callId: event.callId, result: { ok: true, requests: [
+            { status: 302, signIn: true }, { status: 404, type: 'image', url: 'http://localhost/favicon.ico' },
+          ] } },
+        });
+      },
+    });
+    expect(llm.create.mock.calls[1][0].tool_choice).toMatchObject({ function: { name: 'fauna_browser' } });
+    const text = parseSse(res.chunks).filter(event => event.type === 'content').map(event => event.content).join('');
+    expect(text).not.toContain('caused by');
+    expect(text).toContain('Only a redirect');
+  });
+
+  it.each([
+    ['rg 404 app.log | tail', 'rg missing app.log', 'zsh:1: command not found: rg', 'fauna_grep'],
+    ['php artisan route:list --columns=uri', 'php artisan route:list --columns=name', 'The "--columns" option does not exist.', null],
+  ])('does not repeat an unsupported command even when a pipeline masks the failure: %s', async (first, second, stderr, fallback) => {
+    llm.supportsTools = true;
+    const execute = vi.spyOn(shellRunner, 'runShell').mockResolvedValue({
+      ok: true, exitCode: 0, stdout: '', stderr, cwd: workspaceRoot,
+    });
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_shell_exec', { command: first }, 'missing'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_shell_exec', { command: second }, 'retry'))
+      .mockImplementation(() => mockStopStream('BLOCKED: unsupported command.'));
+    const res = await app.invoke('POST', '/api/chat', { body: { taskCwd: workspaceRoot,
+      messages: [{ role: 'user', content: 'Search app.log for missing requests.' }],
+    } });
+    expect(execute).toHaveBeenCalledTimes(1);
+    if (fallback) expect(llm.create.mock.calls[1][0].tool_choice).toMatchObject({ function: { name: fallback } });
+    expect(parseSse(res.chunks).find(e => e.callId === 'missing' && e.type === 'tool_activity_result').status).toBe('failed');
   });
 
   it('rejects a text-only success claim after a bounded action grant', async () => {

@@ -16,6 +16,7 @@ function turnAllowsPlanContinuation(intent) {
 }
 
 // Keywords that suggest the user wants system/file actions performed
+var DISK_USAGE_PATTERN = /\b(?:disk (?:usage|space|capacity)|storage (?:usage|space|capacity|remaining|left|full)|(?:available|free|remaining|how much) (?:disk space|storage|space)|out of (?:disk )?space)\b/i;
 var SYSTEM_TASK_PATTERNS = [
   /\bdesktop\b/i, /\barrange\s+(my\s+)?files/i, /clean\s*up\s+(my\s+)?(desktop|files|folder)/i,
   /organis[ez]\s+(my\s+)?(desktop|files|folder|downloads)/i,
@@ -23,7 +24,7 @@ var SYSTEM_TASK_PATTERNS = [
   /list\s+(file|app|process|program)/i, /show\s+(me\s+)?(what|the)/i,
   /open\s+app/i, /running\s+app/i, /installed\s+app/i,
   /take\s+screenshot/i, /screenshot/i,
-  /disk\s+space/i, /storage/i, /find\s+file/i,
+  DISK_USAGE_PATTERN, /find\s+file/i,
   /\bwindow(s)?\b/i, /\b(tile|arrange|resize|move)\s+(my\s+)?(window|app)/i,
   /what.*(apps?|windows?).*open/i, /which.*apps?.*open/i, /frontmost/i, /focused\s+app/i
 ];
@@ -220,7 +221,7 @@ async function gatherSystemContext(text, owner) {
   }
 
   // Gather disk space if relevant
-  if (/disk|storage|space/i.test(text)) {
+  if (DISK_USAGE_PATTERN.test(text)) {
     try {
       var r2 = await fetch('/api/shell-exec', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },

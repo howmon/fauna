@@ -482,6 +482,11 @@ export function buildToolActivityResult(toolName, args = {}, result) {
   if (typeof result === 'string') {
     try { parsed = JSON.parse(result); } catch (_) { parsed = null; }
   }
+  if (toolName === 'fauna_browser' && args.action === 'network' && parsed?.ok && Array.isArray(parsed.requests)) {
+    const statuses = parsed.requests.map(entry => entry?.status).filter(Number.isInteger).slice(-15);
+    return { status: 'completed', summary: `Recent HTTP failures and redirects: ${parsed.requests.length}`,
+      browserResult: { statuses, truncated: parsed.truncated === true } };
+  }
   if (toolName === 'fauna_browser' && parsed && ['verify', 'snapshot', 'select', 'navigate'].includes(args.action)) {
     const failed = parsed.ok === false || parsed.isError === true;
     const checks = Array.isArray(parsed.checks) ? parsed.checks.slice(0, 20).map(check => ({
@@ -1589,6 +1594,10 @@ export function registerChatRoute(app, {
         return true;
       };
       const taskRequirements = buildTaskRequirements(messages, storedConversation, unfinished ? previousRun.taskContext : null);
+      const httpDiagnosis = taskRequirements.readOnly && /\b404\b/.test(taskRequirements.intent)
+        && /\b(?:logs?|request|route|page|browser|http|url)\b/i.test(taskRequirements.intent);
+      const inspectNetwork = httpDiagnosis && !/\b(?:logs? only|only (?:check |read )?(?:the )?(?:storage )?logs?|(?:do not|don't|no|without).{0,24}browser)\b/i.test(taskRequirements.intent);
+      const reportedUrl = httpDiagnosis && taskRequirements.intent.match(/https?:\/\/[^\s?#]+/i)?.[0];
       const resumedWork = taskRequirements.state.continuation && previousRun?.taskContext?.goal === taskRequirements.state.goal
         ? unfinished : null;
       if (smartAgentV2 && resumedWork && previousRun.requestProfile && requestProfile.toolsAllowed) {
@@ -1947,6 +1956,7 @@ export function registerChatRoute(app, {
       // threshold. Body messages must fit inside `bodyTokenLimit`.
       const systemTokens   = estimateTokens(fullSystem) + (taskRequirementsMessage ? estimateTokens(taskRequirementsMessage) : 0);
       const _budgetToolFlags = computeToolFlags({ messages: intentMessages, systemPrompt, isDelegation, isCLI, noTools, requestProfile: smartAgentV2 ? requestProfile : null });
+      if (inspectNetwork && !isCLI && !noTools) _budgetToolFlags.browser = true;
       if (!browserEnabled || projectBrowserDenied) _budgetToolFlags.browser = false;
       if (enableDynamicWidgets) _budgetToolFlags.widget = true;
       const _anticipatedSelfTools = (!isCLI && !noTools && !isProjectSearch)
@@ -2537,6 +2547,14 @@ export function registerChatRoute(app, {
           if (!command || typeof command !== 'string') {
             return JSON.stringify({ ok: false, error: 'command (string) required' });
           }
+          if (unsupportedRouteColumns && /\bphp\s+artisan\s+route:list\b[^;&|\n]*--columns\b/.test(command)) {
+            return JSON.stringify({ ok: false, code: 'UNSUPPORTED_ROUTE_COLUMNS',
+              error: 'This Laravel installation rejected --columns. Use php artisan route:list --help or inspect the route files.' });
+          }
+          if (missingRg && /(?:^|[;&|]\s*)rg\s/.test(command)) {
+            return JSON.stringify({ ok: false, code: 'USE_INDEXED_SEARCH',
+              error: 'rg was unavailable in this run. Use fauna_grep with a file pattern instead.' });
+          }
           if (isUnboundedRecursiveSearch(command)) {
             return JSON.stringify({
               ok: false,
@@ -2705,6 +2723,17 @@ export function registerChatRoute(app, {
                 send({ type: 'artifact_created', path: art.path, artType: art.type });
               }
             } catch (_) { /* non-fatal */ }
+          }
+          if (/\bphp\s+artisan\s+route:list\b[^;&|\n]*--columns\b/.test(command)
+            && /--columns["']? option does not exist/i.test(`${result.stdout}\n${result.stderr}`)) {
+            unsupportedRouteColumns = true;
+            return JSON.stringify({ ok: false, code: 'UNSUPPORTED_ROUTE_COLUMNS',
+              error: 'Unsupported --columns option. Inspect php artisan route:list --help; this CLI error is not a web request failure.' });
+          }
+          if (/(?:^|[;&|]\s*)rg\s/.test(command) && /(?:command not found: rg\b|\brg: (?:command )?not found\b)/i.test(result.stderr)) {
+            missingRg = true;
+            return JSON.stringify({ ok: false, code: 'USE_INDEXED_SEARCH',
+              error: 'rg was not found. Pipeline exit status is not search evidence. Use fauna_grep instead.' });
           }
           return structured ? scrubSecrets(JSON.stringify(result)).text : formatShellResultForLLM(result);
         },
@@ -3068,6 +3097,11 @@ export function registerChatRoute(app, {
       // Stalled-DOCX-Rewrite-Attempts v2.0.9 transcript, where the declared-work
       // guard's nudge fired but the model still didn't write.
       let forceToolChoice = null;
+      let missingRg = false;
+      let unsupportedRouteColumns = false;
+      let networkAttempted = false;
+      let observed404 = false;
+      let logAttempted = !!resumedWork?.logAttempted;
       let noOutputStreamRetries = 0;
       // Empty-final-response guard: fires when the stream finished normally
       // (finish_reason=stop or usage present) but the model emitted no text
@@ -3230,7 +3264,7 @@ export function registerChatRoute(app, {
         const previousRoot = extensionRoot;
         extensionRoot = resolveBrowserExtensionRoot(verificationProjectRoot, [...changedVerificationFiles]);
         browserVerificationRequired = browserVerificationForced || (uiChangeDetected && !extensionRoot);
-        if (browserVerificationRequired && !extensionRoot && browserEnabled && !projectBrowserDenied
+        if ((browserVerificationRequired || inspectNetwork) && !extensionRoot && browserEnabled && !projectBrowserDenied
           && !noTools && !isCLI && !isOrchestratorTurn && !isProjectSearch
           && registeredToolNames.has('fauna_browser') && !mcpTools?.some(tool => tool.function?.name === 'fauna_browser')) {
           activateCatalogTools('browser', 1, name => name === 'fauna_browser');
@@ -3413,6 +3447,14 @@ export function registerChatRoute(app, {
       let requiresUserActionThisTurn = null;
       let resumedActionSucceeded = false;
       let resumedActionBlocked = false;
+      if (httpDiagnosis) allMessages.push({ role: 'system', content:
+        'Diagnose the reported 404 only. Read recent application or access logs. ' +
+        (inspectNetwork && browserEnabled && !projectBrowserDenied ? 'If available, use fauna_browser action "network" on the existing internal tab before navigating. ' : '') +
+        'Match the request method, path, status and time. A login redirect, old exception, unrelated asset or successful response does not identify the failing URL. Do not edit files or replay submissions. If the request is missing, report what you checked and ask for the failing URL.' });
+      if (approval && resumedWork?.pendingTool && !noTools && !isCLI && !isOrchestratorTurn && !isProjectSearch
+        && ['fauna_read_file', 'fauna_file_search', 'fauna_grep'].includes(resumedWork.pendingTool)) {
+        addCatalogTools([resumedWork.pendingTool]);
+      }
       if (approval) allMessages.push({ role: 'system', content:
         'Action budget extended. Resume the unfinished task with the next relevant tool now. Do not repeat completed edits. Existing permissions and verification requirements still apply.' });
       if (autonomousMode) {
@@ -3785,12 +3827,26 @@ export function registerChatRoute(app, {
         // when the named tool actually exists in the current tool set — a
         // missing name silently degrades to no constraint rather than a hard
         // 400 from the upstream provider.
+        if (approval && !resumedActionSucceeded && !resumedActionBlocked && !isOrchestratorTurn && params.tools?.length
+          && !params.tool_choice && !forceToolChoice && (recovery.count('RESUME') || emptyFinalNudgeFired || noOutputStreamRetries)) {
+          const pending = resumedWork?.pendingTool;
+          const preferred = inspectNetwork && !networkAttempted ? 'fauna_browser' : pending;
+          if (preferred && params.tools.some(t => t.function?.name === preferred)) forceToolChoice = preferred;
+          else params.tool_choice = 'required';
+        }
         if (forceToolChoice && !params.tool_choice && Array.isArray(params.tools) && params.tools.some(t => t?.function?.name === forceToolChoice)) {
           params.tool_choice = { type: 'function', function: { name: forceToolChoice } };
           console.log('[chat] tool_choice pinned to ' + forceToolChoice + ' for this iteration');
         }
         // Always consume the pin so it never leaks into a follow-up turn.
         forceToolChoice = null;
+        const networkOnly = inspectNetwork && params.tool_choice?.function?.name === 'fauna_browser';
+        if (networkOnly) {
+          params.tools = params.tools.map(tool => tool.function?.name !== 'fauna_browser' ? tool : {
+            ...tool, function: { ...tool.function, parameters: { type: 'object', additionalProperties: false,
+              properties: { action: { type: 'string', enum: ['network'] } }, required: ['action'] } },
+          });
+        }
         // Capability gating for non-Copilot providers. Most local
         // OpenAI-compatible endpoints either reject `tools` outright or
         // silently ignore them — strip them when supports.tools=false. The
@@ -4507,6 +4563,35 @@ export function registerChatRoute(app, {
                 let observed;
                 try { observed = JSON.parse(originalToolContent); }
                 catch { observed = { ok: false, error: 'No structured execution result.' }; }
+                if (runsCommand && observed?.code === 'USE_INDEXED_SEARCH') {
+                  const search = /\bfind\s/.test(args.command) ? 'fauna_file_search' : 'fauna_grep';
+                  if (!noTools && !isCLI && !isOrchestratorTurn && !isProjectSearch) addCatalogTools([search]);
+                  if (mcpTools?.some(tool => tool.function?.name === search)) {
+                    forceToolChoice = search;
+                    toolContent += `\n[Host] Use ${search} next, scoped to the relevant project files. Do not retry recursive shell searches.`;
+                  }
+                }
+                if (httpDiagnosis && toolName === 'fauna_browser' && args.action === 'network') {
+                  networkAttempted = true;
+                  if (!toolFailed && Array.isArray(observed?.requests)) {
+                    observed404 ||= observed.requests.some(entry => entry?.status === 404 && (reportedUrl
+                      ? entry.url === reportedUrl
+                      : !['image', 'font', 'stylesheet', 'media'].includes(entry.type) && !/\/favicon\.ico$/i.test(entry.url)));
+                    if (!observed404) toolContent += '\n[Host] No matching request established. Check the relevant log, then request the exact failing URL if still unknown.';
+                  }
+                }
+                if (httpDiagnosis && (runsCommand || toolName === 'fauna_read_file' || toolName === 'fauna_grep')) {
+                  const source = runsCommand ? args.command : args.path || args.includePattern || args.include;
+                  if (/(?:\.log\b|\blogs?\/|\bjournalctl\b)/i.test(source || '') && observed?.code !== 'USE_INDEXED_SEARCH') logAttempted = true;
+                  const output = runsCommand ? observed?.stdout : observed?.content || (Array.isArray(observed?.matches)
+                    ? observed.matches.map(hit => hit?.text).join('\n') : '');
+                  if (!toolFailed) observed404 ||= /HTTP\/[\d.]+[" ]+\s*404\b|\b(?:status|status_code)["':= ]+404\b/i.test(output || '');
+                  if (logAttempted && inspectNetwork && !observed404 && !networkAttempted && !forceToolChoice
+                    && !isOrchestratorTurn && mcpTools?.some(tool => tool.function?.name === 'fauna_browser')) {
+                    forceToolChoice = 'fauna_browser';
+                    toolContent += '\n[Host] Inspect the existing internal tab using action "network" now. Do not navigate or replay the request.';
+                  }
+                }
                 if (!toolFailed && runsCommand) {
                   const report = deploymentObservation(args.command, observed);
                   if (report) {
@@ -4658,7 +4743,8 @@ export function registerChatRoute(app, {
                 });
               }
               if (toolFailed) toolFailureObserved = true;
-              if (approval && !ACTION_BUDGET_EXEMPT_TOOLS.has(toolName)) {
+              if (approval && !ACTION_BUDGET_EXEMPT_TOOLS.has(toolName)
+                && !['fauna_get_skill', 'fauna_list_skills', 'fauna_tool_search'].includes(toolName)) {
                 if (toolFailed) resumedActionBlocked = true;
                 else resumedActionSucceeded = true;
               }
@@ -4703,11 +4789,15 @@ export function registerChatRoute(app, {
             const args = scopeSelfToolArgs(toolName,
               normalizeInteractiveAuthCommand(toolName, JSON.parse(tc.function.arguments || '{}')),
               scaffoldIntentCwd || verificationProjectRoot);
+            if (networkOnly && (toolName !== 'fauna_browser' || args.action !== 'network' || (args.target && args.target !== 'internal'))) {
+              allMessages.push({ role: 'tool', tool_call_id: tc.id, content: 'Skipped: this diagnostic retry permits only internal network inspection.' });
+              continue;
+            }
             if (toolName === 'fauna_test_results' && !args.output) {
               args.command ||= 'npm test';
               args.cwd ||= verificationProjectRoot;
             }
-            if (toolName === 'fauna_shell_exec' && (/\bssh\s/.test(args.command)
+            if (toolName === 'fauna_shell_exec' && (httpDiagnosis || /\bssh\s/.test(args.command)
               || ((defect.incident || taskCoverage?.hasItems() || /^(?:sha256sum|shasum -a 256) /.test(args.command))
                 && _isValidationShellCommand(args.command)))) {
               args.structured = true;
@@ -4786,6 +4876,8 @@ export function registerChatRoute(app, {
                 }
                 if (durableRunId) runStore.update(durableRunId, { unfinished: {
                   root: verificationProjectRoot, actionLimit: true, browser: browserVerificationRequired,
+                  ...(httpDiagnosis && logAttempted ? { logAttempted: true } : {}),
+                  ...(['fauna_read_file', 'fauna_grep', 'fauna_file_search'].includes(toolName) ? { pendingTool: toolName } : {}),
                   changed: codeMutationUsed || !!resumedWork?.changed, defect: defect.snapshot(),
                 } });
                 const pause = durableRunId && runStore
@@ -5091,7 +5183,9 @@ export function registerChatRoute(app, {
           } else if (approval && !resumedActionSucceeded && !isOrchestratorTurn
             && !(resumedActionBlocked && /^BLOCKED\s*:/i.test(visible) && hasBlockedEvidence(visible))) {
             if (params.tools?.length && !recovery.count('RESUME')) {
-              retry('RESUME', 'Use a tool to advance the pending task. Only report BLOCKED: with an observed failure.');
+              retry('RESUME', inspectNetwork && !networkAttempted && params.tools.some(t => t.function?.name === 'fauna_browser')
+                ? 'Inspect the existing tab now: fauna_browser action "network", target "internal". Do not navigate or submit.'
+                : 'Use a substantive tool to advance the pending task now. Only report BLOCKED: with an observed failure.');
             } else {
               const error = params.tools?.length
                 ? 'The action limit was lifted, but no task action succeeded. The task remains unfinished.'
@@ -5101,6 +5195,18 @@ export function registerChatRoute(app, {
               send({ type: 'done', finish_reason: 'resume_incomplete' });
               continueLoop = false;
             }
+          } else if (httpDiagnosis && !logAttempted && /\blogs?\b/i.test(taskRequirements.intent)
+            && !isOrchestratorTurn && !noTools && !isCLI && !isProjectSearch && catalogPolicyAllows('fauna_read_file')
+            && !recovery.count('HTTP_LOG')) {
+            addCatalogTools(['fauna_read_file']);
+            forceToolChoice = 'fauna_read_file';
+            retry('HTTP_LOG', 'Read the requested application log now. Use a bounded range. Report an unavailable log explicitly; do not change files.');
+          } else if (inspectNetwork && !observed404 && !networkAttempted && !isOrchestratorTurn
+            && params.tools?.some(t => t.function?.name === 'fauna_browser') && !recovery.count('HTTP_REQUEST')) {
+            forceToolChoice = 'fauna_browser';
+            retry('HTTP_REQUEST', 'Inspect the current tab with fauna_browser action "network" before concluding. Do not navigate. If unavailable, state the limitation and request the failing URL.');
+          } else if (httpDiagnosis && !observed404 && /\b(?:root cause (?:is|was)|caused by|404 (?:is|was) (?:because|due to)|fixed the 404)\b/i.test(visible)) {
+            retry('HTTP_EVIDENCE', 'No matching HTTP 404 was observed. State what was checked, label hypotheses and request the missing request URL instead of claiming a cause or fix.');
           // If this was an implementation request, read/search/audit tools are
           // not enough to terminate the turn. VS Code's agent loop keeps the
           // host in control until an edit/command mutation lands or the model

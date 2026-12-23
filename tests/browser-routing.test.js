@@ -10,6 +10,26 @@ const source = fs.readFileSync(path.join(process.cwd(), 'public/js/browser.js'),
 const chatSource = fs.readFileSync(path.join(process.cwd(), 'public/js/chat.js'), 'utf8');
 const shellSource = fs.readFileSync(path.join(process.cwd(), 'public/js/shell.js'), 'utf8');
 const mainSource = fs.readFileSync(path.join(process.cwd(), 'main.js'), 'utf8');
+
+it('distinguishes application storage logs from disk capacity questions', async () => {
+  const fetch = vi.fn(async () => ({ json: async () => ({ stdout: '72% used' }) }));
+  const context = vm.createContext({ fetch, window: {}, sysCtx: {}, state: {} });
+  vm.runInContext(chatSource.slice(0, chatSource.indexOf('// ── Suggested next steps')), context);
+  expect(await context.gatherSystemContext('check the storage log and see why i got the 404 i have now')).toBe('');
+  expect(fetch).not.toHaveBeenCalled();
+  expect(await context.gatherSystemContext('How much storage is left?')).toContain('72% used');
+});
+
+it('reads network failures from the originating tab, never the visible conversation', async () => {
+  const browserNetwork = vi.fn(async () => ({ ok: true, requests: [{ status: 404 }] }));
+  const tabs = { one: { id: 'a', getWebContentsId: () => 12 }, two: { id: 'b', getWebContentsId: () => 23 } };
+  const context = vm.createContext({ window: { faunaApp: { browserNetwork } }, state: { currentId: 'two' },
+    _browserJourneys: new Map(), getActiveWebview: id => tabs[id], _waitForDomReady: async () => {} });
+  vm.runInContext(source.slice(source.indexOf('function _normalizeBrowserAction('), source.indexOf('function _mapBrowserActionToExtAction'))
+    + source.slice(source.indexOf('async function executeBrowserAction('), source.indexOf('var _browserJourneys')), context);
+  expect(await context.executeBrowserAction({ action: 'network' }, 'one')).toMatchObject({ tabId: 'a', requests: [{ status: 404 }] });
+  expect(browserNetwork).toHaveBeenCalledWith(12);
+});
 const preloadSource = fs.readFileSync(path.join(process.cwd(), 'main-preload.js'), 'utf8');
 const serverSource = fs.readFileSync(path.join(process.cwd(), 'server.js'), 'utf8');
 

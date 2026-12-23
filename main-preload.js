@@ -88,6 +88,10 @@ contextBridge.exposeInMainWorld('faunaApp', {
     return () => ipcRenderer.removeListener('fauna:open-file-error', handler);
   },
 
+  browserNetwork(id) {
+    return ipcRenderer.invoke('fauna:browser-network', id);
+  },
+
   onBrowserTool(callback) {
     if (typeof callback !== 'function') return () => {};
     const handler = (_event, payload) => callback(payload);
