@@ -7,6 +7,235 @@ import { pathToFileURL } from 'node:url';
 import { chromium, _electron } from 'playwright-core';
 import { passedBrowserVerification } from '../lib/browser-verification.js';
 import { createServer } from 'node:http';
+import { createHash } from 'node:crypto';
+
+async function openGuestWindow(app, native = false) {
+  await app.firstWindow();
+  const created = app.waitForEvent('window');
+  await app.evaluate(async ({ BrowserWindow, ipcMain }, { modulePath, native, preload }) => {
+    const load = process.getBuiltinModule('module').createRequire(modulePath);
+    const network = load(modulePath).createBrowserNetwork({ tracing: native });
+    const win = new BrowserWindow({ show: false, webPreferences: { webviewTag: true, backgroundThrottling: false, preload } });
+    win.webContents.on('did-attach-webview', (_, guest) => network.attach(win.webContents, guest));
+    globalThis.fixture = { network, win };
+    if (native) {
+      const api = load('./browser-api.js').createBrowserApi();
+      const scope = { runId: 'run', turnId: 'turn', projectId: 'a', conversationId: 'a', allowed: () => true };
+      Object.assign(globalThis.fixture, { api, scope });
+      ipcMain.handle('fauna:browser-read', (event, message) =>
+        event.senderFrame === event.sender.mainFrame && api.receive(event.sender, network, message));
+    }
+    await win.loadURL('about:blank');
+  }, { modulePath: path.resolve('lib/browser-network.js'), native, preload: native ? path.resolve('main-preload.js') : undefined });
+  return created;
+}
+
+async function invoiceFixture() {
+  const counters = { lookups: 0, submissions: 0 };
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'fauna-invoice-')));
+  const template = path.join(root, 'amount.html');
+  fs.writeFileSync(template, '<td>0</td>');
+  const server = createServer((req, res) => {
+    const url = new URL(req.url, 'http://localhost');
+    if (url.pathname === '/private') {
+      res.writeHead(302, { Location: '/login' });
+      return res.end();
+    }
+    if (url.pathname === '/login') return res.end('Sign in');
+    if (url.pathname === '/charges') {
+      counters.lookups++;
+      res.writeHead(url.searchParams.has('fixed') ? 200 : 404);
+      return res.end('150000');
+    }
+    if (req.method === 'POST' && url.pathname === '/invoice') {
+      counters.submissions++;
+      res.writeHead(url.searchParams.has('missing') ? 404 : 422);
+      return res.end('Invalid service charge');
+    }
+    if (url.pathname !== '/invoice') {
+      res.writeHead(404);
+      return res.end();
+    }
+    res.writeHead(200, { 'Content-Type': 'text/html' });
+    res.end(`<form method="post" action="/invoice${url.searchParams.has('missing') ? '?missing' : ''}">
+      <button>Submit</button></form><output id="status"></output>
+      <table><tr id="invoice18">${url.searchParams.has('fixed') ? '<td>150000</td>' : fs.readFileSync(template, 'utf8')}</tr>
+      <tr id="invoice19"><td>150000</td></tr></table>
+      <script>
+        const form = document.querySelector('form');
+        setTimeout(() => {
+          const unit = document.createElement('select');
+          unit.id = 'unit';
+          unit.add(new Option('Select unit', ''));
+          unit.add(new Option('Unit 18', '18'));
+          unit.onchange = async () => {
+            const r = await fetch('/charges' + location.search);
+            document.querySelector('#status').textContent = r.ok ? await r.text() : 'Unable to load service charge';
+          };
+          form.prepend(unit);
+        }, 120);
+        form.onsubmit = async event => {
+          event.preventDefault();
+          const r = await fetch(form.action, {method: 'POST'});
+          document.querySelector('#status').textContent = String(r.status);
+        };
+      </script>`);
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  return { origin: `http://127.0.0.1:${server.address().port}`, counters, server, root, template };
+}
+
+it.runIf(process.platform === 'darwin')('keeps invoice diagnostics on the originating guest across two projects and four tabs', async () => {
+  const projects = [];
+  let app;
+  try {
+    projects.push(await invoiceFixture());
+    projects.push(await invoiceFixture());
+    app = await _electron.launch({ args: [path.resolve('tests/fixtures/conversation-viewport-electron.cjs')] });
+    const page = await openGuestWindow(app, true);
+    const source = fs.readFileSync(new URL('../public/js/browser.js', import.meta.url), 'utf8');
+    await page.addScriptTag({ content: `
+      var state = { currentId: 'b' }, _isElectronRenderer = true, _browserTabsByConv = {}, _domReadyWebviews = new WeakSet();
+      var conversations = { a: { projectId: 'a', _activeRunId: 'run', _activeTurnId: 'turn' }, b: { projectId: 'b' } };
+      function getConv(id) { return conversations[id]; }
+      ${source.slice(source.indexOf('function _getConvBrowser('), source.indexOf('function _renderTabBar('))}
+      ${source.slice(source.indexOf('function _waitForDomReady'), source.indexOf('function _mapBrowserActionToExtAction'))}
+      ${source.slice(source.indexOf('async function executeBrowserAction('), source.indexOf("\nif (typeof window !== 'undefined' && window.faunaApp?.onBrowserTool)"))}
+    ` });
+    const ids = await page.evaluate(async ([a, b]) => {
+      const ids = [];
+      for (const [owner, suffix, origin] of [['a', '/invoice', a], ['a', '/invoice?missing', a],
+        ['b', '/invoice?fixed', b], ['b', '/private', b]]) {
+        const wv = document.createElement('webview');
+        const ready = new Promise(resolve => wv.addEventListener('dom-ready', resolve, { once: true }));
+        wv.src = origin + suffix;
+        document.body.appendChild(wv);
+        await ready;
+        _domReadyWebviews.add(wv);
+        const id = String(wv.getWebContentsId());
+        wv.id = id;
+        _getConvTabs(owner).push({ id, wv });
+        if (!_getConvActiveTabId(owner)) _setConvActiveTabId(id, owner);
+        ids.push(id);
+      }
+      return ids;
+    }, projects.map(project => project.origin));
+    const nativeRead = args => app.evaluate(async (_, args) => {
+      const { api, scope, win } = globalThis.fixture;
+      return api.request(scope, { target: 'internal', ...args }, ticket => {
+        void win.webContents.executeJavaScript(`handleBrowserRead(${JSON.stringify(ticket)},'a','run','turn')`);
+      }, new AbortController().signal);
+    }, args);
+    const field = await nativeRead({ action: 'inspect', selector: '#unit' });
+    expect(field).toMatchObject({ ok: true, version: 1, data: { elements: [{ tag: 'select', options: 2, formMethod: 'post' }] } });
+    const description = await nativeRead({ action: 'describe' });
+    expect(description.ok).toBe(true);
+    expect(JSON.stringify(description)).not.toContain('Unit 18');
+    const ref = description.data.elements.find(el => el.tag === 'select').ref;
+    expect(await nativeRead({ action: 'inspect', ref })).toMatchObject({ ok: true, data: { matched: 1 } });
+    expect(await nativeRead({ action: 'trace-start' })).toMatchObject({ ok: true });
+    const read = (owner, selector) => page.evaluate(([id, selector]) =>
+      executeBrowserAction({ action: 'extract', selector }, id), [owner, selector]);
+    expect((await read('a', '#invoice18 td')).text).toBe('0');
+    expect((await read('b', '#invoice18 td')).text).toBe('150000');
+    for (const owner of ['a', 'b']) {
+      const selected = await page.evaluate(id => executeBrowserAction({ action: 'select', selector: '#unit', value: '18' }, id), owner);
+      expect(selected.ok).toBe(true);
+      await expect.poll(async () => (await read(owner, '#status')).text).toBe(owner === 'a' ? 'Unable to load service charge' : '150000');
+    }
+    expect(projects.map(p => p.counters)).toEqual([{ lookups: 1, submissions: 0 }, { lookups: 1, submissions: 0 }]);
+    const trace = await nativeRead({ action: 'trace-read' });
+    expect(trace.data.events).toContainEqual(expect.objectContaining({ method: 'GET', route: '/charges', status: 404 }));
+    for (const [index, status] of [[0, '422'], [1, '404']]) {
+      await page.evaluate(async id => {
+        _setConvActiveTabId(id, 'a');
+        await executeBrowserAction({ action: 'click', selector: 'button' }, 'a');
+      }, ids[index]);
+      await expect.poll(async () => (await read('a', '#status')).text).toBe(status);
+      if (index === 0) {
+        const end = await nativeRead({ action: 'trace-stop', cursor: trace.nextCursor });
+        expect(end.data.events).toContainEqual(expect.objectContaining({ method: 'POST', route: '/invoice', status: 422 }));
+        await page.evaluate(() => getActiveWebview('a').executeJavaScript(
+          'document.querySelector("#unit").replaceWith(document.querySelector("#unit").cloneNode(true))'));
+        expect(await nativeRead({ action: 'inspect', ref })).toMatchObject({ ok: false, code: 'stale_ref' });
+      }
+    }
+    const history = await app.evaluate((_, ids) => ids.map(id => {
+      const { network, win } = globalThis.fixture;
+      return network.read(win.webContents, Number(id)).requests.map(r => [r.method, new URL(r.url).pathname, r.status]);
+    }), ids);
+    expect(history[0]).toContainEqual(['GET', '/charges', 404]);
+    expect(history[0]).toContainEqual(['POST', '/invoice', 422]);
+    expect(history[1]).toContainEqual(['POST', '/invoice', 404]);
+    expect(history[2].some(([, path]) => path === '/charges' || path === '/invoice')).toBe(false);
+    expect(history[3]).toContainEqual(['GET', '/private', 302]);
+    expect(await nativeRead({ action: 'describe' })).toMatchObject({ ok: false, code: 'target_changed' });
+    await page.evaluate(id => _setConvActiveTabId(id, 'a'), ids[0]);
+    const { root, template, origin } = projects[0];
+    const hash = file => createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+    const review = async version => {
+      const file = path.join(root, 'browser-operations.json');
+      fs.writeFileSync(file, JSON.stringify([{ id: 'amount', version, role: 'public', reviewed: true, reviewer: 'fixture',
+        expires: new Date(Date.now() + 60000).toISOString(), workspace: root, projectId: 'a', origin,
+        path: '/invoice', selector: '#invoice18 td', expected: 150000, source: 'amount.html', sha256: hash(template) }]));
+      await app.evaluate((_, { root, digest }) => {
+        process.env.FAUNA_BROWSER_REGISTRY = '1';
+        process.env.FAUNA_BROWSER_REGISTRY_SHA256 = digest;
+        Object.assign(globalThis.fixture.scope, { workspace: root, configDir: root });
+      }, { root, digest: hash(file) });
+    };
+    await review(1);
+    const compare = version => nativeRead({ action: 'read-operation', operation: 'amount', version });
+    expect((await nativeRead({ action: 'operations' })).data.items).toEqual([{ id: 'amount', version: 1 }]);
+    expect(await compare(1)).toMatchObject({ ok: true, data: { matches: false } });
+    fs.writeFileSync(template, '<td>150000</td>');
+    expect(await compare(1)).toMatchObject({ ok: false, code: 'invalid_registry' });
+    await page.evaluate(url => getActiveWebview('a').loadURL(url), origin + '/invoice');
+    await review(2);
+    expect(await compare(1)).toMatchObject({ ok: false, code: 'operation_unavailable' });
+    expect(await compare(2)).toMatchObject({ ok: true, data: { matches: true } });
+    expect((await read('a', '#invoice18 td')).text).toBe('150000');
+    if (process.env.FAUNA_BROWSER_BENCH === '1') {
+      await expect.poll(async () => (await nativeRead({ action: 'inspect', selector: '#unit' })).ok).toBe(true);
+      const samples = { legacy: [], native: [] };
+      for (let i = 0; i < 30; i++) {
+        for (const kind of i % 2 ? ['legacy','native'] : ['native','legacy']) {
+          const start = performance.now();
+          const result = kind === 'native' ? await nativeRead({ action: 'inspect', selector: '#unit' })
+            : await page.evaluate(() => executeBrowserAction({ action: 'snapshot', selector: '#unit' }, 'a'));
+          samples[kind].push({ ms: performance.now() - start, bytes: Buffer.byteLength(JSON.stringify(result)) });
+          expect(result.ok).toBe(true);
+        }
+      }
+      for (const [kind, values] of Object.entries(samples)) {
+        const metric = key => values.map(v => v[key]).sort((a, b) => a - b);
+        console.log('Diagnostic benchmark', kind, { medianMs: metric('ms')[14], p95Ms: metric('ms')[28], medianBytes: metric('bytes')[14] });
+      }
+    }
+    await page.evaluate(id => _setConvActiveTabId(id, 'a'), ids[1]);
+    const switched = await page.evaluate(async ids => {
+      const pending = executeBrowserAction({ action: 'extract', selector: '#invoice18 td' }, 'a');
+      _setConvActiveTabId(ids[0], 'a');
+      _setConvActiveTabId(ids[1], 'a');
+      return pending;
+    }, ids);
+    expect(switched).toMatchObject({ ok: false, code: 'target_changed' });
+    const stale = await page.evaluate(async () => {
+      const pending = executeBrowserAction({ action: 'snapshot', selector: '#late' }, 'a');
+      await getActiveWebview('a').executeJavaScript(`history.pushState({}, '', '/other'); document.body.innerHTML = '<button id="late">Wrong page</button>'`);
+      return pending;
+    });
+    expect(stale).toMatchObject({ ok: false, code: 'target_changed' });
+    expect(JSON.stringify(stale)).not.toContain('Wrong page');
+    expect(projects.map(p => p.counters.submissions)).toEqual([2, 0]);
+  } finally {
+    await app?.close();
+    for (const { server, root } of projects) {
+      server.close();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
+}, 30000);
 
 it.runIf(process.platform === 'darwin')('captures guest HTTP failures and login redirects without URL secrets or cross-window access', async () => {
   const server = createServer((req, res) => {
@@ -19,17 +248,7 @@ it.runIf(process.platform === 'darwin')('captures guest HTTP failures and login 
   let app;
   try {
     app = await _electron.launch({ args: [path.resolve('tests/fixtures/conversation-viewport-electron.cjs')] });
-    await app.firstWindow();
-    const created = app.waitForEvent('window');
-    await app.evaluate(async ({ BrowserWindow }, modulePath) => {
-      const load = process.getBuiltinModule('module').createRequire(modulePath);
-      const network = load(modulePath).createBrowserNetwork();
-      const win = new BrowserWindow({ show: false, webPreferences: { webviewTag: true } });
-      win.webContents.on('did-attach-webview', (_, wc) => network.attach(win.webContents, wc));
-      globalThis.fixture = { network, win };
-      await win.loadURL('about:blank');
-    }, path.resolve('lib/browser-network.js'));
-    const page = await created;
+    const page = await openGuestWindow(app);
     const id = await page.evaluate(async origin => {
       const guest = document.createElement('webview');
       const loaded = new Promise(resolve => guest.addEventListener('did-finish-load', resolve, { once: true }));

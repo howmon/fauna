@@ -6,6 +6,7 @@ import path from 'node:path';
 import { buildStatusProcessContext, isStatusOnlyTurn, registerChatRoute, isInlineMediaRequest } from '../server/routes/chat.js';
 import { createRunStore } from '../server/lib/run-store.js';
 import { chatWake } from '../server/lib/chat-wake.js';
+import { browserApi } from '../lib/browser-api.js';
 import { SessionActionLimiter } from '../server/lib/session-action-limiter.js';
 import { createConversationStore } from '../server/lib/conversation-store.js';
 import * as shellRunner from '../server/lib/shell-runner.js';
@@ -171,6 +172,31 @@ describe('POST /api/chat lifecycle hooks', () => {
   });
 
   const summaryOnly = '```reasoning-summary\n- Resume the interrupted tenant upload verification\n```';
+
+  it.each([[undefined, true], ['0', false], ['1', true]])('gates live browser reads and never journals dispatch tickets (flag %s)', async (flag, enabled) => {
+    vi.stubEnv('FAUNA_BROWSER_API', flag);
+    onTestFinished(() => vi.unstubAllEnvs());
+    const runStore = createRunStore({ configDir: workspaceRoot });
+    registerChatRoute(app, { ...makeDeps(workspaceRoot), runStore });
+    llm.supportsTools = true;
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_browser', { action: 'describe', target: 'internal' }))
+      .mockImplementation(() => mockStopStream('No verified application outcome.'));
+    const owner = { runId: 'read-run', turnId: 'turn-1', conversationId: 'origin', projectId: null };
+    const res = await app.invoke('POST', '/api/chat', {
+      body: { ...owner, browserApiVersion: 1, usePlaywrightMCP: true,
+        messages: [{ role: 'user', content: 'Inspect the current browser controls.' }] },
+      onEvent(event) {
+        if (event.type === 'browser_read_pending') void browserApi.receive({}, { ownedGuest: () => null },
+          { ...owner, ...event.ticket, phase: 'cancel' });
+      },
+    });
+    const events = parseSse(res.chunks);
+    expect(events.filter(e => e.type === 'browser_read_pending')).toHaveLength(Number(enabled));
+    expect(events.some(e => e.type === 'client_tool_pending')).toBe(false);
+    expect(JSON.stringify(llm.create.mock.calls[0][0].tools).includes('Native v1')).toBe(enabled);
+    expect(JSON.stringify(runStore.events(owner.runId))).not.toContain('browser_read_pending');
+    expect(JSON.stringify(llm.create.mock.calls[1][0].messages)).toContain(enabled ? 'target_changed' : 'permission_denied');
+  });
 
   it.each(['allow', 'deny', 'cancel'])('settles a durable browser permission once on %s', async decision => {
     vi.stubEnv('FAUNA_PROMPT_PERMISSION', '1');

@@ -2393,6 +2393,7 @@ async function streamResponse(conv, execution, queuedItem) {
 
     if (durableUser?.role === 'user' && durableUser.turnId && !durableUser._isAutoFeed) {
       chatBody.turnId = durableUser.turnId;
+      if (globalThis.faunaApp?.browserApiVersion === 1) chatBody.browserApiVersion = 1;
       chatBody.recoveryMode = localStorage.getItem('fauna-chat-recovery') || 'off';
       chatBody.hasAttachments = !!(durableUser.images?.length || durableUser.attachments?.length);
       if (execution.resumeRunId) chatBody.resumeGeneration = execution.resumeGeneration;
@@ -2588,6 +2589,10 @@ async function streamResponse(conv, execution, queuedItem) {
           if (evt.type === 'widget_tool_pending' && window.faunaDynamicWidgets) {
             dbg('widget_tool_pending: ' + evt.widgetId + '/' + evt.name, 'cmd');
             window.faunaDynamicWidgets.handleToolPending(evt);
+          }
+          if (evt.type === 'browser_read_pending' && window.faunaApp?.browserRead) {
+            handleBrowserRead(evt.ticket, convId, evt.runId, evt.turnId)
+              .catch(error => console.warn('[browser-api] request expired:', error.name));
           }
           if (evt.type === 'client_tool_pending') {
             // Server-initiated client-tool RPC — currently routes 'browser' to

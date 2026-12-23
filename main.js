@@ -19,6 +19,7 @@ import { installV8SafetyFlags, V8_SAFETY_MODE } from './lib/v8-runtime-guard.js'
 import { nativeHttpsFetch } from './server/copilot/native-https-fetch.js';
 import { classifyWindowNavigation, loadWindowWhenReady } from './lib/window-startup.js';
 import { createBrowserNetwork } from './lib/browser-network.js';
+import { browserApi } from './lib/browser-api.js';
 
 process.noDeprecation = true;
 // Raise the libuv thread pool before first use. The default of 4 threads is
@@ -35,7 +36,14 @@ if (v8SafetyEnabled) {
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT      = 3737;
-const browserNetwork = createBrowserNetwork();
+const browserApiEnabled = process.env.FAUNA_BROWSER_API !== '0';
+const browserNetwork = createBrowserNetwork({ tracing: browserApiEnabled });
+if (browserApiEnabled) {
+  ipcMain.handle('fauna:browser-read', (event, message) => {
+    if (event.senderFrame !== event.sender.mainFrame) return false;
+    return browserApi.receive(event.sender, browserNetwork, message);
+  });
+}
 ipcMain.handle('fauna:browser-network', (event, id) => browserNetwork.read(event.sender, id));
 const IS_WIN    = process.platform === 'win32';
 const IS_MAC    = process.platform === 'darwin';

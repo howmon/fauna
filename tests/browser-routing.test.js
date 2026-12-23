@@ -20,6 +20,31 @@ it('distinguishes application storage logs from disk capacity questions', async 
   expect(await context.gatherSystemContext('How much storage is left?')).toContain('72% used');
 });
 
+it.each(['switch', 'reload', 'spa', 'destroy', 'guest', 'project'])('discards a pending native read after %s', async change => {
+  const view = new EventTarget();
+  let guest = 12;
+  view.getWebContentsId = () => guest;
+  const owner = { projectId: 'project-a' };
+  let active = view;
+  const browserNetwork = vi.fn(async () => {
+    if (change === 'switch') active = new EventTarget();
+    if (change === 'guest') guest++;
+    if (change === 'project') owner.projectId = 'project-b';
+    if (change === 'reload') view.dispatchEvent(new Event('did-navigate'));
+    if (change === 'spa') view.dispatchEvent(Object.assign(new Event('did-navigate-in-page'), { isMainFrame: true }));
+    if (change === 'destroy') view.dispatchEvent(new Event('destroyed'));
+    return { ok: true, requests: [{ url: 'STALE' }] };
+  });
+  const context = vm.createContext({ window: { faunaApp: { browserNetwork } }, state: { currentId: 'two' },
+    getConv: () => owner, _browserJourneys: new Map(), getActiveWebview: () => active, _waitForDomReady: async () => {} });
+  vm.runInContext(source.slice(source.indexOf('function _normalizeBrowserAction('), source.indexOf('function _mapBrowserActionToExtAction'))
+    + source.slice(source.indexOf('async function executeBrowserAction('), source.indexOf('var _browserJourneys')), context);
+  const result = await context.executeBrowserAction({ action: 'network' }, 'one');
+  expect(browserNetwork).toHaveBeenCalledOnce();
+  expect(result).toMatchObject({ ok: false, code: 'target_changed' });
+  expect(JSON.stringify(result)).not.toContain('STALE');
+});
+
 it('reads network failures from the originating tab, never the visible conversation', async () => {
   const browserNetwork = vi.fn(async () => ({ ok: true, requests: [{ status: 404 }] }));
   const tabs = { one: { id: 'a', getWebContentsId: () => 12 }, two: { id: 'b', getWebContentsId: () => 23 } };

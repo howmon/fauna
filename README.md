@@ -265,6 +265,12 @@ Local Markdown file links open in Fauna's preview pane, not as localhost web pag
 
 ---
 
+### Native browser diagnostics (desktop preview)
+
+Native diagnostics are available by default in the desktop app when the project allows browser access. In a foreground chat, ask Fauna to inspect the current internal tab. `fauna_browser` with explicit `target: "internal"` supports `describe`, `inspect`, `trace-start`, `trace-read` and `trace-stop`. Start a trace **before** an authorized interaction, then read it within 30 seconds. Tracing never submits a form. Inspect the existing `network` history for earlier failures. These observations cannot replace `verify`.
+
+The [native browser plan](docs/engineering/browser-api-plan.md) describes reviewed comparisons, limitations and test results. No external service or package is required. Restart with `FAUNA_BROWSER_API=0` to disable native diagnostics. The reviewed operation registry remains opt-in.
+
 ## How It Works
 
 ```

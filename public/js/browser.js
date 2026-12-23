@@ -61,7 +61,9 @@ function _getConvActiveTabId(convId) {
 
 function _setConvActiveTabId(tabId, convId) {
   var b = _getConvBrowser(convId);
-  if (b) b.activeTabId = tabId;
+  if (!b || b.activeTabId === tabId) return;
+  b.activeTabId = tabId;
+  b.selectionEpoch = (b.selectionEpoch || 0) + 1;
 }
 
 function getActiveWebview(convId) {
@@ -213,7 +215,7 @@ function browserAddTab(url, convId) {
   wv.addEventListener('did-navigate', _injectErrorShim);
   wv.addEventListener('did-navigate-in-page', _injectErrorShim);
   if (state.currentId === cid) browserSwitchTab(tabId, cid);
-  else { b.activeTabId = tabId; wv.style.display = 'none'; }
+  else { _setConvActiveTabId(tabId, cid); wv.style.display = 'none'; }
   if (url) {
     // Accept http(s)://, file://, about:, data:; anything else gets https:// prepended.
     if (!/^(https?:|file:|about:|data:)/i.test(url)) url = 'https://' + url;
@@ -250,14 +252,14 @@ function browserCloseTab(tabId, convId) {
   tab.wv.remove();
   b.tabs.splice(idx, 1);
   if (b.tabs.length === 0) {
-    b.activeTabId = null;
+    _setConvActiveTabId(null, cid);
     if (state.currentId === cid) { closeBrowserPane(); _renderTabBar(); }
     return;
   }
   if (b.activeTabId === tabId) {
     var newIdx = Math.min(idx, b.tabs.length - 1);
     if (state.currentId === cid) browserSwitchTab(b.tabs[newIdx].id, cid);
-    else b.activeTabId = b.tabs[newIdx].id;
+    else _setConvActiveTabId(b.tabs[newIdx].id, cid);
   } else if (state.currentId === cid) {
     _renderTabBar();
   }
@@ -298,7 +300,7 @@ function browserSwitchTab(tabId, convId) {
   var cid = convId || state.currentId;
   var b = _getConvBrowser(cid);
   if (!b) return;
-  b.activeTabId = tabId;
+  _setConvActiveTabId(tabId, cid);
   // Only show/hide webviews if this is the current conversation
   if (state.currentId === cid) {
     b.tabs.forEach(function(t) {
@@ -1358,19 +1360,20 @@ async function executeBrowserAction(action, convId) {
     if (!wv || !window.faunaApp?.browserNetwork) {
       return { ok: false, code: 'target_unavailable', error: 'No attached in-app browser tab for this conversation.' };
     }
-    await _waitForDomReady(wv);
-    if (getActiveWebview(convId) !== wv) throw new Error('Browser target changed during network inspection');
-    var network = await window.faunaApp.browserNetwork(wv.getWebContentsId());
-    if (getActiveWebview(convId) !== wv) throw new Error('Browser target changed during network inspection');
-    return { ...network, tabId: wv.id };
+    return _readOwnedBrowserTarget(wv, convId, async guestId => {
+      const network = await window.faunaApp.browserNetwork(guestId);
+      return { ...network, tabId: wv.id };
+    });
   }
 
   if (wv && action.ref && ['click', 'type', 'select', 'hover'].includes(action.action)) {
-    var resolved = await _inspectBrowserDom(wv, { ref: action.ref });
+    var resolved = await _readOwnedBrowserTarget(wv, convId, () => _inspectBrowserDom(wv, { ref: action.ref }));
     if (!resolved.selector) return resolved;
     action.selector = resolved.selector;
   }
-  if (wv && action.action === 'snapshot') return _inspectBrowserDom(wv, action);
+  if (wv && (action.action === 'snapshot' || (action.action === 'extract' && action.selector))) {
+    return _readOwnedBrowserTarget(wv, convId, () => _inspectBrowserDom(wv, action));
+  }
 
   if (action.action === 'navigate') {
     openBrowserPane(null, convId);
@@ -1549,36 +1552,36 @@ async function executeBrowserAction(action, convId) {
     return { ok: true, result: scrollResult, url: wv.getURL ? wv.getURL() : '' };
 
   } else if (action.action === 'extract') {
-    if (action.selector) return _inspectBrowserDom(wv, action);
-    // Poll from our side using bare executeJavaScript (NOT wvExec).
-    // wvExec retries add up to 3s per attempt × 14 attempts = 42s of dead time.
-    // Bare calls fail-fast (<50ms) so 14 × 600ms ≈ 8.4s max.
-    var extractOneShot =
-      'JSON.stringify((function(){\n' +
-      '  var body = document.body || {};\n' +
-      '  var txt = body.innerText || body.textContent || "";\n' +
-      '  var links = Array.from(document.querySelectorAll("a[href]")).slice(0,150)\n' +
-      '    .map(function(a){ return {text:(a.innerText||a.textContent||"").trim().replace(/\\s+/g," ").slice(0,80),href:a.href}; })\n' +
-      '    .filter(function(l){ return l.href && !l.href.startsWith("javascript") && !l.href.startsWith("data:"); });\n' +
-      '  return { title:document.title, url:location.href, text:txt, links:links, ready:(txt.trim().length>80||links.length>2) };\n' +
-      '})())';
-    var d = null;
-    for (var pollTry = 0; pollTry < 14; pollTry++) {
-      try {
-        var snap = await wv.executeJavaScript(extractOneShot); // bare — fast fail, no retry overhead
-        d = JSON.parse(snap);
-        if (d.ready) break;
-      } catch(_) { /* webview mid-load — try next tick */ }
-      await new Promise(function(r) { setTimeout(r, 600); });
-    }
-    if (!d) return { ok: false, error: 'Could not read the page DOM. Wait for navigation and retry snapshot.' };
-    var linkLines = (d.links || []).map(function(l) {
-      return '  [' + (l.text || '(no text)') + '] → ' + l.href;
+    return _readOwnedBrowserTarget(wv, convId, async (_, current) => {
+      // Poll directly: wvExec's nested retries can outlast the client RPC.
+      var extractOneShot =
+        'JSON.stringify((function(){\n' +
+        '  var body = document.body || {};\n' +
+        '  var txt = body.innerText || body.textContent || "";\n' +
+        '  var links = Array.from(document.querySelectorAll("a[href]")).slice(0,150)\n' +
+        '    .map(function(a){ return {text:(a.innerText||a.textContent||"").trim().replace(/\\s+/g," ").slice(0,80),href:a.href}; })\n' +
+        '    .filter(function(l){ return l.href && !l.href.startsWith("javascript") && !l.href.startsWith("data:"); });\n' +
+        '  return { title:document.title, url:location.href, text:txt, links:links, ready:(txt.trim().length>80||links.length>2) };\n' +
+        '})())';
+      var d = null;
+      for (var pollTry = 0; pollTry < 14 && current(); pollTry++) {
+        try {
+          d = JSON.parse(await wv.executeJavaScript(extractOneShot));
+          if (d.ready) break;
+        } catch (error) {
+          if (pollTry === 13) throw error;
+        }
+        await new Promise(function(r) { setTimeout(r, 600); });
+      }
+      if (!d) return { ok: false, error: 'Could not read the page DOM. Wait for navigation and retry snapshot.' };
+      var linkLines = (d.links || []).map(function(l) {
+        return '  [' + (l.text || '(no text)') + '] → ' + l.href;
+      });
+      var linksBlock = linkLines.length
+        ? '\n\n### Page links (use these EXACT URLs in navigate — do not modify them):\n' + linkLines.join('\n')
+        : '\n\n### Page links: none found';
+      return { ok: true, title: d.title, url: d.url, text: d.text.slice(0, 10000) + linksBlock };
     });
-    var linksBlock = linkLines.length
-      ? '\n\n### Page links (use these EXACT URLs in navigate — do not modify them):\n' + linkLines.join('\n')
-      : '\n\n### Page links: none found';
-    return { ok: true, title: d.title, url: d.url, text: d.text.slice(0, 10000) + linksBlock };
 
   } else if (action.action === 'extract-forms') {
     var extForms = await _executeBrowserActionViaExtension(action, convId);
@@ -1753,6 +1756,59 @@ async function executeBrowserAction(action, convId) {
   }
 
   throw new Error('Unknown action: ' + action.action);
+}
+
+async function handleBrowserRead(ticket, convId, runId, turnId) {
+  const conv = getConv(convId);
+  const wv = getActiveWebview(convId);
+  const owner = { id: ticket.id, version: ticket.version, conversationId: convId, projectId: conv?.projectId || null,
+    runId, turnId, tabId: wv?.id };
+  const send = phase => window.faunaApp.browserRead({ ...owner, phase });
+  const current = () => conv && conv === getConv(convId) && conv._activeRunId === runId
+    && conv._activeTurnId === turnId && !conv._cancelled && Date.now() < ticket.deadline;
+  try {
+    if (!wv || !current() || _browserJourneys.has(convId)) return await send('cancel');
+    const result = await _readOwnedBrowserTarget(wv, convId, async guestId => {
+      owner.guestId = guestId;
+      return { ok: current() && await send('read') };
+    });
+    return await send(result.ok && current() ? 'commit' : 'cancel');
+  } catch (error) {
+    console.warn('[browser-api] read failed:', error.name);
+    return send('cancel');
+  }
+}
+
+async function _readOwnedBrowserTarget(wv, convId, read) {
+  const owner = typeof getConv === 'function' ? getConv(convId) : null;
+  const projectId = owner?.projectId;
+  const browser = typeof _getConvBrowser === 'function' ? _getConvBrowser(convId) : null;
+  const selectionEpoch = browser?.selectionEpoch;
+  const changed = { ok: false, code: 'target_changed', error: 'The browser target changed during inspection. Inspect the current tab again.' };
+  // A reload or same-document route change can retain both the element and guest ID.
+  let invalid = false;
+  const invalidate = event => {
+    if (event.isMainFrame !== false) invalid = true;
+  };
+  const events = ['did-start-navigation', 'did-navigate', 'did-navigate-in-page', 'destroyed', 'render-process-gone'];
+  const current = () => {
+    const conversation = owner && getConv(convId);
+    return !invalid && wv.isConnected !== false && browser?.selectionEpoch === selectionEpoch
+      && (!owner || (conversation && conversation.projectId === projectId)) && getActiveWebview(convId) === wv;
+  };
+  for (const event of events) wv.addEventListener?.(event, invalidate);
+  try {
+    await _waitForDomReady(wv);
+    if (!current()) return changed;
+    const guestId = wv.getWebContentsId?.();
+    const result = await read(guestId, current);
+    return current() && guestId === wv.getWebContentsId?.() ? result : changed;
+  } catch (error) {
+    if (!current()) return changed;
+    throw error;
+  } finally {
+    for (const event of events) wv.removeEventListener?.(event, invalidate);
+  }
 }
 
 var _browserJourneys = new Map();

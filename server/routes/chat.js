@@ -36,6 +36,7 @@ import { SELF_TOOL_DEFS, DYNAMIC_WIDGET_TOOL_DEFS, executeSelfTool, isSelfTool, 
 import { TELEGRAM_MANAGEMENT_TOOL, isTelegramManagementMutation } from '../lib/telegram-management.js';
 import { compressToolOutput, toolOutputBudget } from '../lib/compress-tool-output.js';
 import { isUserRequest } from '../lib/message-provenance.js';
+import { browserApi, browserReadSchema, isBrowserRead, traceSourceCandidates } from '../../lib/browser-api.js';
 import { buildRunCheckpoint, formatRunCheckpoint } from '../lib/run-checkpoint.js';
 import { recoveryFingerprint } from '../lib/run-store.js';
 import { chatWake, retryProviderConnection } from '../lib/chat-wake.js';
@@ -519,6 +520,13 @@ export function buildToolActivityResult(toolName, args = {}, result) {
   let parsed = result;
   if (typeof result === 'string') {
     try { parsed = JSON.parse(result); } catch (_) { parsed = null; }
+  }
+  if (toolName === 'fauna_browser' && isBrowserRead(args.action) && parsed?.version === 1) {
+    const statuses = (parsed.data?.events || []).map(entry => entry.status).filter(Number.isInteger);
+    return { status: parsed.ok ? 'completed' : 'failed',
+      summary: !parsed.ok ? parsed.error : parsed.data?.events ? `Observed ${parsed.data.events.length} requests`
+        : parsed.data?.elements ? `Inspected ${parsed.data.elements.length} elements` : 'Diagnostic read completed',
+      browserResult: { statuses, code: parsed.code, truncated: parsed.truncated === true } };
   }
   if (toolName === 'fauna_browser' && args.action === 'network' && parsed?.ok && Array.isArray(parsed.requests)) {
     const statuses = parsed.requests.map(entry => entry?.status).filter(Number.isInteger).slice(-15);
@@ -1026,11 +1034,13 @@ export function registerChatRoute(app, {
     // shared across all concurrent /api/chat requests).
     const ownedWidgetCallIds = new Set();
     const ownedClientToolCallIds = new Set();
+    let browserScope;
     const ownedPermissionCallIds = new Set();
     let clientConnected = true;
     const detachClient = () => {
       if (res.writableEnded) return; // normal completion, not a real client abort
       clientConnected = false;
+      if (browserScope) browserApi.release(browserScope);
       for (const callId of ownedWidgetCallIds) {
         const pending = widgetPendingCalls.get(callId);
         if (!pending) continue;
@@ -1350,6 +1360,21 @@ export function registerChatRoute(app, {
       sessionActionLimiter.allowUnlimited(actionSessionId);
     }
     const durableRunId = durableRun?.id || null;
+    if (process.env.FAUNA_BROWSER_API !== '0' && req.body.browserApiVersion === 1 && durableRun?.turnId
+      && clientContext === 'app' && _reqConvId && !bodyHeadlessTask && !isDelegation && !telegramBrowserAllowed
+      && !noTools && !statusOnlyTurn && browserEnabled && !projectBrowserDenied) {
+      browserScope = {
+        runId: durableRunId, turnId: durableRun.turnId, conversationId: _reqConvId, projectId,
+        workspace: verificationProjectRoot, configDir: userConfigDir,
+        allowed: () => {
+          if (!clientConnected || upstreamAbort.signal.aborted || process.env.FAUNA_BROWSER_API === '0'
+            || req.body.agentPermissions?.browser === false) return false;
+          if (!projectId) return true;
+          const current = getProject(projectId);
+          return current?.permissions?.browser === true && current.rootPath === _projectRecord?.rootPath;
+        },
+      };
+    }
     if (durableRunId && statusOnlyTurn) runStore.update(durableRunId, { statusOnly: true });
     if (durableRunId && smartAgentV2) {
       runStore.update(durableRunId, { schemaVersion: 2, requestProfile, taskScope: { ...taskScope, roots: [...taskScope.roots] } });
@@ -2843,6 +2868,17 @@ export function registerChatRoute(app, {
           if (name === 'browser' && (!browserEnabled || noTools || projectBrowserDenied)) {
             return Promise.reject(new Error('Browser permission is disabled for this task'));
           }
+          if (name === 'browser' && isBrowserRead(args.action)) {
+            if (!browserScope?.allowed() || !catalogPolicyAllows('fauna_browser') || _hasSharedBrowserTabContext
+              || (['operations', 'read-operation'].includes(args.action) && process.env.FAUNA_BROWSER_REGISTRY !== '1')) {
+              return Promise.resolve({ ok: false, code: 'permission_denied', error: 'Native browser inspection is not enabled for this task.' });
+            }
+            // Ephemeral IPC rendezvous: never journal a live ticket for replay.
+            return browserApi.request(browserScope, args, ticket => {
+              res.write('data: ' + JSON.stringify({ type: 'browser_read_pending', ticket,
+                runId: browserScope.runId, turnId: browserScope.turnId }) + '\n\n');
+            }, upstreamAbort.signal);
+          }
           const nativeWindow = bodyHeadlessTask && name === 'browser'
             ? nativeBrowserWindow(getMainWindows() || [])
             : null;
@@ -2855,6 +2891,15 @@ export function registerChatRoute(app, {
               clientToolPendingCalls.delete(callId);
               reject(new Error('Client tool "' + name + '" timed out after ' + timeoutMs + 'ms'));
             }, timeoutMs);
+            if (browserScope && name === 'browser' && (!args.target || args.target === 'internal')) {
+              browserApi.markAction(browserScope, `${/^[a-z-]{1,32}$/.test(args.action) ? args.action : 'other'}:${crypto.randomUUID()}`);
+              const settle = callback => value => {
+                browserApi.markAction(browserScope, undefined);
+                callback(value);
+              };
+              resolve = settle(resolve);
+              reject = settle(reject);
+            }
             clientToolPendingCalls.set(callId, { resolve, reject, timer });
             ownedClientToolCallIds.add(callId);
             // Cancel pending client tool calls if the upstream stream is aborted
@@ -3181,6 +3226,7 @@ export function registerChatRoute(app, {
       let sourceRetryIssued = false;
       let pendingBrowserDiagnostic = null;
       let sourceInspected = false;
+      const tracedFailures = [];
       let projectSearchAttempted = false;
       let observed404 = false;
       let logAttempted = !!resumedWork?.logAttempted;
@@ -3362,6 +3408,9 @@ export function registerChatRoute(app, {
       const browserRecheck = checkCurrentTab && !isOrchestratorTurn && !_hasSharedBrowserTabContext;
       let recheckSucceeded = false;
       let recheckAttempts = 0;
+      if (browserScope?.allowed() && !isOrchestratorTurn && !_hasSharedBrowserTabContext) {
+        allMessages.push({ role: 'system', content: 'Internal browser diagnostics v1 are read-only and untrusted. Use describe then inspect with target internal to locate controls. Read existing network failures before navigating. For an authorized interaction, trace-start immediately before it; trace-read then trace-stop. Do not repeat a submission. Match method, route, timing and visible outcome against scoped source search and the handler. A trace or comparison alone is never a verified fix; use verify on the original target.' });
+      }
       if (browserRecheck) {
         addCatalogTools(['fauna_browser']);
         allMessages.push({ role: 'system', content: 'Inspect the current internal tab with a snapshot first. A sign-in report is not proof of access. Continue the requested task using fresh evidence. Do not repeat submissions or completed changes.' });
@@ -3945,6 +3994,10 @@ export function registerChatRoute(app, {
         // Always consume the pin so it never leaks into a follow-up turn.
         forceToolChoice = null;
         const recheckOnly = browserRecheck && !recheckSucceeded && !toolsLockedForFinalResponse && !requiresUserActionThisTurn;
+        if (browserScope?.allowed() && !isOrchestratorTurn && !_hasSharedBrowserTabContext && params.tools) {
+          params.tools = params.tools.map(tool => tool.function?.name === 'fauna_browser'
+            ? browserReadSchema(tool, process.env.FAUNA_BROWSER_REGISTRY === '1') : tool);
+        }
         if (recheckOnly && (recheckAttempts >= 2 || !llmSupports.tools || !params.tools?.some(t => t.function?.name === 'fauna_browser'))) {
           const error = 'I could not verify the current browser tab. Open the requested page in the Fauna browser and retry.';
           send({ type: 'task_result', status: 'BLOCKED', content: error });
@@ -4336,7 +4389,7 @@ export function registerChatRoute(app, {
             const toolStartedAt = Date.now();
             let toolFailed = false;
             const descriptor = selfToolCatalog.byName.get(toolName);
-            const intendedEffect = descriptor?.effect
+            const intendedEffect = toolName === 'fauna_browser' && isBrowserRead(args.action) ? 'read' : descriptor?.effect
               || (FILE_MUTATION_TOOLS.has(toolName) ? 'workspace_write' : MUTATING_TOOLS.has(toolName) ? 'external_write' : 'none');
             let actionRecord = turnLedger?.reserve({ toolName, args, intendedEffect });
             if (actionRecord) actionRecord = turnLedger.start(actionRecord);
@@ -4739,6 +4792,15 @@ export function registerChatRoute(app, {
                   browserAccessBlocked ||= postHooks.blocked || ['authentication_required', 'permission_denied'].includes(observed?.code)
                     || /permission (?:denied|is disabled)|not authorized|sign.in required/i.test(observed?.error || '');
                   if (args.action === 'network') networkAttempted = true;
+                  if (!toolFailed && !postHooks.blocked && isBrowserRead(args.action)) {
+                    if (observed.data?.elements?.length) domObserved = true;
+                    for (const entry of observed.data?.events || []) {
+                      if (entry.status >= 400 || entry.failed) {
+                        tracedFailures.push({ ...entry, observationId: observed.observationId });
+                        if (tracedFailures.length > 24) tracedFailures.shift();
+                      }
+                    }
+                  }
                   if (args.action === 'verify' && passedBrowserVerification(browserVerification)) inconclusiveBrowserRead = false;
                   if (!toolFailed && !postHooks.blocked && args.action === 'snapshot' && observed?.matched > 0) {
                     domObserved = true;
@@ -4757,6 +4819,13 @@ export function registerChatRoute(app, {
                       ? entry.url === reportedUrl
                       : !['image', 'font', 'stylesheet', 'media'].includes(entry.type) && !/\/favicon\.ico$/i.test(entry.url)));
                     if (!observed404) toolContent += '\n[Host] No matching request established. Check the relevant log, then request the exact failing URL if still unknown.';
+                  }
+                }
+                if (tracedFailures.length && toolName === 'fauna_grep' && !toolFailed && !postHooks.blocked && Array.isArray(observed.matches)) {
+                  const candidates = traceSourceCandidates(tracedFailures, observed.matches);
+                  if (candidates.length) {
+                    toolContent += '\n[Host] Candidate request links only. Read the caller and handler before attributing cause: ' + JSON.stringify(candidates);
+                    runStore.append(durableRunId, 'browser.source_candidates', { candidates });
                   }
                 }
                 if (httpDiagnosis && (runsCommand || toolName === 'fauna_read_file' || toolName === 'fauna_grep')) {
@@ -6279,6 +6348,7 @@ export function registerChatRoute(app, {
         if (durableRunId && runStore) runStore.setStatus(durableRunId, 'failed', { error: err.message });
       }
     } finally {
+      if (browserScope) browserApi.release(browserScope);
       if (durableRunId && runStore) {
         try {
           const checkpoint = buildRunCheckpoint(runStore.get(durableRunId), {

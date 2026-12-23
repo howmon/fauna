@@ -62,6 +62,7 @@ app.asar.bak
 !docs/engineering/mattpocock-skills-analysis.md
 !docs/engineering/ruflo-analysis.md
 !docs/engineering/persistent-agent-runtime.md
+!docs/engineering/browser-api-plan.md
 !docs/features-future/factory-implementation.md
 !skills/**/*.md
 services/*

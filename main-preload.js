@@ -91,6 +91,10 @@ contextBridge.exposeInMainWorld('faunaApp', {
   browserNetwork(id) {
     return ipcRenderer.invoke('fauna:browser-network', id);
   },
+  browserApiVersion: process.env.FAUNA_BROWSER_API === '0' ? 0 : 1,
+  browserRead(message) {
+    return ipcRenderer.invoke('fauna:browser-read', message);
+  },
   onChatSuspend(callback) {
     const handler = () => callback();
     ipcRenderer.on('fauna:chat-suspend', handler);
