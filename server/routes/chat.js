@@ -105,7 +105,7 @@ import { buildDesignTaskContext } from '../../design-prompts.js';
 import { formatImageAssetContext, persistConversationImageAssets } from '../lib/attachment-assets.js';
 import { projectCapabilities } from '../lib/capability-projection.js';
 import { correctedPreflight, deploymentObservation, detectAutoVerifyCommand, resolveBrowserExtensionRoot, resolveVerificationRoot, validationCommandKeys } from '../../lib/verification-command.js';
-import { ACTION_APPROVALS, buildTaskRequirements, isImplementationIntent, isLocalDisplayDefect, orchestrationApproval, reportedPageIssue, TASK_FIDELITY_RULES } from '../lib/task-requirements.js';
+import { ACTION_APPROVALS, browserFollowUp, buildTaskRequirements, isImplementationIntent, isLocalDisplayDefect, orchestrationApproval, reportedPageIssue, TASK_FIDELITY_RULES } from '../lib/task-requirements.js';
 import { createDefectEvidence } from '../lib/defect-evidence.js';
 import { coverageContext, createTurnRecovery, EDIT_ACTION } from '../lib/turn-recovery.js';
 import { executionRecoveryHint } from '../lib/execution-recovery.js';
@@ -1196,9 +1196,14 @@ export function registerChatRoute(app, {
       ? runStore.list({ conversationId: _reqConvId, kind: 'chat' }).filter(run =>
         run.id !== requestedRunId && !run.statusOnly && (run.projectId || null) === (projectId || null)) : [];
     const previousRun = !statusOnlyTurn && priorChats[0];
+    const followUp = !noTools && !isCLI && !isProjectSearch && !isDelegation && !bodyHeadlessTask && browserFollowUp(messages);
+    const resumeSignIn = (followUp === 'signin' || followUp === 'signin-proceed') && previousRun?.unfinished?.browserSignIn
+      && previousRun.unfinished.root === verificationProjectRoot && previousRun.taskContext?.intent
+      && (previousRun.status === 'paused' || previousRun.status === 'completed');
+    const checkCurrentTab = resumeSignIn || followUp === 'workflow' || followUp === 'signin-proceed';
     const pendingStatus = statusOnlyTurn && !isolateContext && !isDelegation && !bodyHeadlessTask
       && pendingPageStatus(priorChats, storedConversation?.messages?.length ? [...storedConversation.messages, ...messages] : messages);
-    const unfinished = (previousRun?.status === 'failed' || (approval && previousRun?.unfinished?.actionLimit))
+    const unfinished = (resumeSignIn || previousRun?.status === 'failed' || (approval && previousRun?.unfinished?.actionLimit))
       && previousRun.unfinished?.root === verificationProjectRoot
       ? previousRun.unfinished : null;
     let actionCacheScope = null;
@@ -1656,7 +1661,7 @@ export function registerChatRoute(app, {
         }
         return true;
       };
-      const taskRequirements = buildTaskRequirements(messages, storedConversation, unfinished ? previousRun.taskContext : null);
+      const taskRequirements = buildTaskRequirements(messages, storedConversation, unfinished ? previousRun.taskContext : null, { resumeSignIn });
       const pageIssue = !statusOnlyTurn && !isDelegation && reportedPageIssue(taskRequirements.intent);
       const routeReport = pageIssue?.symptom === '404' && !isImplementationIntent(taskRequirements.intent);
       const httpDiagnosis = (taskRequirements.readOnly || routeReport) && /\b404\b/.test(taskRequirements.intent)
@@ -2029,7 +2034,7 @@ export function registerChatRoute(app, {
       // threshold. Body messages must fit inside `bodyTokenLimit`.
       const systemTokens   = estimateTokens(fullSystem) + (taskRequirementsMessage ? estimateTokens(taskRequirementsMessage) : 0);
       const _budgetToolFlags = computeToolFlags({ messages: intentMessages, systemPrompt, isDelegation, isCLI, noTools, requestProfile: smartAgentV2 ? requestProfile : null });
-      if (inspectNetwork && !isCLI && !noTools) _budgetToolFlags.browser = true;
+      if ((inspectNetwork || checkCurrentTab) && !isCLI && !noTools) _budgetToolFlags.browser = true;
       if (!browserEnabled || projectBrowserDenied) _budgetToolFlags.browser = false;
       if (enableDynamicWidgets) _budgetToolFlags.widget = true;
       const _anticipatedSelfTools = (!isCLI && !noTools && !isProjectSearch)
@@ -3295,7 +3300,7 @@ export function registerChatRoute(app, {
       // Latest user message text — feeds the relevance scorer in
       // compressToolOutput so query-relevant rows survive compression.
       const _lastUserQuery = (() => {
-        if (approval) return taskRequirements.intent;
+        if (approval || resumeSignIn) return taskRequirements.intent;
         for (let i = messages.length - 1; i >= 0; i--) {
           const m = messages[i];
           if (!isUserRequest(m)) continue;
@@ -3354,6 +3359,13 @@ export function registerChatRoute(app, {
         }
       };
       updateBrowserRequirement();
+      const browserRecheck = checkCurrentTab && !isOrchestratorTurn && !_hasSharedBrowserTabContext;
+      let recheckSucceeded = false;
+      let recheckAttempts = 0;
+      if (browserRecheck) {
+        addCatalogTools(['fauna_browser']);
+        allMessages.push({ role: 'system', content: 'Inspect the current internal tab with a snapshot first. A sign-in report is not proof of access. Continue the requested task using fresh evidence. Do not repeat submissions or completed changes.' });
+      }
       const persistBrowserVerification = () => {
         if (projectId && workItemId && browserVerificationRequired) {
           setWorkItemBrowserVerification(projectId, workItemId, browserVerification
@@ -3932,14 +3944,25 @@ export function registerChatRoute(app, {
         }
         // Always consume the pin so it never leaks into a follow-up turn.
         forceToolChoice = null;
-        const networkOnly = pendingBrowserDiagnostic === 'network'
-          || (inspectNetwork && params.tool_choice?.function?.name === 'fauna_browser');
+        const recheckOnly = browserRecheck && !recheckSucceeded && !toolsLockedForFinalResponse && !requiresUserActionThisTurn;
+        if (recheckOnly && (recheckAttempts >= 2 || !llmSupports.tools || !params.tools?.some(t => t.function?.name === 'fauna_browser'))) {
+          const error = 'I could not verify the current browser tab. Open the requested page in the Fauna browser and retry.';
+          send({ type: 'task_result', status: 'BLOCKED', content: error });
+          send({ type: 'done', finish_reason: 'browser_recheck_missing' });
+          break;
+        }
+        if (recheckOnly) {
+          params.tool_choice = { type: 'function', function: { name: 'fauna_browser' } };
+          recheckAttempts++;
+        }
+        const networkOnly = !recheckOnly && (pendingBrowserDiagnostic === 'network'
+          || (inspectNetwork && params.tool_choice?.function?.name === 'fauna_browser'));
         const sourceOnly = pendingBrowserDiagnostic === 'source';
         const searchOnly = pendingBrowserDiagnostic === 'search';
         pendingBrowserDiagnostic = null;
         let diagnosticDispatched = false;
-        const snapshotOnly = displayDefect && !taskActionSucceeded && recovery.count('DEFECT') > 0
-          && params.tool_choice?.function?.name === 'fauna_browser';
+        const snapshotOnly = recheckOnly || (displayDefect && !taskActionSucceeded && recovery.count('DEFECT') > 0
+          && params.tool_choice?.function?.name === 'fauna_browser');
         if (networkOnly || snapshotOnly) {
           params.tools = params.tools.map(tool => tool.function?.name !== 'fauna_browser' ? tool : {
             ...tool, function: { ...tool.function, parameters: { type: 'object', additionalProperties: false,
@@ -4584,6 +4607,10 @@ export function registerChatRoute(app, {
               efficiency.toolOutputChars += toolContent.length;
               const requiredAction = originalAction;
               if (requiredAction && !requiresUserActionThisTurn) {
+                if (durableRunId && requiredAction.id === 'browser-sign-in' && (!args.target || args.target === 'internal')) {
+                  runStore.update(durableRunId, { unfinished: { root: verificationProjectRoot, browserSignIn: true,
+                    browser: browserVerificationRequired, changed: codeMutationUsed || !!resumedWork?.changed, defect: defect.snapshot() } });
+                }
                 const pause = durableRunId && runStore
                   ? runStore.pause(durableRunId, { type: 'user_action', prompt: requiredAction.prompt || requiredAction.title, payload: requiredAction })
                   : null;
@@ -4713,7 +4740,10 @@ export function registerChatRoute(app, {
                     || /permission (?:denied|is disabled)|not authorized|sign.in required/i.test(observed?.error || '');
                   if (args.action === 'network') networkAttempted = true;
                   if (args.action === 'verify' && passedBrowserVerification(browserVerification)) inconclusiveBrowserRead = false;
-                  if (!toolFailed && !postHooks.blocked && args.action === 'snapshot' && observed?.matched > 0) domObserved = true;
+                  if (!toolFailed && !postHooks.blocked && args.action === 'snapshot' && observed?.matched > 0) {
+                    domObserved = true;
+                    if (recheckOnly && observed.ok === true) recheckSucceeded = true;
+                  }
                   if (['evaluate', 'eval', 'extract', 'snapshot'].includes(args.action)) {
                     const missingReturn = ['evaluate', 'eval'].includes(args.action)
                       && /^(?:undefined|\(undefined\))$/.test(String(observed?.result));
@@ -4946,11 +4976,11 @@ export function registerChatRoute(app, {
             const args = scopeSelfToolArgs(toolName,
               normalizeInteractiveAuthCommand(toolName, JSON.parse(tc.function.arguments || '{}')),
               scaffoldIntentCwd || verificationProjectRoot);
-            if (snapshotOnly && (toolName !== 'fauna_browser' || args.action !== 'snapshot' || args.url || (args.target && args.target !== 'internal'))) {
+            if (snapshotOnly && (toolName !== 'fauna_browser' || args.action !== 'snapshot' || args.url || args.tabId || (args.target && args.target !== 'internal'))) {
               allMessages.push({ role: 'tool', tool_call_id: tc.id, content: 'Skipped: this retry allows only a snapshot of the current internal tab.' });
               continue;
             }
-            if ((networkOnly || sourceOnly || searchOnly) && diagnosticDispatched) {
+            if ((snapshotOnly || networkOnly || sourceOnly || searchOnly) && diagnosticDispatched) {
               allMessages.push({ role: 'tool', tool_call_id: tc.id, content: 'Skipped: only one diagnostic read is permitted for this retry.' });
               continue;
             }
@@ -4977,7 +5007,7 @@ export function registerChatRoute(app, {
               allMessages.push({ role: 'tool', tool_call_id: tc.id, content: 'Skipped: this diagnostic retry permits only internal network inspection.' });
               continue;
             }
-            if (networkOnly || sourceOnly || searchOnly) diagnosticDispatched = true;
+            if (snapshotOnly || networkOnly || sourceOnly || searchOnly) diagnosticDispatched = true;
             if (toolName === 'fauna_test_results' && !args.output) {
               args.command ||= 'npm test';
               args.cwd ||= verificationProjectRoot;
@@ -5361,6 +5391,16 @@ export function registerChatRoute(app, {
             send({ type: 'done', finish_reason: 'empty_response', usage: streamUsage || null,
               reasoning: sawReasoning ? { durationSeconds: reasoningStart ? Math.round((Date.now() - reasoningStart) / 1000) : null } : null });
             continueLoop = false;
+          } else if (recheckOnly && !recheckSucceeded) {
+            if (recheckAttempts === 1 && !browserAccessBlocked && params.tools?.length) {
+              retry('RECHECK', 'Inspect the current tab with a snapshot now. Do not claim access or failure from a previous turn.');
+            } else {
+              const error = 'I could not verify the current browser tab. Open the requested page in the Fauna browser and retry.';
+              sendContent(error);
+              send({ type: 'task_result', status: 'BLOCKED', content: error });
+              send({ type: 'done', finish_reason: 'browser_recheck_missing' });
+              continueLoop = false;
+            }
           } else if (approval && !taskActionSucceeded && !isOrchestratorTurn
             && !(resumedActionBlocked && /^BLOCKED\s*:/i.test(visible) && hasBlockedEvidence(visible))) {
             if (params.tools?.length && !recovery.count('RESUME')) {

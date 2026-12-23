@@ -445,6 +445,54 @@ describe('POST /api/chat lifecycle hooks', () => {
     expect(runStore.get('blank').status).toBe('failed');
   });
 
+  it.each(['logged in', 'Continue the unfinished task.'])('restores a sign-in pause and checks the tab after %s', async response => {
+    vi.stubEnv('FAUNA_SMART_AGENT_V2', '1');
+    onTestFinished(() => vi.unstubAllEnvs());
+    llm.supportsTools = true;
+    const runStore = createRunStore({ configDir: workspaceRoot });
+    registerChatRoute(app, { ...makeDeps(workspaceRoot), runStore });
+    const url = 'http://127.0.0.1:43127/invoice';
+    const report = 'created an invoice of 150k but it shows 0 in the amount ' + url;
+    const submit = (runId, content, result) => app.invoke('POST', '/api/chat', {
+      body: { runId, conversationId: 'invoice-login', taskCwd: workspaceRoot, messages: [{ role: 'user', content }] },
+      onEvent(event) {
+        if (event.type === 'client_tool_pending') void app.invoke('POST', '/api/client-tool-result', {
+          body: { callId: event.callId, result },
+        });
+      },
+    });
+    const items = [{ id: 1, title: 'Reproduce invoice mismatch', status: 'in-progress' }];
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_plan', { items }, 'plan'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_browser', { action: 'navigate', url }, 'open'))
+      .mockImplementation(() => mockStopStream('Waiting for sign in.'));
+    await submit('login', report, { ok: false, code: 'authentication_required' });
+    const paused = runStore.get('login');
+    expect(paused.status).toBe('paused');
+    runStore.resolvePause('login', paused.pause.id, { decision: 'responded', response });
+    runStore.setStatus('login', 'completed', { resumedBy: 'user' });
+    llm.create.mockReset().mockResolvedValueOnce(mockStopStream('The invoice page still is not reachable. I am reloading it.'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_browser', { action: 'snapshot' }, 'inspect'))
+      .mockImplementation(() => mockStopStream('BLOCKED: The invoice row is missing.'));
+    const events = parseSse((await submit('after-login', response, { ok: true, matched: 12, url })).chunks);
+    expect(runStore.get('after-login')).toMatchObject({ taskContext: { continuation: true, goal: report, displayTarget: url },
+      taskPlan: { items: [expect.objectContaining({ title: items[0].title })] } });
+    expect(llm.create.mock.calls[0][0].tool_choice?.function.name).toBe('fauna_browser');
+    expect(events.some(e => e.browserResult?.matched === 12)).toBe(true);
+    expect(events.some(e => e.content?.includes('reloading it'))).toBe(false);
+  });
+
+  it.each(['logged in manually, proceed', 'Retry the invoice workflow'])('does not publish actionless workflow progress for %s', async content => {
+    llm.supportsTools = true;
+    llm.create.mockImplementation(() => mockStopStream('The session is available. I’m re-running the invoice workflow.'));
+    const res = await app.invoke('POST', '/api/chat', { body: { taskCwd: workspaceRoot, messages: [
+      { role: 'user', content: 'logged in manually, proceed' }, { role: 'assistant', content: 'Proceeding.' }, { role: 'user', content },
+    ] } });
+    const events = parseSse(res.chunks);
+    expect(llm.create).toHaveBeenCalledTimes(2);
+    expect(events.some(e => e.content?.includes('session is available'))).toBe(false);
+    expect(events.at(-1).finish_reason).toBe('browser_recheck_missing');
+  });
+
   it('checks network and project evidence before accepting a DOM blocker after an undefined evaluation', async () => {
     llm.supportsTools = true;
     const file = path.join(workspaceRoot, 'InvoiceController.php');

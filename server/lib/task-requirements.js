@@ -125,7 +125,18 @@ function isRetry(text) {
   return RETRY_FEEDBACK.test(text) || /^why haven['’]t you fixed (?:it|this) but [^.!?]{1,60}[.!? ]*$/i.test(text);
 }
 
-export function buildTaskRequirements(messages = [], stored = null, pendingTask = null) {
+export function browserFollowUp(messages) {
+  const text = textOf(messages.findLast(message => message?.role === 'user'));
+  if (/^(?:continue(?: the unfinished task)?|proceed)[.! ]*$/i.test(text)) return 'signin';
+  const signIn = /^(?:i(?:['’]ve| have|['’]m| am)?\s+)?(?:logged|signed) in(?: manually)?(?: now)?(?:[,.]?\s+(proceed|continue|retry))?[.! ]*$/i.exec(text);
+  if (signIn) return signIn[1] ? 'signin-proceed' : 'signin';
+  if (!/^retry (?:the )?(?:[\w-]+ ){0,4}(?:workflow|browser check|browser flow)[.! ]*$/i.test(text)
+    || /\b(?:ci|github|deployment|pipeline|build)\b/i.test(text)) return null;
+  const preceding = messages.filter(isUserRequest).at(-2);
+  return /\b(?:browser|page|form|ui)\b/i.test(text) || /\b(?:logged|signed) in\b/i.test(textOf(preceding)) ? 'workflow' : null;
+}
+
+export function buildTaskRequirements(messages = [], stored = null, pendingTask = null, { resumeSignIn = false } = {}) {
   const requests = new Map();
   const histories = [];
   for (const field of ['archivedMessages', 'messages']) {
@@ -148,7 +159,7 @@ export function buildTaskRequirements(messages = [], stored = null, pendingTask 
   const approval = approvalKind(latest);
   let retry = false;
   let historyOnly = false;
-  if (pendingTask?.requirements?.length && (approval || isRetry(latest) || /^(?:continue|keep going|proceed)[.! ]*$/i.test(latest))) {
+  if (pendingTask?.requirements?.length && (resumeSignIn || approval || isRetry(latest) || /^(?:continue|keep going|proceed)[.! ]*$/i.test(latest))) {
     retained.splice(0, retained.length, ...pendingTask.requirements);
     retry = true;
     historyOnly = !!pendingTask.historyOnly;
@@ -176,7 +187,7 @@ export function buildTaskRequirements(messages = [], stored = null, pendingTask 
   const pageClarification = PAGE_CLARIFICATION.test(latest) && activeBounded.length === 2
     && READ_ONLY_FOLLOWUP.test(activeBounded[0]) && /\b404\b/.test(activeBounded[0]);
   const refinement = TASK_REFINEMENT.test(latest) || pageClarification;
-  const current = approval && pendingTask?.intent ? pendingTask.intent
+  const current = (approval || resumeSignIn) && pendingTask?.intent ? pendingTask.intent
     : continuation || refinement ? activeBounded.join('\n') : latest;
   const intent = target && !/https?:\/\//i.test(current) && displayMismatch(current) ? `${current}\n${target}` : current;
   const truncated = retained.some(text => text.includes('[request middle omitted]'))
