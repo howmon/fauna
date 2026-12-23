@@ -2464,6 +2464,11 @@ async function streamResponse(conv, execution, queuedItem) {
             }
             renderMessageQueue(conv);
           }
+          if (evt.type === 'task_context' && evt.turnIntent === 'execute' && evt.taskContext?.displayTarget && evt.runId === conv._activeRunId
+            && ownsRun() && conv._activeTurnIntent === 'answer' && durableUser?.turnId === conv._activeTurnId) {
+            conv._activeTurnIntent = 'execute';
+            durableUser.turnIntent = 'execute';
+          }
           if (evt.type === 'steer_applied') applyMessageSteer(conv, evt);
           if (evt.type === 'error' && ['conversation_busy', 'duplicate_run', 'run_creation_failed', 'action_outcome_unknown'].includes(evt.code)) {
             if (conv._messageQueue?.length) conv._queuePaused = true;

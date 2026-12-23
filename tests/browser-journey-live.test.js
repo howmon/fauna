@@ -179,6 +179,9 @@ it('runs Fauna journey code against a real rendered theme fixture, detecting mis
       { action: 'assert', selector: '#amount', property: 'text', expected: '0' },
     ] };
     const observed = await sandbox._verifyBrowserJourney(display, 'a');
+    expect(await sandbox._verifyBrowserJourney({ ...display, steps: [
+      { action: 'assert', selector: '#amount', property: 'visible', expected: true },
+    ] }, 'a')).toMatchObject({ ok: false, code: 'invalid_display_assertion' });
     expect(passedBrowserVerification(observed)).toBe(false);
     expect(passedBrowserVerification(observed, { allowDisplay: true })).toBe(true);
     await page.evaluate(() => {

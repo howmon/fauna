@@ -1925,6 +1925,7 @@ async function _verifyBrowserJourney(action, convId) {
       if (!step || !/^(?:click|type|select|hover|press|wait-for-drop|assert)$/.test(step.action) || (step.action !== 'press' && !step.selector)) throw new Error('Invalid journey step');
       if (display && (step.action !== 'assert' || !['text', 'value'].includes(step.property)
         || typeof step.expected !== 'string' || !step.expected.trim())) {
+        evidence.code = 'invalid_display_assertion';
         throw new Error('Display verification requires an exact text or value assertion on one visible element');
       }
       if (step.action !== 'assert') interacted = true;

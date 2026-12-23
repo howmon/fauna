@@ -1,4 +1,4 @@
-import { isLocalDisplayDefect } from './task-requirements.js';
+import { contextualDisplayDefect } from './task-requirements.js';
 
 const STATUS_RE = /^(?:status|progress|where (?:are we|did we get to)|what(?:'s| is) (?:running|left|the status))\??$/i;
 const CANCEL_RE = /^(?:cancel|stop|abort|never mind|nevermind)(?:\s+(?:it|that|the task))?[.!]?$/i;
@@ -48,9 +48,9 @@ function classifyTaskKind(text, previousTask, turnIntent) {
   return 'conversation';
 }
 
-export function profileRequest({ messages, previousTask = null, noTools = false } = {}) {
+export function profileRequest({ messages = [], previousTask = null, noTools = false, stored = null } = {}) {
   const text = latestUserText(messages);
-  const displayDefect = !noTools && isLocalDisplayDefect(text);
+  const displayDefect = !noTools && contextualDisplayDefect(messages, stored);
   const turnIntent = displayDefect ? 'execute' : classifyTurnIntent(text, previousTask);
   const taskKind = displayDefect ? 'engineering' : classifyTaskKind(text, previousTask, turnIntent);
   const mutating = turnIntent === 'execute';

@@ -105,7 +105,7 @@ import { buildDesignTaskContext } from '../../design-prompts.js';
 import { formatImageAssetContext, persistConversationImageAssets } from '../lib/attachment-assets.js';
 import { projectCapabilities } from '../lib/capability-projection.js';
 import { correctedPreflight, deploymentObservation, detectAutoVerifyCommand, resolveBrowserExtensionRoot, resolveVerificationRoot, validationCommandKeys } from '../../lib/verification-command.js';
-import { ACTION_APPROVALS, buildTaskRequirements, isImplementationIntent, isLocalDisplayDefect, orchestrationApproval, TASK_FIDELITY_RULES } from '../lib/task-requirements.js';
+import { ACTION_APPROVALS, buildTaskRequirements, isImplementationIntent, isLocalDisplayDefect, orchestrationApproval, reportedPageIssue, TASK_FIDELITY_RULES } from '../lib/task-requirements.js';
 import { createDefectEvidence } from '../lib/defect-evidence.js';
 import { coverageContext, createTurnRecovery, EDIT_ACTION } from '../lib/turn-recovery.js';
 import { executionRecoveryHint } from '../lib/execution-recovery.js';
@@ -138,6 +138,42 @@ export function isStatusOnlyTurn(messages = []) {
     .replace(/\n\n\[Current date and time:[\s\S]*?\]\s*$/u, '')
     .trim();
   return /^(?:where are we|what(?:'s| is) the (?:status|progress)|status(?: update)?|progress(?: update)?|what remains|what(?:'s| is) left|how far (?:are we|did you get)|give me (?:a )?(?:status|progress) update|update me)(?:\?|\.|!|\s)*$/i.test(visible);
+}
+
+function pendingPageStatus(runs, messages) {
+  const seen = new Set();
+  const lines = [];
+  const issues = runs.map(run => {
+    if (run.pageIssue) return { ...run.pageIssue, verified: run.pageIssue.verified && run.status === 'completed' };
+    return run.unfinished?.browser && reportedPageIssue(run.taskContext?.intent || '');
+  });
+  // Older exports lack run receipts. A failed check can keep work pending,
+  // but assistant prose is never evidence of a successful verification.
+  for (let i = messages.length - 1; i > 0; i--) {
+    const reply = messages[i];
+    const request = messages[i - 1];
+    if (reply.role !== 'assistant' || request.role !== 'user' || typeof request.content !== 'string') continue;
+    if (reply.taskOutcome?.status !== 'BLOCKED' && !/^Error: Completion blocked: mandatory in-app browser verification/i.test(reply.content)) continue;
+    const issue = reportedPageIssue(request.content.split('\n\n[')[0]);
+    if (issue) issues.push(issue);
+  }
+  for (const issue of issues) {
+    if (!issue) continue;
+    const key = `${issue.target} ${issue.symptom}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (issue.verified) continue;
+    const reason = {
+      authentication_required: 'The browser reached sign-in, not the requested page.',
+      journey_setup_failed: 'The browser check could not start.',
+      invalid_display_assertion: 'The display assertion was invalid; the page was not checked.',
+      dom_mismatch: 'The visible result did not match the expected value.',
+      unexpected_redirect: 'The browser reached a different page.',
+    }[issue.code] || 'No matching browser verification passed.';
+    lines.push(`- ${new URL(issue.target).pathname} (${issue.symptom}): unverified. ${reason}`);
+  }
+  return lines.length ? ['Pending browser checks:', ...lines,
+    'Passing tests or a working asset do not verify the page. Check the affected page in the original browser session.'].join('\n') : '';
 }
 
 export function buildStatusProcessContext(snapshot, { conversationId, projectId } = {}) {
@@ -1033,7 +1069,6 @@ export function registerChatRoute(app, {
         selectedFigmaFileKeys = [], runId: requestedRunId = null } = req.body;
     const actionSessionId = String(req.body?.conversationId || requestedRunId || crypto.randomUUID());
     const smartAgentV2 = smartAgentArchitectureEnabled();
-    let requestProfile = profileRequest({ messages, noTools });
     const statusOnlyTurn = isStatusOnlyTurn(messages);
     const efficiencyStartedAt = Date.now();
     const meter = createPromptMeter();
@@ -1067,6 +1102,17 @@ export function registerChatRoute(app, {
     const useFigmaMCP = inheritedTelegramPermissions ? inheritedTelegramPermissions.figma === true : bodyUseFigmaMCP;
     if (inheritedTelegramPermissions?.agentPermissions) req.body.agentPermissions = inheritedTelegramPermissions.agentPermissions;
     const isolateContext = isolatedContext === true || clientContext === 'automation-generator';
+    const _reqConvId = req.body?.conversationId || null;
+    let stored = null;
+    if (!isolateContext && !isDelegation && conversationStore && _reqConvId) {
+      try { stored = await conversationStore.get(_reqConvId); }
+      catch (error) {
+        console.error('[chat] Conversation lookup failed:', error.message);
+        return res.status(500).json({ error: 'Unable to load conversation history.' });
+      }
+    }
+    const storedConversation = (stored?.projectId || null) === (projectId || null) ? stored : null;
+    let requestProfile = profileRequest({ messages, noTools, stored: storedConversation });
     const isProjectSearch = clientContext === 'project-search';
 
     // Effective autonomous-mode flag — explicit body value wins, then project
@@ -1146,9 +1192,12 @@ export function registerChatRoute(app, {
       ? recoveryFingerprint(req.body, verificationProjectRoot) : null;
     const interrupted = recovering && requestedRunId && runStore?.get(requestedRunId);
     if (recovering && !interrupted) return res.status(409).json({ code: 'resume_conflict' });
-    const previousRun = !isDelegation && !bodyHeadlessTask && !noTools && !statusOnlyTurn && req.body?.conversationId && runStore
-      ? runStore.list({ conversationId: req.body.conversationId, kind: 'chat' }).find(run =>
-        run.id !== requestedRunId && (run.projectId || null) === (projectId || null)) : null;
+    const priorChats = !isDelegation && !bodyHeadlessTask && (!noTools || statusOnlyTurn) && _reqConvId && runStore
+      ? runStore.list({ conversationId: _reqConvId, kind: 'chat' }).filter(run =>
+        run.id !== requestedRunId && !run.statusOnly && (run.projectId || null) === (projectId || null)) : [];
+    const previousRun = !statusOnlyTurn && priorChats[0];
+    const pendingStatus = statusOnlyTurn && !isolateContext && !isDelegation && !bodyHeadlessTask
+      && pendingPageStatus(priorChats, storedConversation?.messages?.length ? [...storedConversation.messages, ...messages] : messages);
     const unfinished = (previousRun?.status === 'failed' || (approval && previousRun?.unfinished?.actionLimit))
       && previousRun.unfinished?.root === verificationProjectRoot
       ? previousRun.unfinished : null;
@@ -1243,7 +1292,6 @@ export function registerChatRoute(app, {
 
     // Per-request file-edit tracking for Keep/Undo bar
     const _turnEdits = [];
-    const _reqConvId = req.body?.conversationId || null;
     let durableRun = null;
     if (runStore) {
       try {
@@ -1297,6 +1345,7 @@ export function registerChatRoute(app, {
       sessionActionLimiter.allowUnlimited(actionSessionId);
     }
     const durableRunId = durableRun?.id || null;
+    if (durableRunId && statusOnlyTurn) runStore.update(durableRunId, { statusOnly: true });
     if (durableRunId && smartAgentV2) {
       runStore.update(durableRunId, { schemaVersion: 2, requestProfile, taskScope: { ...taskScope, roots: [...taskScope.roots] } });
     }
@@ -1450,6 +1499,13 @@ export function registerChatRoute(app, {
     res.on('close', () => clearInterval(_sseHeartbeat));
 
     try {
+      if (pendingStatus) {
+        send({ type: 'content', content: pendingStatus });
+        send({ type: 'done', finish_reason: 'stop' });
+        if (durableRunId) runStore.setStatus(durableRunId, 'completed');
+        res.end();
+        return;
+      }
       // Resolve provider — req.body.llm picks an explicit provider/baseURL/
       // apiKey (sent by the UI when a Local model is selected). Falls back to
       // saved local-llm.json, then to Copilot. `llmSupports` is the merged
@@ -1578,10 +1634,7 @@ export function registerChatRoute(app, {
       // Build system prompt — append project context, facts memory, context summary and browser context.
       let effectiveContextSummary = contextSummary;
       let effectiveContextSummaryAnchor = contextSummaryAnchor;
-      let storedConversation = null;
-      if (!isolateContext && !isDelegation && conversationStore && req.body?.conversationId) {
-        const stored = await conversationStore.get(req.body.conversationId);
-        storedConversation = stored;
+      if (storedConversation) {
         if (stored?.contextSummary &&
             (!effectiveContextSummary ||
               (stored.contextSummaryUpdatedAt || 0) > (req.body.contextSummaryUpdatedAt || 0))) {
@@ -1604,7 +1657,9 @@ export function registerChatRoute(app, {
         return true;
       };
       const taskRequirements = buildTaskRequirements(messages, storedConversation, unfinished ? previousRun.taskContext : null);
-      const httpDiagnosis = taskRequirements.readOnly && /\b404\b/.test(taskRequirements.intent)
+      const pageIssue = !statusOnlyTurn && !isDelegation && reportedPageIssue(taskRequirements.intent);
+      const routeReport = pageIssue?.symptom === '404' && !isImplementationIntent(taskRequirements.intent);
+      const httpDiagnosis = (taskRequirements.readOnly || routeReport) && /\b404\b/.test(taskRequirements.intent)
         && /\b(?:logs?|request|route|page|browser|http|url)\b/i.test(taskRequirements.intent);
       const inspectNetwork = httpDiagnosis && !/\b(?:logs? only|only (?:check |read )?(?:the )?(?:storage )?logs?|(?:do not|don't|no|without).{0,24}browser)\b/i.test(taskRequirements.intent);
       const reportedUrl = httpDiagnosis && taskRequirements.intent.match(/https?:\/\/[^\s?#]+/i)?.[0];
@@ -1618,8 +1673,8 @@ export function registerChatRoute(app, {
       const intentMessages = taskRequirementsMessage && taskRequirements.intent
         ? [...messages, { role: 'user', content: taskRequirements.intent }] : messages;
       if (durableRunId && taskRequirementsMessage) {
-        runStore.update(durableRunId, { taskContext: taskRequirements.state });
-        send({ type: 'task_context', taskContext: taskRequirements.state });
+        runStore.update(durableRunId, { taskContext: taskRequirements.state, ...(pageIssue ? { pageIssue } : {}) });
+        send({ type: 'task_context', taskContext: taskRequirements.state, turnIntent: requestProfile.turnIntent });
       }
       // Facts are scoped to the active project (with global facts always included);
       // this prevents project A's preferences from leaking into project B.
@@ -3244,9 +3299,12 @@ export function registerChatRoute(app, {
       })();
       const _hasSharedBrowserTabContext = /\[(?:Resolved live browser tab context|Same browser tab\(s\) as the previous turn|Browser-extension tab attached)/i.test(_lastUserQuery);
       const displayDefect = !noTools && !isDelegation && !taskRequirements.readOnly && isLocalDisplayDefect(taskRequirements.intent);
+      if (displayDefect && taskRequirements.state.displayTarget) allMessages.push({ role: 'system', content:
+        `Reported page: ${taskRequirements.state.displayTarget}. Reproduce the current field mismatch on this page. Prior values and unrelated route or asset checks are not proof. Do not create or submit records without authorization.` });
       const defect = createDefectEvidence({ intent: taskRequirements.intent, root: verificationProjectRoot, displayDefect,
         sharedTab: _hasSharedBrowserTabContext, previous: resumedWork?.defect });
-      allowDisplay = defect.allowDisplay && req.body?.requireBrowserVerification !== true;
+      allowDisplay = (defect.allowDisplay || (routeReport && !_hasSharedBrowserTabContext && !/\b(?:click|submit|upload|select|e2e|end.to.end)\b/i.test(taskRequirements.intent)))
+        && req.body?.requireBrowserVerification !== true;
       if (allowDisplay) allMessages.push({ role: 'system', content:
         'For the reported display mismatch, navigate to the exact page and use fauna_browser snapshot to identify the correct row. Use verify with mode:"display" and a single visible element text/value assertion for the expected value before and after repair. Do not create another record or click unrelated controls.' });
       if (taskRequirements.state.historyOnly) allMessages.push({ role: 'system', content:
@@ -3269,7 +3327,7 @@ export function registerChatRoute(app, {
         && (displayDefect || (_writeIntentTurn && (_mustExecuteZeroToolIntent
           || (isImplementationIntent(taskRequirements.intent) && requestProfile.taskKind === 'engineering'))));
       let uiChangeDetected = displayDefect || (!smartAgentV2 && (_writeIntentTurn || autonomousMode) && isUiChange(_lastUserQuery));
-      let browserVerificationForced = req.body?.requireBrowserVerification === true
+      let browserVerificationForced = req.body?.requireBrowserVerification === true || (pageIssue?.symptom === '404' && !noTools && !taskRequirements.readOnly)
         || resumedWork?.browser === true
         || /\b(?:e2e|end.to.end|live (?:browser|extension|ui)|in.app browser)\b/i.test(_lastUserQuery);
       let extensionRoot = null;
@@ -3460,7 +3518,7 @@ export function registerChatRoute(app, {
       };
       const toolCallsSeen = new Map(); // deduplicate identical calls
       let requiresUserActionThisTurn = null;
-      let resumedActionSucceeded = false;
+      let taskActionSucceeded = false;
       let resumedActionBlocked = false;
       if (httpDiagnosis) allMessages.push({ role: 'system', content:
         'Diagnose the reported 404 only. Read recent application or access logs. ' +
@@ -3853,7 +3911,7 @@ export function registerChatRoute(app, {
         // when the named tool actually exists in the current tool set — a
         // missing name silently degrades to no constraint rather than a hard
         // 400 from the upstream provider.
-        if (approval && !resumedActionSucceeded && !resumedActionBlocked && !isOrchestratorTurn && params.tools?.length
+        if (approval && !taskActionSucceeded && !resumedActionBlocked && !isOrchestratorTurn && params.tools?.length
           && !params.tool_choice && !forceToolChoice && (recovery.count('RESUME') || emptyFinalNudgeFired || noOutputStreamRetries)) {
           const pending = resumedWork?.pendingTool;
           const preferred = inspectNetwork && !networkAttempted ? 'fauna_browser' : pending;
@@ -3867,10 +3925,12 @@ export function registerChatRoute(app, {
         // Always consume the pin so it never leaks into a follow-up turn.
         forceToolChoice = null;
         const networkOnly = inspectNetwork && params.tool_choice?.function?.name === 'fauna_browser';
-        if (networkOnly) {
+        const snapshotOnly = displayDefect && !taskActionSucceeded && recovery.count('DEFECT') > 0
+          && params.tool_choice?.function?.name === 'fauna_browser';
+        if (networkOnly || snapshotOnly) {
           params.tools = params.tools.map(tool => tool.function?.name !== 'fauna_browser' ? tool : {
             ...tool, function: { ...tool.function, parameters: { type: 'object', additionalProperties: false,
-              properties: { action: { type: 'string', enum: ['network'] } }, required: ['action'] } },
+              properties: { action: { type: 'string', enum: [networkOnly ? 'network' : 'snapshot'] } }, required: ['action'] } },
           });
         }
         // Capability gating for non-Copilot providers. Most local
@@ -3967,7 +4027,7 @@ export function registerChatRoute(app, {
         let reasoningStart = null;
         let emittedTextThisIteration = false;
         // A rejected candidate must never reach SSE, durable replay or the widget renderer.
-        const holdAnswer = !!(approval || autonomousMode || taskCoverage?.hasItems() || coverageRejection || planRejection
+        const holdAnswer = !!(approval || (requiresImplementation && !noTools) || autonomousMode || taskCoverage?.hasItems() || coverageRejection || planRejection
           || taskPlan?.items.some(item => item.dependsOn?.length)
           || browserVerificationRequired || codeMutationUsed || continuedText
           || (params.tools?.length && !statusOnlyTurn && !isOrchestratorTurn));
@@ -4434,6 +4494,7 @@ export function registerChatRoute(app, {
                 if (message) allMessages.push({ role: 'system', content: String(message) });
               }
               if (postHooks.blocked) {
+                toolFailed = true;
                 result = JSON.stringify({ ok: false, error: postHooks.stopReason || 'PostToolUse hook blocked this tool result.' });
               }
 
@@ -4607,6 +4668,9 @@ export function registerChatRoute(app, {
               if (toolName === 'fauna_browser' && args?.action === 'verify') {
                 try { browserVerification = JSON.parse(originalToolContent); }
                 catch (_) { browserVerification = { ok: false, error: 'Invalid browser verification output' }; }
+                if (pageIssue && browserVerification?.ok && browserVerification.url !== pageIssue.target) {
+                  browserVerification = { ok: false, code: 'target_changed', error: 'Verification must cover the reported page, not a different URL.' };
+                }
                 if (postHooks.blocked || toolFailed || !passedBrowserVerification(browserVerification)) {
                   browserVerification = { ...browserVerification, ok: false };
                 }
@@ -4638,7 +4702,10 @@ export function registerChatRoute(app, {
                   if (/(?:\.log\b|\blogs?\/|\bjournalctl\b)/i.test(source || '') && observed?.code !== 'USE_INDEXED_SEARCH') logAttempted = true;
                   const output = runsCommand ? observed?.stdout : observed?.content || (Array.isArray(observed?.matches)
                     ? observed.matches.map(hit => hit?.text).join('\n') : '');
-                  if (!toolFailed) observed404 ||= /HTTP\/[\d.]+[" ]+\s*404\b|\b(?:status|status_code)["':= ]+404\b/i.test(output || '');
+                  if (!toolFailed) observed404 ||= String(output || '').split('\n').some(line =>
+                    /HTTP\/[\d.]+[" ]+\s*404\b|\b(?:status|status_code)["':= ]+404\b/i.test(line)
+                    && (!reportedUrl || (URL.canParse(reportedUrl) && line.split(/[\s"'?]+/).some(token =>
+                      token === reportedUrl || token === new URL(reportedUrl).pathname))));
                   if (logAttempted && inspectNetwork && !observed404 && !networkAttempted && !forceToolChoice
                     && !isOrchestratorTurn && mcpTools?.some(tool => tool.function?.name === 'fauna_browser')) {
                     forceToolChoice = 'fauna_browser';
@@ -4796,10 +4863,10 @@ export function registerChatRoute(app, {
                 });
               }
               if (toolFailed) toolFailureObserved = true;
-              if (approval && !ACTION_BUDGET_EXEMPT_TOOLS.has(toolName)
+              if (!ACTION_BUDGET_EXEMPT_TOOLS.has(toolName)
                 && !['fauna_get_skill', 'fauna_list_skills', 'fauna_tool_search'].includes(toolName)) {
                 if (toolFailed) resumedActionBlocked = true;
-                else resumedActionSucceeded = true;
+                else taskActionSucceeded = true;
               }
               if (actionRecord) turnLedger.settle(actionRecord, toolFailed ? 'failed' : 'completed', { observedEffect });
               clearInterval(toolProgressTimer);
@@ -4844,6 +4911,10 @@ export function registerChatRoute(app, {
             const args = scopeSelfToolArgs(toolName,
               normalizeInteractiveAuthCommand(toolName, JSON.parse(tc.function.arguments || '{}')),
               scaffoldIntentCwd || verificationProjectRoot);
+            if (snapshotOnly && (toolName !== 'fauna_browser' || args.action !== 'snapshot' || args.url || (args.target && args.target !== 'internal'))) {
+              allMessages.push({ role: 'tool', tool_call_id: tc.id, content: 'Skipped: this retry allows only a snapshot of the current internal tab.' });
+              continue;
+            }
             if (networkOnly && (toolName !== 'fauna_browser' || args.action !== 'network' || (args.target && args.target !== 'internal'))) {
               allMessages.push({ role: 'tool', tool_call_id: tc.id, content: 'Skipped: this diagnostic retry permits only internal network inspection.' });
               continue;
@@ -5235,7 +5306,7 @@ export function registerChatRoute(app, {
             send({ type: 'done', finish_reason: 'empty_response', usage: streamUsage || null,
               reasoning: sawReasoning ? { durationSeconds: reasoningStart ? Math.round((Date.now() - reasoningStart) / 1000) : null } : null });
             continueLoop = false;
-          } else if (approval && !resumedActionSucceeded && !isOrchestratorTurn
+          } else if (approval && !taskActionSucceeded && !isOrchestratorTurn
             && !(resumedActionBlocked && /^BLOCKED\s*:/i.test(visible) && hasBlockedEvidence(visible))) {
             if (params.tools?.length && !recovery.count('RESUME')) {
               retry('RESUME', inspectNetwork && !networkAttempted && params.tools.some(t => t.function?.name === 'fauna_browser')
@@ -5269,6 +5340,7 @@ export function registerChatRoute(app, {
           // investigation-only final answer.
           } else if (defectIssue && !(completionRequested && (coverageRejection || promisedAt === toolCallCount))) {
             if (recovery.count('DEFECT') < 2) {
+              if (displayDefect && !taskActionSucceeded && !recovery.count('DEFECT') && diagnosticOptions(params.tools).browser) forceToolChoice = 'fauna_browser';
               retry('DEFECT', defectIssue);
             } else {
               send({ type: 'error', code: 'defect_unverified', error: defectIssue });
@@ -5479,7 +5551,7 @@ export function registerChatRoute(app, {
                 ? 'Replay the original display verification on the same page and tab with the same exact text/value assertion. Inspect snapshot first if needed.'
                 : 'UI changes REQUIRE live ad-hoc fauna_browser verify: replay affected journey in-app after edits. Inspect snapshot first. Assert DOM, real theme/style or rect for layout; check console. If unavailable report BLOCKED.');
             }
-          } else if (completionRequested && (autonomousMode || (params.tools?.length && (requiresImplementation || inspectionOnlyNudges > 0)))
+          } else if (completionRequested && (autonomousMode || (requiresImplementation && !noTools) || (params.tools?.length && inspectionOnlyNudges > 0))
             && _writeIntentTurn
             && (!managementToolUsed || codeMutationUsed) && !mutatingToolUsed) {
             if (inspectionOnlyNudges < 2) {
@@ -6048,6 +6120,9 @@ export function registerChatRoute(app, {
       console.log('[chat] efficiency ' + JSON.stringify(efficiencySummary));
       if (_traceLedgerFile) tracer.done({ aborted: upstreamAbort.signal.aborted, totalTurns: efficiency.modelRounds, totalTools: toolCallCount, durationMs: Date.now() - autonomousStartedAt });
       if (durableRunId && runStore && !requiresUserActionThisTurn) {
+        if (pageIssue) runStore.update(durableRunId, { pageIssue: { ...pageIssue,
+          code: browserVerification?.code, verified: !blockedResult && passedBrowserVerification(browserVerification)
+            && browserVerification.url === pageIssue.target } });
         const verification = browserVerificationRequired
           ? { ...(qaResultSummary || {}), browser: browserVerification,
             ok: qaResultSummary?.ok !== false && passedBrowserVerification(browserVerification) }

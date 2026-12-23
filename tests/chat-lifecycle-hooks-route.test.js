@@ -1403,6 +1403,52 @@ describe('POST /api/chat lifecycle hooks', () => {
       .toEqual(['BLOCKED: The test environment is offline.']);
   });
 
+  it('does not publish an actionless answer after the user returns to an older defect, and keeps separate page checks pending', async () => {
+    vi.stubEnv('FAUNA_SMART_AGENT_V2', '1');
+    onTestFinished(() => vi.unstubAllEnvs());
+    const runStore = createRunStore({ configDir: workspaceRoot });
+    const url = 'http://127.0.0.1:43127/invoice';
+    const user = content => ({ role: 'user', content });
+    const history = [user('Created an invoice of 150k but it shows 0 in the amount ' + url),
+      user('check the storage log and see why i got the 404 i have now'), user(url + ' its a 404')];
+    const conversationStore = createConversationStore({ configDir: workspaceRoot });
+    await conversationStore.put('invoices', { id: 'invoices', messages: history });
+    registerChatRoute(app, { ...makeDeps(workspaceRoot), runStore, conversationStore });
+    llm.supportsTools = true;
+    const submit = (runId, text) => app.invoke('POST', '/api/chat', {
+      body: { conversationId: 'invoices', runId, taskCwd: workspaceRoot, messages: [user(text)] },
+      onEvent(event) {
+        if (event.type === 'client_tool_pending') void app.invoke('POST', '/api/client-tool-result', {
+          body: { callId: event.callId, result: { ok: false, code: 'invalid_display_assertion', error: 'Invalid display assertion' } },
+        });
+      },
+    });
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_browser', { action: 'verify', url, mode: 'display',
+      steps: [{ action: 'assert', selector: '#table', property: 'visible', expected: true }] }))
+      .mockImplementation(() => mockStopStream('The invoice route is working. Only the PDF had a 404.'));
+    await submit('route', url + ' its a 404');
+    expect(runStore.get('route')).toMatchObject({ status: 'failed', pageIssue: { symptom: '404', verified: false } });
+    llm.create.mockClear();
+    const status = parseSse((await submit('status', 'where are we?')).chunks).find(e => e.type === 'content');
+    expect(status.content).toContain('/invoice (404): unverified');
+    expect(status.content).toContain('display assertion was invalid');
+    expect(llm.create).not.toHaveBeenCalled();
+    const report = 'if i put an invoice on a service charge for a unit, the amount shows on invoice page is 0 naira';
+    llm.create.mockResolvedValueOnce(mockStopStream(summaryOnly + 'I’m tracing the stored invoice amount and the `/invoice` rendering path now.'))
+      .mockImplementation(() => mockStopStream('The next step is a careful examination of the records.'));
+    const events = parseSse((await submit('amount', report)).chunks);
+    expect(events.find(event => event.type === 'task_context')).toMatchObject({ turnIntent: 'execute', taskContext: { displayTarget: url } });
+    expect(llm.create.mock.calls[1][0].tool_choice).toMatchObject({ function: { name: 'fauna_browser' } });
+    expect(llm.create.mock.calls[1][0].tools.find(t => t.function.name === 'fauna_browser').function.parameters.properties.action.enum).toEqual(['snapshot']);
+    expect(events.some(event => event.type === 'content')).toBe(false);
+    expect(events).toContainEqual(expect.objectContaining({ type: 'task_result', status: 'BLOCKED' }));
+    expect(runStore.get('amount')).toMatchObject({ status: 'failed', taskScope: { writable: true },
+      requestProfile: { turnIntent: 'execute' }, taskContext: { goal: report }, pageIssue: { symptom: 'amount', target: url } });
+    const pending = parseSse((await submit('status-again', 'where are we?')).chunks).find(e => e.type === 'content').content;
+    expect(pending).toContain('/invoice (404): unverified');
+    expect(pending).toContain('/invoice (amount): unverified');
+  });
+
   it('rejects a local display defect ending with skill lookup, investigation or unsupported success', async () => {
     llm.supportsTools = true;
     const report = 'created an invoice of 150k but it shows 0 in the amount http://127.0.0.1:43127/invoice';
@@ -1516,6 +1562,17 @@ describe('POST /api/chat lifecycle hooks', () => {
     expect(llm.create).toHaveBeenCalledTimes(3);
     expect(events.some(event => event.type === 'content')).toBe(false);
     expect(events).toContainEqual(expect.objectContaining({ type: 'task_result', status: 'BLOCKED' }));
+  });
+
+  it('withholds arbitrary progress prose on engineering requests even if the model lacks native tools', async () => {
+    llm.supportsTools = false;
+    llm.create.mockImplementation(() => mockStopStream('A careful examination of the source is under way.'));
+    const events = parseSse((await app.invoke('POST', '/api/chat', { body: {
+      messages: [{ role: 'user', content: 'Implement the invoice calculation in invoice.js' }],
+    } })).chunks);
+    expect(events.some(event => event.type === 'content')).toBe(false);
+    expect(events).toContainEqual(expect.objectContaining({ type: 'task_result', status: 'BLOCKED' }));
+    expect(llm.create.mock.calls.length).toBeLessThanOrEqual(3);
   });
 
   it('rejects a fabricated final answer for a normal implementation turn with no actions', async () => {
@@ -2017,7 +2074,7 @@ describe('POST /api/chat lifecycle hooks', () => {
       { action: 'assert', selector: '#outcome', property: 'text', expected: 'After' }],
   };
 
-  it('accepts an exact invoice cell failure and replay without manufacturing a click', async () => {
+  it.each([false, true])('accepts an exact invoice cell failure and replay without manufacturing a click (contextual: %s)', async contextual => {
     llm.supportsTools = true;
     const url = 'http://127.0.0.1:43127/invoice';
     const file = path.join(workspaceRoot, 'invoice.cjs');
@@ -2030,8 +2087,11 @@ describe('POST /api/chat lifecycle hooks', () => {
       .mockResolvedValueOnce(mockToolCallStream('fauna_browser', args, 'after'))
       .mockImplementation(() => mockStopStream('The invoice amount now displays 150,000.'));
     const readings = [];
+    const messages = [{ role: 'user', content: 'Created an invoice of 150k but it shows 0 in the amount ' + url }];
+    if (contextual) messages.push({ role: 'user', content: 'Check storage logs for 404' },
+      { role: 'user', content: 'where are we?' }, { role: 'user', content: 'The invoice page amount still shows zero' });
     const res = await app.invoke('POST', '/api/chat', {
-      body: { taskCwd: workspaceRoot, messages: [{ role: 'user', content: 'Created an invoice of 150k but it shows 0 in the amount ' + url }] },
+      body: { taskCwd: workspaceRoot, messages },
       onEvent(event) {
         if (event.type !== 'client_tool_pending') return;
         const ok = fs.readFileSync(file, 'utf8').includes('150000');

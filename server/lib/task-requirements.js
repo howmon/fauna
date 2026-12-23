@@ -7,16 +7,66 @@ const READ_ONLY_FOLLOWUP = /^(?:(?:please|can you|could you|would you)\s+)?(?:sh
 const TASK_START = /^(?:(?:please|can you|could you|would you)\s+)?(?:implement|fix|resolve|repair|build|create|write|rewrite|generate|refactor|migrate|install|remove|delete|add|update|change|modify|edit|extract|integrate|make)\b/i;
 const TASK_REFINEMENT = /^(?:please\s+)?(?:(?:attach|send|save|put|find|locate|redo|regenerate)\s+(?:it|them|that|those|this)(?:\s|[.!?]|$)|do\s+it\s+again\b|use\s+(?:(?:the|my|this|that)\s+)?(?:downloads?|documents|desktop|project)\s+folder\b|(?:fix|resolve|address|finish)\s+(?:the\s+)?remaining\b|(?:update|publish)\s+the\s+(?:pr|pull request|review)\b)/i;
 
-export function isLocalDisplayDefect(text) {
+const LOCAL_PAGE = /https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?=[:/?#\s]|$)[^\s<>"'`]*/gi;
+const DISPLAY_FIELD = /\b(?:amount|total|subtotal|price|balance|quantity|count|value|date|status|name|number|tax|fee|discount|rate)\b/gi;
+
+function localPage(text) {
+  const urls = text.match(LOCAL_PAGE);
+  if (urls?.length !== 1 || !URL.canParse(urls[0])) return null;
+  const url = new URL(urls[0]);
+  return url.search || url.hash ? null : url.href;
+}
+
+function displayMismatch(text) {
   const report = String(text || '').split('\n\n[')[0].trim();
-  if (READ_ONLY_FOLLOWUP.test(report) || /^(?:is|are|can|could|would|should|does|did|tell|analy[sz]e|diagnose|investigate)\b/i.test(report)
-    || /\b(?:do not|don['’]t|no (?:edits?|changes?)|read.only|explain only|review only|just explain)\b/i.test(report)) return false;
-  if (!/https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?=[:/?#\s]|$)/i.test(report)) return false;
+  if (READ_ONLY_FOLLOWUP.test(report) || /^(?:is|are|can|could|would|should|does|did|tell|analy[sz]e|diagnose|investigate|status|stop|cancel|plan only)\b/i.test(report)
+    || /\b(?:do not|don['’]t|no (?:edits?|changes?)|read.only|explain only|review only|just explain|without (?:editing|changing|modifying))\b/i.test(report)) return false;
   const description = report.replace(/https?:\/\/\S+/gi, '').trim();
   return !description.includes('?') && (
-    /\b(?:created|entered|saved|selected|set|expected|paid|added|updated|typed)\b.{1,180}\b(?:but|yet|instead|however)\b.{0,60}\b(?:shows?|displays?|renders?|says?|appears?|remains?|returns?|missing|blank|empty|zero|wrong|incorrect|doesn['’]t)\b/is.test(description)
+    (!!description.match(DISPLAY_FIELD) && !/\b(?:should|correctly|as expected|supposed to|must|intended to)\b/i.test(description)
+      && /\b(?:shows?|showing|display(?:s|ed|ing)?|renders?|appears?|remains?|stays?)\b.{0,65}\b(?:0(?:\.0+)?(?![\d.,]\d)|zero|blank|empty|wrong|incorrect|missing|null|undefined)\b/is.test(description)
+      && /\b(?:page|screen|table|list|form|view|column|field|row)\b/i.test(description))
+    || /\b(?:created|entered|saved|selected|set|expected|paid|added|updated|typed)\b.{1,180}\b(?:but|yet|instead|however)\b.{0,60}\b(?:shows?|displays?|renders?|says?|appears?|remains?|returns?|missing|blank|empty|zero|wrong|incorrect|doesn['’]t)\b/is.test(description)
     || /\b(?:shows?|displays?|renders?|returns?)\b.{1,100}\binstead of\b.{1,100}/is.test(description)
   );
+}
+
+export function isLocalDisplayDefect(text) {
+  return displayMismatch(text) && !!String(text).split('\n\n[')[0].match(LOCAL_PAGE);
+}
+
+// Inherit a target, never an old instruction, amount, or permission.
+function displayTarget(report, prior) {
+  if (!displayMismatch(report)) return null;
+  if (/https?:\/\//i.test(report)) return localPage(report);
+  const words = new Set(report.toLowerCase().match(/[a-z0-9]+/g));
+  const matches = new Set();
+  for (const request of prior) {
+    if (!isLocalDisplayDefect(request)) continue;
+    const url = localPage(request);
+    if (!url || !request.replace(LOCAL_PAGE, '').toLowerCase().match(DISPLAY_FIELD)?.some(field => words.has(field))) continue;
+    const page = new URL(url).pathname.split('/').filter(Boolean).at(-1);
+    if (page && !/^(?:create|edit|new|index|list|view|show|page|\d+)$/i.test(page) && words.has(page.toLowerCase())) matches.add(url);
+  }
+
+  return matches.size === 1 ? [...matches][0] : null;
+}
+
+export function contextualDisplayDefect(messages, stored) {
+  if (!Array.isArray(messages)) return false;
+  const report = textOf(messages.findLast(message => message?.role === 'user'));
+  if (!displayMismatch(report)) return false;
+  if (isLocalDisplayDefect(report)) return true;
+  return !!buildTaskRequirements(messages, stored).state.displayTarget;
+}
+
+export function reportedPageIssue(intent) {
+  const target = localPage(intent);
+  if (!target) return null;
+  const field = intent.replace(LOCAL_PAGE, '').toLowerCase().match(DISPLAY_FIELD)?.[0];
+  if (isLocalDisplayDefect(intent)) return { target, symptom: field || 'display' };
+  if (/\b404\b/.test(intent)) return { target, symptom: '404' };
+  return null;
 }
 
 export function isImplementationIntent(text) {
@@ -28,7 +78,7 @@ function textOf(message) {
   const text = typeof message.content === 'string' ? message.content
     : Array.isArray(message.content) ? message.content.filter(part => part?.type === 'text' && typeof part.text === 'string')
       .map(part => part.text).join('\n') : '';
-  return text.replace(/\n\n\[Current date and time:[^\]]*\]\s*$/i, '')
+  return text.split('\n\n[System context gathered automatically]')[0].replace(/\n\n\[Current date and time:[^\]]*\]\s*$/i, '')
     .replace(/\n\n\[Remaining todos from the active plan:\n[\s\S]*?\nContinue working through these unless the user asks for something different\.\]\s*$/, '').trim();
 }
 
@@ -102,17 +152,21 @@ export function buildTaskRequirements(messages = [], stored = null, pendingTask 
   }
   let taskStart = 0;
   for (let index = 0; index < retained.length; index++) {
-    if (!TASK_REFINEMENT.test(retained[index]) && (isImplementationIntent(retained[index]) || READ_ONLY_FOLLOWUP.test(retained[index]))) taskStart = index;
+    const request = retained[index];
+    if (!TASK_REFINEMENT.test(request) && (isImplementationIntent(request) || READ_ONLY_FOLLOWUP.test(request)
+      || displayMismatch(request) || (localPage(request) && /\b404\b/.test(request)))) taskStart = index;
   }
   const activeRequests = retained.slice(taskStart);
   const activeBounded = activeRequests.length <= MAX_REQUESTS ? activeRequests
     : [activeRequests[0], ...activeRequests.slice(-(MAX_REQUESTS - 1))];
-  const bounded = retained.length <= MAX_REQUESTS ? retained
+  const target = (retry && pendingTask?.displayTarget) || displayTarget(activeBounded[0] || '', retained.slice(0, taskStart));
+  const bounded = !target && retained.length <= MAX_REQUESTS ? retained
     : activeBounded;
   const continuation = !!approval || retry || !latest || CONTINUATION.test(latest);
   const refinement = TASK_REFINEMENT.test(latest);
-  const intent = approval && pendingTask?.intent ? pendingTask.intent
+  const current = approval && pendingTask?.intent ? pendingTask.intent
     : continuation || refinement ? activeBounded.join('\n') : latest;
+  const intent = target && !/https?:\/\//i.test(current) && displayMismatch(current) ? `${current}\n${target}` : current;
   const truncated = retained.some(text => text.includes('[request middle omitted]'))
     || activeRequests.length > MAX_REQUESTS;
   return {
@@ -122,6 +176,7 @@ export function buildTaskRequirements(messages = [], stored = null, pendingTask 
       schemaVersion: 1,
       source: 'user-messages',
       goal: activeBounded[0] || latest.slice(0, MAX_REQUEST_CHARS),
+      ...(target && isLocalDisplayDefect(intent) ? { displayTarget: target } : {}),
       requirements: activeBounded,
       currentRequest: approval ? pendingTask?.currentRequest || activeBounded.at(-1) || '' : latest.slice(0, MAX_REQUEST_CHARS),
       continuation,

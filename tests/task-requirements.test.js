@@ -3,6 +3,28 @@ import { buildTaskRequirements, isImplementationIntent } from '../server/lib/tas
 import { profileRequest } from '../server/lib/request-profiler.js';
 
 describe('task requirements', () => {
+  it('restores only the matching page across a log investigation and a status question', () => {
+    const user = content => ({ role: 'user', content });
+    const original = user('Created an invoice of 150k but it shows 0 in the amount http://localhost:4000/invoice');
+    const stored = { archivedMessages: [original] };
+    const report = 'if i put an invoice on a service charge for a unit, the amount shows on invoice page is 0 naira';
+    const messages = [user('check the storage log and see why i got the 404 i have now\n\n[System context gathered automatically]\nDisk usage: private'),
+      user('http://localhost:4000/invoice its a 404'), user('where are we?'), user(report)];
+    const task = buildTaskRequirements(messages, stored);
+    expect(task.state).toMatchObject({ goal: report, currentRequest: report, requirements: [report], displayTarget: 'http://localhost:4000/invoice' });
+    expect(task.message.content).not.toMatch(/150k|Disk usage|404/);
+    expect(profileRequest({ messages, stored })).toMatchObject({ turnIntent: 'execute', mode: 'mutating', taskKind: 'engineering', surface: 'product_ui' });
+    expect(buildTaskRequirements([user('continue')], null, task.state).intent).toBe(task.intent);
+    for (const history of [[], [{ ...original, role: 'assistant' }], [original, user(original.content.replace('4000', '5000'))],
+      [user(original.content.replace('/invoice', '/payments'))], [user(original.content.replace('amount', 'date'))]]) {
+      expect(profileRequest({ messages: [...history, user(report)] }).mode).toBe('read_only');
+    }
+    for (const text of ['Why ' + report + '?', report + ' Do not edit.', report + ' https://example.com/invoice',
+      'The amount on the invoice page shows 0.50', 'The invoice page now shows the correct amount']) {
+      expect(buildTaskRequirements([original, user(text)]).state.displayTarget).toBeUndefined();
+    }
+  });
+
   const goal = 'Implement scenario generation without requiring Span.';
   const choice = 'Use GitHub Copilot CLI authentication, including a native companion if needed.';
 
