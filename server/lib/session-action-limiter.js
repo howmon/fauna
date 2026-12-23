@@ -36,6 +36,16 @@ export class SessionActionLimiter {
     };
   }
 
+  checkpoint(session) {
+    return this._recent(session).slice();
+  }
+
+  restoreUsage(session, timestamps) {
+    if (!Array.isArray(timestamps) || !timestamps.every(Number.isFinite)) throw new Error('Invalid action budget');
+    this.timestamps.set(session, [...timestamps, ...this._recent(session)].sort((a, b) => a - b));
+    this._recent(session);
+  }
+
   reserve(session) {
     const limit = this.getLimit(session);
     if (limit) return { admitted: false, limit, reservation: null };

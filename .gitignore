@@ -61,6 +61,7 @@ app.asar.bak
 !docs/vscode-agent-efficiency-mirror-plan.md
 !docs/engineering/mattpocock-skills-analysis.md
 !docs/engineering/ruflo-analysis.md
+!docs/engineering/persistent-agent-runtime.md
 !docs/features-future/factory-implementation.md
 !skills/**/*.md
 services/*

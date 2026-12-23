@@ -229,7 +229,7 @@ describe('decision prompt composer replacement', () => {
       Object.assign(context, { conv, isActive: () => true });
       const start = chatSource.indexOf('    conv._streaming = false;\n    conv._abortController = null;',
         chatSource.indexOf('// Always save the AI message'));
-      vm.runInContext(chatSource.slice(start, chatSource.indexOf('    if (_stalledByWatchdog)', start)), context);
+      vm.runInContext(chatSource.slice(start, chatSource.indexOf('    saveConversations();', start)), context);
       expect(nodes.at(-1).disabled).toBe(false);
     });
 
@@ -242,6 +242,9 @@ describe('decision prompt composer replacement', () => {
         conv: { messages: [{ role: 'user', _modelPolicy: { source: 'user', model } }] },
         messages: [{ role: 'user', content: 'Continue the previous request.' }],
         systemPrompt: 'System instructions',
+        durableUser: { role: 'user', turnId: 'original-turn' },
+        localStorage: { getItem: () => null },
+        _touchStreamActivity() {},
         _getSelectedFigmaFileKeysFromAttachments: () => [],
         _userHasFigmaUrl: false, _userHasUrl: false,
         allModels: [
@@ -254,7 +257,8 @@ describe('decision prompt composer replacement', () => {
       const start = chatSource.indexOf('// Build chat request body');
       vm.runInContext(chatSource.slice(start, chatSource.indexOf('_armStreamWatchdog();', start)), context);
       expect(context.chatBody.model).toBe(model);
-      expect(context.chatBody).toMatchObject({ conversationId: 'origin', projectId: 'original', projectContextIds: ['original-context'] });
+      expect(context.chatBody).toMatchObject({ conversationId: 'origin', projectId: 'original', projectContextIds: ['original-context'],
+        turnId: 'original-turn', recoveryMode: 'off', keepAwake: 'off' });
       expect(context.conv.lastRequestSnapshot.model).toBe(model);
       if (model === 'chosen-local') {
         expect(context.chatBody.llm).toMatchObject({ model, providerId: 'ollama' });

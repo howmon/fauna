@@ -787,6 +787,21 @@
       <div class="settings-hint" style="margin-top:4px">
         When the conversation exceeds the model&rsquo;s context budget, older turns are summarized into a single note so the latest messages always fit. You can also force it any time with <code>/compact</code>.
       </div>
+      <label class="settings-label" style="margin-top:12px">Resume interrupted chats
+        <select id="chat-recovery-mode" class="settings-input" onchange="localStorage.setItem('fauna-chat-recovery', this.value)">
+          <option value="off">Off</option>
+          <option value="restart">After an app update</option>
+          <option value="quit">After an update or quit</option>
+        </select>
+      </label>
+      <div class="settings-hint">Applies to new chats and turns. Tasks with edits, external actions or pending approvals require review. Reopening a live chat always reconnects.</div>
+      <label class="settings-label" style="margin-top:12px">Prevent idle sleep during chat
+        <select id="chat-keep-awake" class="settings-input" onchange="localStorage.setItem('fauna-chat-awake', this.value)">
+          <option value="off">Off</option>
+          <option value="ac">When plugged in</option>
+          <option value="always">Always</option>
+        </select>
+      </label>
       <label style="display:flex;align-items:center;gap:9px;cursor:pointer;user-select:none;margin-top:12px">
         <input type="checkbox" id="ai-autocomplete-toggle"
           onchange="setAiAutocomplete(this.checked)"
@@ -3129,6 +3144,7 @@ Examples:
 <script src="js/explorer.js"></script>
 <script src="js/dynamic-widgets.js"></script>
 <script src="js/decision-prompt.js"></script>
+<script src="js/chat-recovery.js"></script>
 <script src="js/chat.js"></script>
 <script src="js/voice.js"></script>
 <script src="js/voice-resident-settings.js"></script>

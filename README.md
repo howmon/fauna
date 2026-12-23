@@ -10,6 +10,8 @@ Streaming AI with real shell, browser, Figma, file editing, voice, video, and a 
 
 ## Features
 
+**Chat recovery.** Reopening a desktop chat reconnects to its saved run instead of submitting the prompt again. General settings let you opt into recovery after updates or after updates and Quit, and prevent idle sleep while plugged in or always during chat. Both options default to off. Automatic restart is limited to compatible, checkpointed turns before any potentially mutating action. Check **Runs** for interrupted work and pending permissions. Local execution pauses during sleep and stops when Fauna quits. See [recovery scope and limitations](docs/engineering/persistent-agent-runtime.md).
+
 **Models** — GitHub Copilot, OpenAI, Anthropic, Google. Plus any OpenAI-compatible `/v1` (Ollama, LM Studio, llama.cpp, vLLM, NVIDIA NIM, Groq, Together, Fireworks, DeepInfra, Mistral, DeepSeek, OpenRouter). Switch mid-conversation; per-conversation system prompts and thinking budgets.
 
 Copilot models that require the Responses API (including GPT-5.6 and GPT-6 variants) are routed automatically, preserving the selected model, streamed output, image inputs, and tool calls rather than substituting an older model. MAI Code models also use Responses because their advertised chat-completions endpoint can fail with “no model endpoints available given user constraints.”

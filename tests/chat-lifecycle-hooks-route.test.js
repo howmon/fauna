@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { buildStatusProcessContext, isStatusOnlyTurn, registerChatRoute, isInlineMediaRequest } from '../server/routes/chat.js';
 import { createRunStore } from '../server/lib/run-store.js';
+import { chatWake } from '../server/lib/chat-wake.js';
 import { SessionActionLimiter } from '../server/lib/session-action-limiter.js';
 import { createConversationStore } from '../server/lib/conversation-store.js';
 import * as shellRunner from '../server/lib/shell-runner.js';
@@ -224,7 +225,8 @@ describe('POST /api/chat lifecycle hooks', () => {
 
   it('keeps one foreground owner through disconnect while other conversations can run', async () => {
     const runStore = createRunStore({ configDir: workspaceRoot });
-    registerChatRoute(app, { ...makeDeps(workspaceRoot), runStore });
+    const psRelease = vi.fn();
+    registerChatRoute(app, { ...makeDeps(workspaceRoot), runStore, psRelease });
     const started = Promise.withResolvers();
     const finish = Promise.withResolvers();
     llm.create.mockImplementationOnce(async () => {
@@ -240,6 +242,7 @@ describe('POST /api/chat lifecycle hooks', () => {
     const first = submit('first');
     await started.promise;
     try {
+      expect(psRelease).not.toHaveBeenCalled();
       const conflict = await submit('overlap');
       expect(conflict.statusCode).toBe(409);
       expect(parseSse(conflict.chunks)).toContainEqual(expect.objectContaining({ code: 'conversation_busy' }));
@@ -250,7 +253,76 @@ describe('POST /api/chat lifecycle hooks', () => {
       await first;
     }
     expect((await submit('next')).statusCode).toBe(200);
+    expect(psRelease).toHaveBeenCalledTimes(3);
     expect(llm.create).toHaveBeenCalledTimes(3);
+  });
+
+  it('recovers a graceful shutdown at a model boundary once, without inserting a new user turn', async () => {
+    vi.stubEnv('FAUNA_SMART_AGENT_V2', '1');
+    onTestFinished(() => vi.unstubAllEnvs());
+    llm.supportsTools = true;
+    const store = createRunStore({ configDir: workspaceRoot });
+    registerChatRoute(app, { ...makeDeps(workspaceRoot), runStore: store });
+    const body = { conversationId: 'resume', turnId: 't1', runId: 'working', recoveryMode: 'restart',
+      taskCwd: workspaceRoot, messages: [{ role: 'user', content: 'Summarize the report' }] };
+    llm.create.mockImplementationOnce(() => {
+      store.prepareShutdown(true);
+      return mockStopStream('Do not publish this interrupted draft.');
+    });
+    await app.invoke('POST', '/api/chat', { body });
+    expect(store.get('working').shutdown).toMatchObject({ generation: 1, restart: true });
+    store.update('working', { runnerPid: 99999999 });
+    const next = createRunStore({ configDir: workspaceRoot });
+    next.recoverInterruptedChats();
+    expect(next.get('working').status).toBe('interrupted');
+    const restarted = makeFakeApp();
+    registerChatRoute(restarted, { ...makeDeps(workspaceRoot), runStore: next });
+    const resume = changes => restarted.invoke('POST', '/api/chat', { body: { ...body, resumeGeneration: 1, ...changes } });
+    expect((await resume({ model: 'different' })).statusCode).toBe(409);
+    llm.create.mockImplementation(() => mockStopStream('The report is ready.'));
+    const resumed = await resume();
+    expect(parseSse(resumed.chunks)).toContainEqual(expect.objectContaining({ type: 'content', content: 'The report is ready.' }));
+    expect(next.get('working')).toMatchObject({ generation: 2, status: 'completed', turnId: 't1' });
+    expect((await resume()).statusCode).toBe(409);
+    expect(llm.create).toHaveBeenCalledTimes(2);
+    expect(next.list()).toHaveLength(1);
+  });
+
+  it('holds new model work during sleep and honors Stop before repeated wake notifications', async () => {
+    const runStore = createRunStore({ configDir: workspaceRoot });
+    registerChatRoute(app, { ...makeDeps(workspaceRoot), runStore });
+    const waiting = vi.spyOn(chatWake, 'whenAwake');
+    chatWake.suspend();
+    chatWake.suspend();
+    try {
+      const run = app.invoke('POST', '/api/chat', { body: { conversationId: 'sleep', turnId: 't', runId: 'sleeping',
+        messages: [{ role: 'user', content: 'Summarize this report.' }] } });
+      await vi.waitFor(() => expect(waiting).toHaveBeenCalled());
+      runStore.enqueueControl('sleeping', 'cancel');
+      await run;
+      chatWake.resume();
+      chatWake.resume();
+      expect(llm.create).not.toHaveBeenCalled();
+      expect(runStore.get('sleeping').status).toBe('cancelled');
+    } finally {
+      chatWake.resume();
+      waiting.mockRestore();
+    }
+  });
+
+  it('discards partial tool arguments on a lost provider connection before dispatch', async () => {
+    const runStore = createRunStore({ configDir: workspaceRoot });
+    registerChatRoute(app, { ...makeDeps(workspaceRoot), runStore });
+    llm.supportsTools = true;
+    llm.create.mockResolvedValueOnce((async function* () {
+      yield { choices: [{ delta: { tool_calls: [{ index: 0, id: 'partial', function: { name: 'fauna_write_file', arguments: '{"path":' } }] } }] };
+      throw Object.assign(new Error('socket closed'), { code: 'ECONNRESET' });
+    })()).mockImplementation(() => mockStopStream('Connected again.'));
+    const res = await app.invoke('POST', '/api/chat', { body: { conversationId: 'network', turnId: 'n',
+      runId: 'lost', messages: [{ role: 'user', content: 'Summarize this report.' }] } });
+    expect(llm.create).toHaveBeenCalledTimes(2);
+    expect(parseSse(res.chunks).filter(e => e.type === 'tool_call')).toEqual([]);
+    expect(runStore.get('lost').status).toBe('completed');
   });
 
   it('does not blindly continue an interrupted mutation or bury its warning on repeated retries', async () => {

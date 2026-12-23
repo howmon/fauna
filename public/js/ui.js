@@ -777,6 +777,10 @@ async function loadSettingsState() {
 
   // Sync auto-compact checkbox
   var acCb = document.getElementById('auto-compact-toggle');
+  var recoveryMode = document.getElementById('chat-recovery-mode');
+  if (recoveryMode) recoveryMode.value = localStorage.getItem('fauna-chat-recovery') || 'off';
+  var awakeMode = document.getElementById('chat-keep-awake');
+  if (awakeMode) awakeMode.value = localStorage.getItem('fauna-chat-awake') || 'off';
   if (acCb) acCb.checked = !!state.autoCompact;
 
   // Sync inline AI autocomplete checkbox

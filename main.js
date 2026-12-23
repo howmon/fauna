@@ -4,7 +4,8 @@ import fs       from 'fs';
 import os       from 'os';
 import { fileURLToPath } from 'url';
 import crypto   from 'crypto';
-import { startServer }   from './server.js';
+import { startServer, prepareChatShutdown } from './server.js';
+import { chatWake } from './server/lib/chat-wake.js';
 import { getResidentAudio } from './server/voice/resident-audio.js';
 import { getUtterancePipeline } from './server/voice/utterance-pipeline.js';
 import { getTts } from './server/voice/tts.js';
@@ -1337,7 +1338,20 @@ app.whenReady().then(async () => {
   // window before stuck cards bounce back to `todo`. Hooking
   // `powerMonitor.resume` collapses that into a moment.
   try {
+    powerMonitor.on('suspend', () => {
+      chatWake.suspend();
+      for (const win of windows) {
+        if (!win.isDestroyed()) win.webContents.send('fauna:chat-suspend');
+      }
+    });
+    const wakeChats = () => {
+      chatWake.resume();
+      for (const win of windows) {
+        if (!win.isDestroyed()) win.webContents.send('fauna:chat-wake');
+      }
+    };
     powerMonitor.on('resume', () => {
+      wakeChats();
       console.log('[power] resumed — scanning for interrupted autopilot runs');
       import('./kanban-worker.js')
         .then(mod => mod.recoverInterruptedRuns && mod.recoverInterruptedRuns())
@@ -1347,6 +1361,7 @@ app.whenReady().then(async () => {
     // didn't fully suspend (common on plugged-in macs). Same handler is
     // idempotent so calling it twice is safe.
     powerMonitor.on('unlock-screen', () => {
+      wakeChats();
       import('./kanban-worker.js')
         .then(mod => mod.recoverInterruptedRuns && mod.recoverInterruptedRuns())
         .catch(() => {});
@@ -1492,6 +1507,10 @@ app.on('window-all-closed', () => {
 // reconnect loop) cannot keep the process alive and cause a phantom restart.
 app.on('before-quit', () => {
   app.isQuitting = true;
+  if (app.hasSingleInstanceLock()) {
+    try { prepareChatShutdown(app.quittingForUpdate === true); }
+    catch (error) { console.error('[chat] Could not checkpoint active chats:', error.message); }
+  }
   // Snapshot which windows were open + their conv/project so we restore them next launch
   try { persistWindowState(); } catch (_) {}
   try { voiceChat?.cancel(); } catch (_) {}

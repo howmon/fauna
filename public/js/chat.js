@@ -1624,7 +1624,7 @@ async function streamResponse(conv, execution, queuedItem) {
   conv._streamingStart = Date.now();
   conv._cancelled = false;
   conv._abortController = new AbortController();
-  conv._activeRunId = queuedItem?.queueId || ((typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function')
+  conv._activeRunId = execution.resumeRunId || queuedItem?.queueId || ((typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function')
     ? 'run-' + crypto.randomUUID()
     : 'run-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10));
   var runController = conv._abortController;
@@ -1726,6 +1726,8 @@ async function streamResponse(conv, execution, queuedItem) {
   var _stallWarnTimer = null;
   var _stallAbortTimer = null;
   var _stalledByWatchdog = false;
+  var attachAfterDisconnect = false;
+  var durableUser = conv.messages.at(-1);
   var _lastLiveRenderHtml = '';
   var _lastToolOutputAccum = ''; // rolling last ~1000 chars of tool_output for input context
   var _toolOutputBlockChars = 0; // chars of live output kept in the collapsed tool activity view (capped)
@@ -1759,14 +1761,14 @@ async function streamResponse(conv, execution, queuedItem) {
     _clearStreamWatchdog();
     // Soft hint first, then force-abort if no stream bytes/events arrive.
     _stallWarnTimer = setTimeout(function() {
-      if (!conv._streaming || conv._cancelled || _stalledByWatchdog) return;
+      if (!conv._streaming || conv._cancelled || conv._chatSuspended || _stalledByWatchdog) return;
       var idleMs = Date.now() - _lastStreamActivityAt;
       if (idleMs < 45000) { _armStreamWatchdog(); return; }
       _showInlineNotice('No stream activity yet. Still waiting on the model/tool output...');
       _ensureStreamingStatus('Fauna is still working...');
     }, 45000);
     _stallAbortTimer = setTimeout(function() {
-      if (!conv._streaming || conv._cancelled || _stalledByWatchdog) return;
+      if (!conv._streaming || conv._cancelled || conv._chatSuspended || _stalledByWatchdog) return;
       var idleMs = Date.now() - _lastStreamActivityAt;
       if (idleMs < 180000) { _armStreamWatchdog(); return; }
       _stalledByWatchdog = true;
@@ -2389,6 +2391,14 @@ async function streamResponse(conv, execution, queuedItem) {
       systemPromptChars: typeof systemPrompt === 'string' ? systemPrompt.length : 0,
     };
 
+    if (durableUser?.role === 'user' && durableUser.turnId && !durableUser._isAutoFeed) {
+      chatBody.turnId = durableUser.turnId;
+      chatBody.recoveryMode = localStorage.getItem('fauna-chat-recovery') || 'off';
+      chatBody.hasAttachments = !!(durableUser.images?.length || durableUser.attachments?.length);
+      if (execution.resumeRunId) chatBody.resumeGeneration = execution.resumeGeneration;
+    }
+    chatBody.keepAwake = localStorage.getItem('fauna-chat-awake') || 'off';
+    conv._touchChatWatchdog = _touchStreamActivity;
     _armStreamWatchdog();
     var response = await fetch('/api/chat', {
       method: 'POST',
@@ -2397,6 +2407,10 @@ async function streamResponse(conv, execution, queuedItem) {
       signal: runController.signal
     });
 
+    if (execution.resumeRunId && response.status === 409) {
+      attachAfterDisconnect = true;
+      return;
+    }
     dbg('◀ fetch status=' + response.status, response.ok ? 'ok' : 'err');
 
     var reader  = response.body.getReader();
@@ -2411,7 +2425,10 @@ async function streamResponse(conv, execution, queuedItem) {
       var readResult = await reader.read();
       if (getConv(convId) !== conv || conv._abortController !== runController) return;
       done_val = readResult.done; value_val = readResult.value;
-      if (done_val) break;
+      if (done_val) {
+        if (conv._activeRunId && durableUser?.chatRunId === conv._activeRunId) attachAfterDisconnect = true;
+        break;
+      }
 
       _touchStreamActivity();
 
@@ -2440,6 +2457,11 @@ async function streamResponse(conv, execution, queuedItem) {
             if (queuedItem?.queueId === evt.runId) forgetQueuedItem(conv, queuedItem);
             conv._activeRunId = evt.runId;
             conv.lastRunId = evt.runId;
+            if (chatBody.turnId && durableUser.chatRunId !== evt.runId) {
+              durableUser.chatRunId = evt.runId;
+              saveConversations();
+              if (!isActive()) _syncConvToServer(convId);
+            }
             renderMessageQueue(conv);
           }
           if (evt.type === 'steer_applied') applyMessageSteer(conv, evt);
@@ -2864,10 +2886,10 @@ async function streamResponse(conv, execution, queuedItem) {
     // when a long tool call (or App Nap) leaves the SSE channel idle.
     // Treat it as a soft failure with a user-friendly hint instead of
     // pasting the raw "network error" message into the AI bubble.
-    if (err.name === 'AbortError') {
-      if (_stalledByWatchdog) {
-        buffer += (buffer ? '\n\n' : '') + '_⚠ Stream stalled for 3 minutes with no activity. I stopped waiting and will auto-resume from the current state._';
-      }
+    if (ownsRun() && conv._activeRunId && !conv._cancelled && durableUser?.chatRunId === conv._activeRunId) {
+      attachAfterDisconnect = true;
+    } else if (err.name === 'AbortError') {
+      if (_stalledByWatchdog) buffer += '\n\nConnection stalled. Check Runs before retrying.';
       // user pressed Stop — nothing else to do
     } else if (ownsRun() && conv._activeRunId) {
       dbg('stream disconnected; replaying durable run ' + conv._activeRunId + ' after event ' + lastRunEventId, 'warn');
@@ -2919,6 +2941,7 @@ async function streamResponse(conv, execution, queuedItem) {
     }
   } finally {
     _clearStreamWatchdog();
+    if (conv._touchChatWatchdog === _touchStreamActivity) delete conv._touchChatWatchdog;
     _clearToolStatuses();
     _stopReasoningTicker();
     _processDurationSeconds = Math.max(0, Math.round((Date.now() - _streamStartedAt) / 1000));
@@ -2941,6 +2964,13 @@ async function streamResponse(conv, execution, queuedItem) {
     // Update context meter (granular breakdown)
     var _meterFn = typeof updateContextMeterGranular === 'function' ? updateContextMeterGranular : updateContextMeter;
     if (!ownsRun()) return;
+    if (attachAfterDisconnect && !conv._cancelled) {
+      conv._abortController = null;
+      conv._streaming = false;
+      delete conv._execution;
+      observeForegroundChat(conv, durableUser);
+      return;
+    }
     delete conv._livePlan;
     if (isActive()) _meterFn({ sysChars: _ctxSysChars, msgChars: _ctxMsgChars, usage: _ctxUsage, outputTokens: tokenCount, model: execution.model, sysParts: _ctxSysParts, gates: _ctxGates });
 
@@ -2984,22 +3014,6 @@ async function streamResponse(conv, execution, queuedItem) {
     conv._abortController = null;
     if (isActive() && conv._waitingForUserAction && typeof renderDecisionPrompt === 'function') {
       renderDecisionPrompt(conv._waitingForUserAction, conv);
-    }
-    if (_stalledByWatchdog) {
-      var _stallRetries = Number(conv._stallAutoResumeCount || 0);
-      var _MAX_STALL_RETRIES = 2;
-      if (!conv._waitingForUserAction && !conv._cancelled && _stallRetries < _MAX_STALL_RETRIES) {
-        conv._stallAutoResumeCount = _stallRetries + 1;
-        conv._chainMode = true;
-        var _resumeMsg = '[System: The previous stream stalled with no activity. Resume immediately from the exact current state. Do not restart from scratch, do not ask the user anything, and continue executing the next concrete step now.]';
-        setTimeout(function() {
-          try {
-            sendDirectMessage(_resumeMsg, { fromAutoFeed: true, isAutoFeed: true, targetConvId: convId });
-          } catch (_) {}
-        }, 120);
-      }
-    } else {
-      conv._stallAutoResumeCount = 0;
     }
     saveConversations();
     renderConvList(); // remove streaming spinner from sidebar
@@ -3471,12 +3485,21 @@ function stopGeneration() {
     stoppedBrowser = stopActiveBrowserWorkForCurrentConversation(state.currentId) || 0;
   }
   conv._cancelled = true;
+  if (conv._attachedChat) {
+    clearTimeout(conv._attachedChat.timer);
+    delete conv._attachedChat;
+  }
   if (conv._activeRunId) {
     fetch('/api/agent-runs/' + encodeURIComponent(conv._activeRunId) + '/controls', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ action: 'cancel', payload: { source: 'stop-button' } }),
-    }).catch(function() {});
+    }).then(function(response) {
+      if (!response.ok) throw new Error('Cancellation was not acknowledged.');
+    }).catch(function(error) {
+      console.warn('[chat] Cancellation failed:', error.message);
+      showToast('Could not confirm Stop. Check the run in Runs.');
+    });
   }
   if (conv._abortController) conv._abortController.abort();
   // Also stop any active delegation

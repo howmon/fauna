@@ -38,6 +38,9 @@ function _runDiagnostics(summary, events) {
   if (run.interruption?.unsettled?.length) {
     diagnostics.push(['Check before retrying', run.interruption.unsettled.map(action => action.toolName).join(', ')]);
   }
+  if (run.generation > 1) diagnostics.push(['Execution attempt', run.generation]);
+  if (run.status === 'interrupted') diagnostics.push(['Recovery', 'Paused at shutdown. Review the original chat.']);
+  if (run.interruption?.reason === 'runner_exited') diagnostics.push(['Recovery', 'Host exited. Check the last action before retrying.']);
   if (run.interruption?.reconciled?.length) {
     diagnostics.push(['File content matched on restart', run.interruption.reconciled.length]);
   }

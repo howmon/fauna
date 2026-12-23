@@ -91,6 +91,16 @@ contextBridge.exposeInMainWorld('faunaApp', {
   browserNetwork(id) {
     return ipcRenderer.invoke('fauna:browser-network', id);
   },
+  onChatSuspend(callback) {
+    const handler = () => callback();
+    ipcRenderer.on('fauna:chat-suspend', handler);
+    return () => ipcRenderer.removeListener('fauna:chat-suspend', handler);
+  },
+  onChatWake(callback) {
+    const handler = () => callback();
+    ipcRenderer.on('fauna:chat-wake', handler);
+    return () => ipcRenderer.removeListener('fauna:chat-wake', handler);
+  },
 
   onBrowserTool(callback) {
     if (typeof callback !== 'function') return () => {};

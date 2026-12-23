@@ -96,6 +96,70 @@ describe('conversation viewport lifecycle', () => {
   });
   afterAll(async () => { if (browser) await browser.close(); });
 
+  it('excludes ten minutes asleep from the watchdog without disabling detection of actual stalls', async () => {
+    const page = await browser.newPage();
+    try {
+      await page.clock.install();
+      const chat = read('public/js/chat.js');
+      await page.addScriptTag({ content: `
+        var conv = { _streaming: true };
+        var state = { conversations: [conv] };
+        window.faunaApp = { onChatSuspend(fn) { window.suspend = fn; }, onChatWake(fn) { window.wake = fn; } };
+        var runController = new AbortController();
+        var _stallWarnTimer, _stallAbortTimer, _lastStreamActivityAt, _stalledByWatchdog;
+        function _showInlineNotice() {}
+        function _ensureStreamingStatus() {}
+        ${chat.slice(chat.indexOf('function _clearStreamWatchdog('), chat.indexOf('function _setLiveToolOutputOpen('))}
+        ${read('public/js/chat-recovery.js')}
+        conv._touchChatWatchdog = _touchStreamActivity;
+        _touchStreamActivity();
+        suspend();
+      ` });
+      await page.clock.fastForward(600000);
+      expect(await page.evaluate(() => runController.signal.aborted)).toBe(false);
+      await page.evaluate(() => { wake(); wake(); });
+      await page.clock.fastForward(181000);
+      expect(await page.evaluate(() => runController.signal.aborted)).toBe(true);
+    } finally { await page.close(); }
+  });
+
+  it('rejoins a saved chat across repeated wake notifications and commits the original turn once', async () => {
+    const { page, errors } = await fixture({ count: 3 });
+    try {
+      await page.addScriptTag({ content: read('public/js/chat-recovery.js') });
+      await page.evaluate(() => {
+        window.saveConversations = window._syncConvToServer = () => {};
+        const conv = getConv('one');
+        Object.assign(conv.messages.at(-1), { turnId: 't', chatRunId: 'r' });
+        window.requests = [];
+        window.fetch = async url => {
+          if (url === '/api/conversations/two/kanban') return Response.json([]);
+          requests.push(url);
+          return Response.json({ id: 'r', turnId: 't', conversationId: 'one', cursor: requests.length,
+            status: requests.length === 1 ? 'running' : 'completed', content: requests.length === 1 ? 'In progress' : 'All done' });
+        };
+        restoreForegroundChats();
+        restoreForegroundChats();
+      });
+      await page.waitForFunction(() => getConv('one')._attachedChat?.cursor === 1);
+      await page.evaluate(() => {
+        loadConversation('two');
+        wakeForegroundChats();
+        wakeForegroundChats();
+      });
+      await page.waitForFunction(() => !getConv('one')._streaming);
+      const result = await page.evaluate(() => {
+        restoreForegroundChats();
+        return { requests, current: state.currentId, messages: getConv('one').messages.slice(3) };
+      });
+      expect(result.current).toBe('two');
+      expect(result.requests).toHaveLength(2);
+      expect(result.requests.every(url => url.startsWith('/api/agent-runs/r/chat-view?'))).toBe(true);
+      expect(result.messages).toEqual([expect.objectContaining({ turnId: 't', role: 'assistant', content: 'All done' })]);
+      expect(errors).toEqual([]);
+    } finally { await page.close(); }
+  });
+
   it.each(['chromium', ...(process.platform === 'darwin' ? ['electron'] : [])])(
     'keeps drafts, delayed attachments and artifacts with the owning project across quick chat switches (%s)', async engine => {
     const application = engine === 'electron' ? await _electron.launch({

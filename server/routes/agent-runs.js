@@ -9,6 +9,40 @@ function sendEvent(res, event) {
   res.write(`id: ${event.id}\ndata: ${JSON.stringify(event)}\n\n`);
 }
 
+function chatView(runStore, run) {
+  const view = { id: run.id, generation: run.generation, conversationId: run.conversationId, projectId: run.projectId,
+    turnId: run.turnId, status: run.status, cursor: 0, content: '', activity: [], plan: run.taskPlan,
+    restart: run.shutdown?.restart, updatedAt: run.updatedAt, interruption: run.interruption?.reason };
+  const calls = new Map();
+  while (view.cursor < run.nextEventId - 1) {
+    const page = runStore.events(run.id, { after: view.cursor, limit: 5000 });
+    if (!page.length) throw new Error('Missing run events');
+    for (const { id, type, data } of page) {
+      if (id !== view.cursor + 1) throw new Error('Non-contiguous run events');
+      view.cursor = id;
+      if (type === 'content') view.content += data.content || '';
+      if (type === 'error') view.error = data.error;
+      if (type === 'notice') view.label = data.message;
+      if (type === 'requires_user_action' && run.status === 'paused') view.decision = data.action;
+      if (type === 'task_result') view.outcome = { status: data.status, checkStatus: data.checkStatus };
+      if (type === 'tool_call') {
+        const entry = { callId: data.callId, label: data.label || data.name, activity: data.activity };
+        calls.set(data.callId, entry);
+        view.activity.push(entry);
+        view.label = entry.label;
+      }
+      if (type === 'tool_activity_result') {
+        const entry = calls.get(data.callId);
+        if (entry) {
+          entry.resultSummary = data.summary;
+          if (data.browserResult && entry.activity) entry.activity.browserResult = data.browserResult;
+        }
+      }
+    }
+  }
+  return view;
+}
+
 function otlpAttribute(key, value) {
   const encoded = typeof value === 'boolean'
     ? { boolValue: value }
@@ -79,6 +113,17 @@ export function runToTranscriptV2(summary, events) {
 }
 
 export function registerAgentRunRoutes(app, { runStore }) {
+  app.get('/api/agent-runs/:id/chat-view', (req, res) => {
+    const run = runStore.get(req.params.id);
+    if (!run?.turnId || run.kind !== 'chat' || run.conversationId !== req.query.conversationId
+      || run.turnId !== req.query.turnId || (run.projectId || '') !== (req.query.projectId || '')) {
+      return res.status(404).json({ error: 'Chat run not found' });
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    if (parseCursor(req) === run.nextEventId - 1) return res.json({ unchanged: true });
+    try { res.json(chatView(runStore, run)); }
+    catch (error) { res.status(409).json({ error: error.message }); }
+  });
   app.get('/api/agent-runs/:id/evidence/:eventId', async (req, res) => {
     const run = runStore.get(req.params.id);
     const eventId = Number(req.params.eventId);
@@ -158,10 +203,27 @@ export function registerAgentRunRoutes(app, { runStore }) {
     res.setHeader('Connection', 'keep-alive');
     res.flushHeaders?.();
 
-    for (const event of runStore.events(req.params.id, { after: parseCursor(req), limit: 5000 })) {
+    let after = parseCursor(req);
+    let catchingUp = true;
+    const pending = [];
+    const deliver = event => {
+      if (event.id <= after) return;
+      after = event.id;
       sendEvent(res, event);
+    };
+    const unsubscribe = runStore.subscribe(req.params.id, event => catchingUp ? pending.push(event) : deliver(event));
+    try {
+      for (;;) {
+        const page = runStore.events(req.params.id, { after, limit: 5000 });
+        for (const event of page) deliver(event);
+        if (page.length < 5000) break;
+      }
+      for (const event of pending) deliver(event);
+      catchingUp = false;
+    } catch (error) {
+      unsubscribe();
+      throw error;
     }
-    const unsubscribe = runStore.subscribe(req.params.id, event => sendEvent(res, event));
     const keepalive = setInterval(() => {
       try { res.write(`: keepalive ${Date.now()}\n\n`); } catch (_) {}
     }, 25000);

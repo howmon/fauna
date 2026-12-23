@@ -18,6 +18,26 @@ afterEach(() => {
 });
 
 describe('run store', () => {
+  it('excludes quit, cancellation and external effects from update recovery', () => {
+    const { store, configDir } = makeStore();
+    for (const id of ['quit', 'stop', 'effect', 'eligible']) {
+      store.create({ id, conversationId: id, turnId: 'turn', runnerPid: process.pid });
+      store.update(id, { recovery: { schema: 1, mode: id === 'quit' ? 'restart' : 'quit', ready: true, fingerprint: 'ok' } });
+    }
+    store.append('effect', 'tool_call', { name: 'fauna_shell_exec' });
+    store.enqueueControl('stop', 'cancel');
+    store.prepareShutdown(false);
+    for (const run of store.list()) store.update(run.id, { runnerPid: 99999999 });
+    const restarted = createRunStore({ configDir });
+    restarted.recoverInterruptedChats();
+    expect(restarted.get('quit').status).toBe('failed');
+    expect(restarted.get('stop').status).toBe('cancelled');
+    expect(restarted.get('effect').status).toBe('failed');
+    expect(restarted.get('eligible').status).toBe('interrupted');
+    restarted.enqueueControl('eligible', 'cancel');
+    expect(() => restarted.claimResume('eligible', 1, 'ok')).toThrow(/eligible/);
+  });
+
   it('reconciles only exact scoped overwrites and never marks the interrupted run successful', () => {
     const { store, configDir } = makeStore();
     const root = fs.realpathSync(configDir);

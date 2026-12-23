@@ -36,6 +36,38 @@ afterEach(() => {
 });
 
 describe('agent run routes', () => {
+  it('restores the final answer after 5000 events without dispatching client calls or leaking another turn', () => {
+    const { routes, runStore } = setup();
+    runStore.create({ id: 'long', conversationId: 'c', projectId: 'p', turnId: 't' });
+    runStore.append('long', 'client_tool_pending', { args: { text: 'PRIVATE' } });
+    fs.appendFileSync(path.join(dirs.at(-1), 'runs/long.jsonl'), Array.from({ length: 5000 },
+      (_, index) => JSON.stringify({ id: index + 3, runId: 'long', type: 'progress', data: {} }) + '\n').join(''));
+    runStore.update('long', { nextEventId: 5003 });
+    runStore.append('long', 'content', { content: 'Final answer' });
+    runStore.setStatus('long', 'completed');
+    const load = query => {
+      const res = response();
+      routes.get('GET /api/agent-runs/:id/chat-view')({ params: { id: 'long' },
+        query: { conversationId: 'c', projectId: 'p', turnId: 't', ...query } }, res);
+      return res;
+    };
+    const view = load().body;
+    expect(view).toMatchObject({ content: 'Final answer', cursor: 5004, status: 'completed' });
+    expect(JSON.stringify(view)).not.toContain('PRIVATE');
+    expect(load({ after: view.cursor }).body).toEqual({ unchanged: true });
+    expect(load({ projectId: 'other' }).statusCode).toBe(404);
+    expect(load({ turnId: 'other' }).statusCode).toBe(404);
+    const stream = response();
+    let close;
+    routes.get('GET /api/agent-runs/:id/stream')({ params: { id: 'long' }, query: { after: 2 },
+      on(name, listener) { if (name === 'close') close = listener; } }, stream);
+    try {
+      runStore.append('long', 'notice', { message: 'live' });
+      expect([...stream.output.matchAll(/^id: (\d+)$/gm)].map(match => Number(match[1])))
+        .toEqual(Array.from({ length: 5003 }, (_, i) => i + 3));
+    } finally { close(); }
+  });
+
   it('returns the applied receipt on retry and rejects a conflicting steering message', () => {
     const { routes, runStore } = setup();
     runStore.create({ id: 'live' });

@@ -453,6 +453,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     try { await window.FaunaConvCache.hydrateBodies(state.conversations); } catch (_) {}
   }
   await _hydrateServerConvs();
+  if (typeof restoreForegroundChats === 'function') restoreForegroundChats();
   _startConversationRealtimeSync();
   _startSyncEventStream();
 

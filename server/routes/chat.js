@@ -37,6 +37,8 @@ import { TELEGRAM_MANAGEMENT_TOOL, isTelegramManagementMutation } from '../lib/t
 import { compressToolOutput, toolOutputBudget } from '../lib/compress-tool-output.js';
 import { isUserRequest } from '../lib/message-provenance.js';
 import { buildRunCheckpoint, formatRunCheckpoint } from '../lib/run-checkpoint.js';
+import { recoveryFingerprint } from '../lib/run-store.js';
+import { chatWake, retryProviderConnection } from '../lib/chat-wake.js';
 import { pinOutput, releasePinnedOutputs, stashOutput } from '../lib/tool-output-cache.js';
 import { runShell, formatShellResultForLLM, isUnboundedRecursiveSearch, annotateRegistryBlock } from '../lib/shell-runner.js';
 import { createManagedShellProfile } from '../lib/managed-shell-profile.js';
@@ -972,32 +974,17 @@ export function registerChatRoute(app, {
   });
 
   async function handleChat(req, res) {
-    psAcquire();
-    // Guard against the common Node.js pattern where both 'finish' (write-side
-    // closed) and 'close' (socket closed) fire for every HTTP response.
-    // Without this, psRelease() is called twice per request, under-decrementing
-    // the shared refcount and stopping the power-save blocker while concurrent
-    // requests are still in flight.
-    let _psReleased = false;
-    const _psRelease = () => { if (_psReleased) return; _psReleased = true; psRelease(); };
-    res.on('finish', _psRelease);
-    res.on('close',  _psRelease);
+    const mode = req.body.keepAwake;
+    psAcquire(mode);
+    try {
+      return await executeChat(req, res);
+    } finally {
+      psRelease(mode);
+    }
+  }
 
-    // Phase 7: cancel upstream model stream when the client disconnects (Stop button).
-    // IMPORTANT: do NOT listen on `req.on('close')` — that event fires as soon as the
-    // request body stream finishes (after body-parser drains the POST body), which is
-    // BEFORE the upstream OpenAI call starts. That would abort the upstream immediately
-    // and produce an empty 34ms response. The canonical pattern is `res.on('close')`
-    // guarded by `!res.writableEnded` — only true when the client genuinely disconnected
-    // before we finished writing the SSE stream.
+  async function executeChat(req, res) {
     const upstreamAbort = new AbortController();
-    // v2.0.11: no application-level stream-idle watchdog. Cancellation flows
-    // exclusively through `res.on('close') → upstreamAbort.abort()` (user hits
-    // Stop) and natural HTTP/socket-layer errors. Matches VS Code Copilot
-    // Chat's SSE reader model, which also has no per-chunk deadline — the
-    // scaled STREAM_IDLE_MS + thinking-deadline caps that used to live here
-    // punished legitimate long reasoning passes (repro: msg 17 of the
-    // Stalled-Docx-Generation-Attempts v2.0.10 transcript).
     // Track callIds opened by THIS request so a client disconnect rejects
     // only its own pending widget / client-tool round-trips (the Maps are
     // shared across all concurrent /api/chat requests).
@@ -1154,6 +1141,11 @@ export function registerChatRoute(app, {
       return;
     }
     const verificationProjectRoot = taskScope.root;
+    const recovering = req.body.resumeGeneration !== undefined;
+    const fingerprint = smartAgentV2 && !approval && !isDelegation && !bodyHeadlessTask
+      ? recoveryFingerprint(req.body, verificationProjectRoot) : null;
+    const interrupted = recovering && requestedRunId && runStore?.get(requestedRunId);
+    if (recovering && !interrupted) return res.status(409).json({ code: 'resume_conflict' });
     const previousRun = !isDelegation && !bodyHeadlessTask && !noTools && !statusOnlyTurn && req.body?.conversationId && runStore
       ? runStore.list({ conversationId: req.body.conversationId, kind: 'chat' }).find(run =>
         run.id !== requestedRunId && (run.projectId || null) === (projectId || null)) : null;
@@ -1255,8 +1247,17 @@ export function registerChatRoute(app, {
     let durableRun = null;
     if (runStore) {
       try {
-        durableRun = runStore.create({
+        if (recovering) {
+          if (interrupted.conversationId !== _reqConvId || interrupted.projectId !== (projectId || null)
+            || !['restart', 'quit'].includes(req.body.recoveryMode)
+            || (req.body.recoveryMode === 'restart' && !interrupted.shutdown?.restart)) {
+            throw Object.assign(new Error('Recovery scope changed'), { code: 'resume_conflict' });
+          }
+          durableRun = runStore.claimResume(requestedRunId, req.body.resumeGeneration, fingerprint);
+          sessionActionLimiter.restoreUsage(actionSessionId, interrupted.recovery.usage);
+        } else durableRun = runStore.create({
           id: requestedRunId || undefined,
+          turnId: req.body.turnId,
           runnerPid: process.pid,
           kind: isDelegation ? 'subagent' : (bodyHeadlessTask ? 'task' : 'chat'),
           conversationId: _reqConvId,
@@ -1266,6 +1267,7 @@ export function registerChatRoute(app, {
           model,
         });
       } catch (error) {
+        if (error.code === 'resume_conflict') return res.status(409).json({ code: error.code, error: error.message });
         const duplicate = error.code === 'duplicate_run';
         // The task runner uses its task ID across multiple headless iterations.
         const previous = duplicate && bodyHeadlessTask ? runStore.get(String(requestedRunId)) : null;
@@ -1328,9 +1330,16 @@ export function registerChatRoute(app, {
       }
     };
     const _rawSend = (obj) => {
+      if (runStore?.isShuttingDown?.()) return;
       let event = null;
       if (durableRunId) {
-        try { event = runStore.append(durableRunId, obj?.type || 'stream.event', obj || {}); } catch (_) {}
+        try { event = runStore.append(durableRunId, obj?.type || 'stream.event', obj || {}); }
+        catch (error) {
+          upstreamAbort.abort();
+          console.error('[chat] Run journal write failed:', error.message);
+          if (clientConnected && !res.writableEnded) res.write('data: {"type":"error","error":"Unable to save run progress. Execution stopped."}\n\n');
+          throw error;
+        }
       }
       if (clientConnected && !res.writableEnded) {
         const prefix = event ? `id: ${event.id}\n` : '';
@@ -1450,6 +1459,7 @@ export function registerChatRoute(app, {
       const client = _llm.client;
       const llmSupports = _llm.supports || { tools: true, vision: true, streaming: true, usageEvents: true };
       const llmProviderId = _llm.providerId;
+      if (recovering && interrupted.recovery.provider !== llmProviderId) throw new Error('Provider changed. Review this task before retrying.');
       const llmCapabilities = resolveModelCapabilities({ providerId: llmProviderId, model, supports: llmSupports });
       const allMessages = [];
 
@@ -1751,11 +1761,15 @@ export function registerChatRoute(app, {
       // and keeps the model honest about what's done vs. pending without
       // forcing it to re-derive that from the transcript.
       let activePlanCtx = '';
-      let taskPlan = null;
+      let taskPlan = interrupted?.taskPlan || null;
       const activeStepId = () => taskPlan?.items.find(item => item.status === 'in-progress')?.id;
       let priorTools = [];
-      let previousTaskCoverage = null;
-      if (!isDelegation && !(isolateContext && noTools) && req.body?.conversationId
+      let previousTaskCoverage = interrupted?.taskCoverage || null;
+      if (recovering) {
+        activePlanCtx += '\nResume this interrupted turn. Recheck current files and evidence. Do not replay mutations.' +
+          formatRunCheckpoint(interrupted.checkpoint, { conversationId: _reqConvId, projectId, goal: taskRequirements.state.goal });
+      }
+      if (!recovering && !isDelegation && !(isolateContext && noTools) && req.body?.conversationId
         && (taskRequirements.state.continuation || taskRequirements.state.refinement)) {
         if (runStore) {
           const previous = runStore.list({ conversationId: req.body.conversationId }).find(run =>
@@ -2761,6 +2775,7 @@ export function registerChatRoute(app, {
         // Used by fauna_browser to run webview-driven actions inside the same
         // assistant turn (no markdown round-trip).
         callClientTool: (name, args, { timeoutMs = CLIENT_TOOL_TIMEOUT_MS } = {}) => {
+          if (!clientConnected && !bodyHeadlessTask) return Promise.reject(new Error('Client disconnected. Reopen the original chat to review the browser target.'));
           if (name === 'browser' && (!browserEnabled || noTools || projectBrowserDenied)) {
             return Promise.reject(new Error('Browser permission is disabled for this task'));
           }
@@ -3725,7 +3740,18 @@ export function registerChatRoute(app, {
         console.log(`[chat] auto thinking budget → "${effectiveThinkingBudget}" (words=${(_lastUserText || '').trim().split(/\s+/).filter(Boolean).length}, tools=${Array.isArray(mcpTools) ? mcpTools.length : 0})`);
       }
 
+      const canCheckpoint = durableRunId && fingerprint && ['restart', 'quit'].includes(req.body.recoveryMode);
+      const compatibility = canCheckpoint && crypto.createHash('sha256').update(JSON.stringify([
+        autonomousMode, shellEnabled, browserEnabled, useFigmaMCP, llmCapabilities, effectiveAcceptance,
+        [...selfToolCatalog.byName.values()].map(tool => [tool.name, tool.schemaVersion]),
+      ])).digest('hex');
+      if (recovering && interrupted.recovery.compatibility !== compatibility) {
+        throw new Error('Chat tools or permissions changed. Review this task before continuing.');
+      }
+      let networkRetries = 0;
       while (continueLoop) {
+        await chatWake.whenAwake(upstreamAbort.signal);
+        if (runStore?.isShuttingDown?.()) return;
         if (upstreamAbort.signal.aborted) break;
         if (durableRunId && runStore) {
           const controls = runStore.takeControls(durableRunId, ['steer', 'queue', 'interrupt']);
@@ -3894,12 +3920,25 @@ export function registerChatRoute(app, {
         }
         applyModelRequestCompatibility(params, llmCapabilities);
         const requestSize = checkRequestBudget(params);
+        await chatWake.whenAwake(upstreamAbort.signal);
+        if (upstreamAbort.signal.aborted) break;
+        if (runStore?.isShuttingDown?.()) return;
 
         // ── Trace: model about to be called ─────────────────────────────
         const projection = meter.measure(params.messages, params.tools, correction.find(message => message.role === 'user'));
         efficiency.modelRounds++;
         if (durableRunId) runStore.append(durableRunId, 'prompt.projection', { round: efficiency.modelRounds, ...projection, ...requestSize });
         _traceModelSend(efficiency.modelRounds - 1, params.messages, params.tools);
+        if (canCheckpoint && !requiresUserActionThisTurn && !codeMutationUsed && !mutatingToolUsed && !blockedResult) {
+          const checkpoint = buildRunCheckpoint(runStore.get(durableRunId), {
+            observations: checkpointObservations, outputs: checkpointOutputs,
+            coverage: taskCoverage?.report({ shadow: true }),
+          });
+          runStore.update(durableRunId, { checkpoint, recovery: {
+            schema: 1, ready: !!checkpoint, mode: req.body.recoveryMode, provider: llmProviderId, fingerprint,
+            compatibility, usage: sessionActionLimiter.checkpoint(actionSessionId),
+          } });
+        }
 
         let stream;
         try {
@@ -3911,11 +3950,14 @@ export function registerChatRoute(app, {
             params.max_completion_tokens = params.max_tokens;
             delete params.max_tokens;
             stream = await client.chat.completions.create(params, { signal: upstreamAbort.signal });
+          } else if (durableRun?.turnId && await retryProviderConnection(apiErr, networkRetries++, upstreamAbort.signal, send)) {
+            continue;
           } else {
             throw apiErr;
           }
         }
 
+        if (runStore?.isShuttingDown?.()) return;
         const pendingCalls = [];
         let finishReason = null;
         let assistantText = '';
@@ -3958,8 +4000,7 @@ export function registerChatRoute(app, {
         // aborted at 120s despite the cap ostensibly being higher because the
         // budget was 'auto'). v2.0.11 matches VS Code Copilot Chat's approach:
         // the SSE `for await` runs until the upstream naturally closes the
-        // stream, errors at the socket layer, or the user hits Stop (which
-        // triggers `res.on('close') → upstreamAbort.abort()` above). This is
+        // stream, errors at the socket layer, or a Stop control cancels it. This is
         // what actually works for reasoning models that go silent for minutes
         // during a heavy thinking pass. Verified in
         // /Applications/Visual Studio Code.app/Contents/Resources/app/extensions/copilot/dist/extension.js
@@ -3977,65 +4018,80 @@ export function registerChatRoute(app, {
         const streamIterator = stream[Symbol.asyncIterator]();
         activeModelIterator = streamIterator;
         if (interruptRequested) await streamIterator.return?.();
-        for await (const chunk of { [Symbol.asyncIterator]: () => streamIterator }) {
-          if (++_chunkCount % 50 === 0) await new Promise(r => setImmediate(r));
-          if (res.writableEnded) { continueLoop = false; break; }
-          if (holdAnswer && Date.now() - lastDraftProgress > 15000) {
-            send({ type: 'response_progress' });
-            lastDraftProgress = Date.now();
-          }
-          if (chunk.usage) streamUsage = chunk.usage;
-          const delta = chunk.choices?.[0]?.delta;
-          finishReason = chunk.choices?.[0]?.finish_reason || finishReason;
-          if (!delta) continue;
+        try {
+          for await (const chunk of { [Symbol.asyncIterator]: () => streamIterator }) {
+            if (++_chunkCount % 50 === 0) await new Promise(r => setImmediate(r));
+            if (runStore?.isShuttingDown?.()) return;
+            if (upstreamAbort.signal.aborted) { continueLoop = false; break; }
+            if (holdAnswer && Date.now() - lastDraftProgress > 15000) {
+              send({ type: 'response_progress' });
+              lastDraftProgress = Date.now();
+            }
+            if (chunk.usage) streamUsage = chunk.usage;
+            const delta = chunk.choices?.[0]?.delta;
+            finishReason = chunk.choices?.[0]?.finish_reason || finishReason;
+            if (!delta) continue;
 
-          // ── Claude extended thinking blocks ────────────────────────────────
-          if (Array.isArray(delta.content)) {
-            for (const block of delta.content) {
-              if (block.type === 'thinking' && block.thinking) {
-                if (reasoningStart === null) reasoningStart = Date.now();
-                if (!sawReasoning) {
-                  sawReasoning = true;
-                  send({ type: 'reasoning' });
+            // ── Claude extended thinking blocks ────────────────────────────────
+            if (Array.isArray(delta.content)) {
+              for (const block of delta.content) {
+                if (block.type === 'thinking' && block.thinking) {
+                  if (reasoningStart === null) reasoningStart = Date.now();
+                  if (!sawReasoning) {
+                    sawReasoning = true;
+                    send({ type: 'reasoning' });
+                  }
+                } else if (block.type === 'text' && block.text) {
+                  assistantText += block.text;
+                  if (!holdAnswer) sendContent(block.text);
                 }
-              } else if (block.type === 'text' && block.text) {
-                assistantText += block.text;
-                if (!holdAnswer) sendContent(block.text);
+              }
+            }
+
+            // ── Standard text delta ────────────────────────────────────────────
+            if (typeof delta.content === 'string' && delta.content) {
+              assistantText += delta.content;
+              if (!holdAnswer) sendContent(delta.content);
+            }
+
+            // ── o-series reasoning summary delta ──────────────────────────────
+            if (delta.reasoning_content) {
+              if (reasoningStart === null) reasoningStart = Date.now();
+              if (!sawReasoning) {
+                sawReasoning = true;
+                send({ type: 'reasoning' });
+              }
+              // Some OpenAI-compatible providers expose a displayable reasoning
+              // summary here. Forward that summary, but keep Claude's private
+              // extended-thinking blocks above as timing-only signals.
+              send({ type: 'reasoning', summary: String(delta.reasoning_content) });
+            }
+
+            // ── Tool call accumulation ─────────────────────────────────────────
+            if (delta?.tool_calls) {
+              for (const tc of delta.tool_calls) {
+                const i = tc.index ?? 0;
+                if (!pendingCalls[i]) pendingCalls[i] = { id: '', type: 'function', function: { name: '', arguments: '' } };
+                if (tc.id) pendingCalls[i].id += tc.id;
+                if (tc.function?.name) pendingCalls[i].function.name += tc.function.name;
+                if (tc.function?.arguments) pendingCalls[i].function.arguments += tc.function.arguments;
               }
             }
           }
-
-          // ── Standard text delta ────────────────────────────────────────────
-          if (typeof delta.content === 'string' && delta.content) {
-            assistantText += delta.content;
-            if (!holdAnswer) sendContent(delta.content);
-          }
-
-          // ── o-series reasoning summary delta ──────────────────────────────
-          if (delta.reasoning_content) {
-            if (reasoningStart === null) reasoningStart = Date.now();
-            if (!sawReasoning) {
-              sawReasoning = true;
-              send({ type: 'reasoning' });
-            }
-            // Some OpenAI-compatible providers expose a displayable reasoning
-            // summary here. Forward that summary, but keep Claude's private
-            // extended-thinking blocks above as timing-only signals.
-            send({ type: 'reasoning', summary: String(delta.reasoning_content) });
-          }
-
-          // ── Tool call accumulation ─────────────────────────────────────────
-          if (delta?.tool_calls) {
-            for (const tc of delta.tool_calls) {
-              const i = tc.index ?? 0;
-              if (!pendingCalls[i]) pendingCalls[i] = { id: '', type: 'function', function: { name: '', arguments: '' } };
-              if (tc.id) pendingCalls[i].id += tc.id;
-              if (tc.function?.name) pendingCalls[i].function.name += tc.function.name;
-              if (tc.function?.arguments) pendingCalls[i].function.arguments += tc.function.arguments;
-            }
-          }
+        } catch (error) {
+          if (!runStore?.isShuttingDown?.() && durableRun?.turnId && !emittedTextThisIteration && !finishReason
+            && await retryProviderConnection(error, networkRetries++, upstreamAbort.signal, send)) continue;
+          throw error;
+        } finally {
+          activeModelIterator = null;
         }
-        activeModelIterator = null;
+        await chatWake.whenAwake(upstreamAbort.signal);
+        if (runStore?.isShuttingDown?.()) return;
+        if (canCheckpoint) runStore.update(durableRunId, { recovery: null });
+        if (durableRun?.turnId && !finishReason && !upstreamAbort.signal.aborted && !interruptRequested && !steerPending) {
+          throw new Error('Provider stream ended without a completion signal. No pending calls were dispatched.');
+        }
+        networkRetries = 0;
 
         // A steer can arrive during the last model response, with no tool round to follow.
         if (steerPending && !interruptRequested && !toolsLockedForFinalResponse && !requiresUserActionThisTurn
@@ -4054,11 +4110,6 @@ export function registerChatRoute(app, {
           send({ type: 'run_interrupted' });
           continue;
         }
-
-        // No stream-idle recovery block. The stream either completes normally
-        // (falls through here) or throws — a thrown error propagates up to the
-        // outer catch which reports it. See the "no application-level watchdog"
-        // comment above the for-await.
 
         // Codex-parity: accumulate + broadcast token usage after each model
         // iteration so the UI can render a live context-window indicator.
@@ -4169,6 +4220,8 @@ export function registerChatRoute(app, {
             const validationCommand = runsCommand && _isValidationShellCommand(args.command);
             let correctedCommand;
             let coverageFiles = null;
+            await chatWake.whenAwake(upstreamAbort.signal);
+            if (runStore?.isShuttingDown?.()) return;
             if (upstreamAbort.signal.aborted) throw new Error('Cancelled by user');
             // Send human-readable tool status to the client
             const activity = buildToolActivityDescriptor(toolName, args);
@@ -4771,6 +4824,8 @@ export function registerChatRoute(app, {
           // Dispatcher: classify each call, run parallel-safe ones via the
           // queue and sequential ones inline (flushing the queue first).
           for (const tc of calls) {
+            await chatWake.whenAwake(upstreamAbort.signal);
+            if (runStore?.isShuttingDown?.()) return;
             if (upstreamAbort.signal.aborted) break;
             const toolName = tc.function.name;
             if (toolName === 'fauna_substep') efficiency.progressEvents++;

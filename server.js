@@ -154,6 +154,21 @@ try {
 
 // Power-save blocker — keeps screen/CPU awake while any chat request is active.
 const _powerSave = createPowerSaveGuard(powerSaveBlocker);
+const chatPower = createPowerSaveGuard(powerSaveBlocker, 'prevent-app-suspension');
+let acChats = 0;
+let holdingAC = false;
+function refreshChatPower() {
+  const hold = acChats > 0 && !_require('electron').powerMonitor.isOnBatteryPower();
+  if (hold === holdingAC) return;
+  holdingAC = hold;
+  if (hold) chatPower.acquire();
+  else chatPower.release();
+}
+if (_electronApp) _electronApp.whenReady().then(() => {
+  const monitor = _require('electron').powerMonitor;
+  monitor.on('on-battery', refreshChatPower);
+  monitor.on('on-ac', refreshChatPower);
+});
 // Wire the background-task singleton (used by kanban-worker autopilot) to
 // the same Electron API so in-flight AI cards prevent system sleep.
 attachTaskPowerSaveBlocker(powerSaveBlocker);
@@ -176,6 +191,9 @@ const FAUNA_CONFIG_DIR = path.join(os.homedir(), '.config', 'fauna');
 // mutexes and a race on simultaneous local-edit + remote-pull writes.
 const _sharedConversationStore = createConversationStore({ configDir: FAUNA_CONFIG_DIR });
 const _sharedRunStore = createRunStore({ configDir: FAUNA_CONFIG_DIR });
+export function prepareChatShutdown(restart) {
+  _sharedRunStore.prepareShutdown(restart);
+}
 setTaskRunnerRunStore(_sharedRunStore);
 
 // Auto-migrate legacy conversations.json → split layout on first launch with the
@@ -665,8 +683,14 @@ registerChatRoute(app, {
   userConfigDir: FAUNA_CONFIG_DIR,
   browserBuildContext: BROWSER_BUILD_CONTEXT,
   buildBrowserExtContext: () => buildBrowserExtContext(extBridge),
-  psAcquire: () => _powerSave.acquire(),
-  psRelease: () => _powerSave.release(),
+  psAcquire: mode => {
+    if (mode === 'always') chatPower.acquire();
+    if (mode === 'ac' && _electronApp) { acChats++; refreshChatPower(); }
+  },
+  psRelease: mode => {
+    if (mode === 'always') chatPower.release();
+    if (mode === 'ac' && _electronApp) { acChats--; refreshChatPower(); }
+  },
   setActiveModel: (m) => { _activeModel = m; },
   getMainWindows: () => (_ElectronBrowserWindow?.getAllWindows?.() || []),
   sendNotification: (title, body) => {
