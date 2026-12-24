@@ -1750,6 +1750,42 @@ describe('POST /api/chat lifecycle hooks', () => {
     expect(events.some(e => e.type === 'client_tool_pending' || e.status === 'BLOCKED' || e.checkStatus === 'browser')).toBe(false);
   });
 
+  it('replaces rejected PHP probes with scoped setup facts and a runnable test, not a completed reproduction', async () => {
+    llm.supportsTools = true;
+    const test = 'tests/Feature/InvoiceServiceChargeTest.php';
+    const command = `php vendor/bin/phpunit ${test}`;
+    const bin = path.join(workspaceRoot, 'bin');
+    write(path.join(workspaceRoot, test), '<?php // isolated fixture');
+    write(path.join(workspaceRoot, 'vendor/bin/phpunit'), 'fixture');
+    write(path.join(workspaceRoot, 'phpunit.xml'), '<phpunit/>');
+    write(path.join(bin, 'php'), '#!/bin/sh\necho "OK (1 test, 1 assertion)"\n');
+    fs.chmodSync(path.join(bin, 'php'), 0o755);
+    registerChatRoute(app, { ...makeDeps(workspaceRoot), augmentedPath: bin });
+    const execute = vi.spyOn(shellRunner, 'runShell');
+    onTestFinished(() => execute.mockRestore());
+    const answer = 'The controller test passed. The browser handler could overwrite the amount; that remains unverified.';
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_read_file', { path: path.join(workspaceRoot, test) }, 'read'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_test_results', { command: 'vendor/bin/phpunit --filter total' }, 'unsupported'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_shell_exec', { command: 'test -x vendor/bin/phpunit && echo phpunit-present; php -v | head -1' }, 'probe'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_plan', { items: [{ title: 'Run isolated reproduction safely', status: 'completed' }] }, 'premature'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_test_results', { command }, 'check'))
+      .mockResolvedValueOnce(mockStopStream('The first divergence occurs in the create-invoice form. The backend therefore receives zero.'))
+      .mockImplementation(() => mockStopStream(answer));
+    const res = await app.invoke('POST', '/api/chat', { body: { taskCwd: workspaceRoot, messages: [
+      { role: 'user', content: 'Created an invoice of 150k but it shows 0 in the amount http://localhost:4000/invoice. Deleted the invoice, recreate it and verify the errors' },
+      { role: 'user', content: 'recreate the invoice' },
+    ] } });
+    const messages = llm.create.mock.calls[4][0].messages;
+    const output = id => messages.find(m => m.tool_call_id === id).content;
+    expect(output('read')).toContain(command);
+    expect(output('probe')).toContain(command);
+    expect(output('premature')).toContain('No test outcome');
+    expect(execute).toHaveBeenCalledTimes(1);
+    expect(execute.mock.calls[0][0].command).toBe(command);
+    expect(llm.create.mock.calls[5][0].messages.find(m => m.tool_call_id === 'check').content).toContain('scenario: passed');
+    expect(parseSse(res.chunks).filter(e => e.type === 'content').map(e => e.content)).toEqual([answer]);
+  });
+
   it.each([true, false])('recovers inline recreation of a deleted invoice without a repair checklist (Laravel assertion: %s)', async assertion => {
     vi.stubEnv('FAUNA_SMART_AGENT_V2', '1');
     onTestFinished(() => vi.unstubAllEnvs());

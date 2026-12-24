@@ -57,7 +57,9 @@ describe('structured chat tool activity descriptors', () => {
   it('keeps shell command and cwd as typed fields', () => {
     expect(buildToolActivityDescriptor('fauna_shell_exec', {
       command: 'npm test', cwd: '/repo', token: 'hidden',
-    })).toMatchObject({ kind: 'shell', label: 'Ran shell command', command: 'npm test', cwd: '/repo' });
+    })).toMatchObject({ kind: 'shell', label: 'Shell command', command: 'npm test', cwd: '/repo' });
+    expect(buildToolActivityDescriptor('fauna_test_results', { command: 'php artisan test tests/AmountTest.php' }))
+      .toMatchObject({ kind: 'shell', label: 'Test command', command: 'php artisan test tests/AmountTest.php' });
   });
 
   it('redacts secrets from displayed shell commands', () => {

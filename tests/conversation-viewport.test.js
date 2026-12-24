@@ -432,7 +432,39 @@ describe('conversation viewport lifecycle', () => {
       }
       expect(await input.inputValue()).toBe('');
       expect(await page.locator('#message-queue > div').count()).toBe(3);
-      await page.locator('#message-queue > div').nth(1).getByText('Steer').click();
+      const row = page.locator('#message-queue > div').nth(1);
+      const contrast = await row.evaluate(el => {
+        const ctx = document.createElement('canvas').getContext('2d');
+        function luminance(color) {
+          ctx.clearRect(0, 0, 1, 1);
+          ctx.fillStyle = color;
+          ctx.fillRect(0, 0, 1, 1);
+          const [r, g, b, a] = ctx.getImageData(0, 0, 1, 1).data;
+          if (a !== 255) throw new Error('Expected an opaque queue button');
+          return [r, g, b].reduce((sum, channel, i) => {
+            const c = channel / 255;
+            return sum + [0.2126, 0.7152, 0.0722][i] * (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
+          }, 0);
+        }
+        const ratios = [];
+        for (const theme of ['light', 'dark']) {
+          for (const preset of ['cyber', 'minimal', 'ember', 'violet', 'clean']) {
+            Object.assign(document.documentElement.dataset, { theme, preset });
+            for (const button of el.querySelectorAll('button')) {
+              const style = getComputedStyle(button);
+              const a = luminance(style.color), b = luminance(style.backgroundColor);
+              ratios.push((Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05));
+            }
+          }
+        }
+        return Math.min(...ratios);
+      });
+      expect(contrast).toBeGreaterThanOrEqual(4.5);
+      const steer = row.getByRole('button', { name: 'Steer' });
+      await row.getByRole('button', { name: 'Remove' }).focus();
+      await page.keyboard.press('Shift+Tab');
+      expect(await steer.evaluate(b => b === document.activeElement && getComputedStyle(b).outlineStyle === 'solid')).toBe(true);
+      await page.keyboard.press('Enter');
       await page.locator('#message-queue > div').nth(1).getByText('Steer', { exact: true }).click();
       expect(await page.evaluate(() => control.payload.clientId === firstSteer)).toBe(true);
       expect(errors).toEqual([]);

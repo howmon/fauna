@@ -2335,10 +2335,19 @@ body.is-resizing webview { pointer-events: none !important; }
   border: 1px solid var(--fau-border); border-radius: 10px;
   background: var(--fau-surface2); font-size: 12px;
 }
-#message-queue > div { display: flex; align-items: center; gap: 8px; min-height: 30px; }
+#message-queue > div { display: flex; align-items: center; gap: 8px; min-height: 40px; }
 #message-queue span { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-#message-queue button { padding: 4px 8px; border-radius: 6px; color: var(--accent); }
-#message-queue button:hover { background: var(--accent-dim); }
+#message-queue button {
+  appearance: none; flex: none; min-height: 32px; padding: 4px 10px;
+  border: 1px solid var(--fau-text-dim); border-radius: 6px;
+  background: var(--fau-surface); color: var(--fau-text);
+  font: inherit; font-weight: 600; cursor: pointer;
+}
+#message-queue button.queue-primary {
+  background: var(--fau-text); color: var(--fau-surface); border-color: var(--fau-text);
+}
+#message-queue button:hover { text-decoration: underline; text-underline-offset: 2px; }
+#message-queue button:focus-visible { outline: 2px solid var(--fau-text); outline-offset: 2px; }
 /* Agent chip bar — floats above input-wrap */
 #agent-chip-bar {
   display: flex; align-items: center;

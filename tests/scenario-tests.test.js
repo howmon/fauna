@@ -47,6 +47,8 @@ describe('focused test evidence', () => {
     ['pytest tests/test_amount.py::test_total', 'tests/test_amount.py'],
     ['vendor/bin/phpunit tests/AmountTest.php', 'tests/AmountTest.php'],
     ['php vendor/bin/phpunit tests/AmountTest.php --filter testTotal', 'tests/AmountTest.php'],
+    ['php vendor/bin/phpunit --filter testTotal tests/AmountTest.php', 'tests/AmountTest.php'],
+    ['php artisan test --filter=testTotal tests/AmountTest.php', 'tests/AmountTest.php'],
   ])('binds %s to unchanged scoped inputs', (command, file) => {
     const root = workspace();
     write(root, { [file]: 'original' });

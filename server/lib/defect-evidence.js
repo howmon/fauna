@@ -120,6 +120,9 @@ export function createDefectEvidence({ intent, root, previous, sharedTab = false
     if (investigation && !baseline && /\b(?:I|we|test|fixture|check|scenario)\s+(?:successfully\s+)?(?:reproduced|recreated)\b/i.test(text)) {
       return 'No failing assertion was observed. Report the actual test outcome and any source hypothesis without claiming reproduction.';
     }
+    if (investigation && !baseline && /\b(?:the (?:first |initial )?divergence (?:occurs|is|happens)|the (?:backend|server|controller) therefore (?:receives|stores|saves))\b/i.test(text)) {
+      return 'The runtime path was not reproduced. Describe what the source would do conditionally, not what the backend received.';
+    }
     if (diagnosis.test(text) && (!baseline || ![...sources].some(file =>
       text.includes(file) && (!edits.size || edits.has(file))))) {
       return 'A definitive cause needs the observed failure and a cited source file you inspected. Otherwise describe it as a hypothesis.';

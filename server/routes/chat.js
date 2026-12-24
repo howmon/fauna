@@ -109,7 +109,7 @@ import { projectCapabilities } from '../lib/capability-projection.js';
 import { correctedPreflight, deploymentObservation, detectAutoVerifyCommand, resolveBrowserExtensionRoot, resolveVerificationRoot, validationCommandKeys } from '../../lib/verification-command.js';
 import { ACTION_APPROVALS, browserFollowUp, buildTaskRequirements, isImplementationIntent, isLocalDisplayDefect, orchestrationApproval, reportedPageIssue, TASK_FIDELITY_RULES } from '../lib/task-requirements.js';
 import { createDefectEvidence } from '../lib/defect-evidence.js';
-import { freshGradleReport, isFocusedTestCommand, testIdentity, scenarioHints } from '../lib/scenario-tests.js';
+import { freshGradleReport, isFocusedTestCommand, phpTestPreflight, testIdentity, scenarioHints } from '../lib/scenario-tests.js';
 import { getWorkspaceIndexAsync } from '../../lib/workspace-index.js';
 import { testOutcome } from '../../lib/test-results.js';
 import { coverageContext, createTurnRecovery, EDIT_ACTION } from '../lib/turn-recovery.js';
@@ -429,8 +429,8 @@ export function buildToolActivityDescriptor(toolName, args = {}) {
       ...(args.mode === 'display' ? { mode: 'display' } : {}),
       ...(Array.isArray(args.steps) ? { steps: args.steps.slice(0, 20).map(shape) } : {}) } };
   }
-  if (toolName === 'fauna_shell_exec') {
-    return { ...descriptor, kind: 'shell', label: 'Ran shell command', command: scrubSecrets(String(args.command || '')).text, cwd: String(args.cwd || '') };
+  if (toolName === 'fauna_shell_exec' || (toolName === 'fauna_test_results' && !args.output)) {
+    return { ...descriptor, kind: 'shell', label: toolName === 'fauna_test_results' ? 'Test command' : 'Shell command', command: scrubSecrets(String(args.command || '')).text, cwd: String(args.cwd || '') };
   }
 
   if (toolName === 'fauna_read_file') {
@@ -3250,6 +3250,7 @@ export function registerChatRoute(app, {
       let scenarioReadIssued = false;
       let scenarioCheckIssued = false;
       let scenarioCheckAttempted = false;
+      let phpSetup = null;
       let projectHasSources = true;
       const failureStreaks = new Map();
       let observed404 = false;
@@ -3385,6 +3386,11 @@ export function registerChatRoute(app, {
         && !isCLI && !isProjectSearch && !isolateContext && verificationProjectRoot && (taskCwd || _projectRecord?.rootPath)
         && !/\b(?:browser only|no files?|do not read|don't read|without (?:files|source)|no tools)\b/i.test(taskRequirements.intent);
       const scenarioGuidance = 'Missing original data rules out that record, not the scenario. Follow the inputs through the implementation and related tests. Recreate equivalent inputs in an isolated project test or disposable fixture. Never change live relationships, substitute another customer, replay a submission or use a live database for a test. Report the first observed divergence, evidence and remaining uncertainty, not a list of actions you did not take. A fixture does not verify a live system.';
+      const scenarioTestsAllowed = scenario && shellEnabled && !/\b(?:no tests?|do not run|don't run|no shell|source only)\b/i.test(taskRequirements.intent);
+      const phpGuidance = () => phpSetup ? ` Host file checks only (not execution): ${JSON.stringify(phpSetup)}. ` +
+        (phpSetup.command ? 'After confirming test database isolation, use the exact command from the project root, optionally with --filter=method_name. Do not chain setup probes.'
+          : 'Identify the missing runtime or runner. Do not repeat setup probes.') +
+        ' Controller tests do not exercise browser event handlers. Distinguish source hypotheses from observed behavior.' : '';
       if (scenario) {
         addCatalogTools(['fauna_grep', 'fauna_read_file', ...(investigation && !investigation.target ? [] : ['fauna_browser'])]);
         allMessages.push({ role: 'system', content: scenarioGuidance });
@@ -4410,8 +4416,7 @@ export function registerChatRoute(app, {
             const runsCommand = toolName === 'fauna_shell_exec' || executedTests;
             const focusedTest = runsCommand && (scenario || defect.incident || taskCoverage?.hasItems()) && shellEnabled && isFocusedTestCommand(args.command)
               && testIdentity(verificationProjectRoot, args.cwd, args.command);
-            const rejectedScenarioCommand = investigation && runsCommand
-              && (!scenario || !shellEnabled || !focusedTest || /\b(?:no tests?|do not run|don't run|no shell|source only)\b/i.test(taskRequirements.intent));
+            const rejectedScenarioCommand = investigation && runsCommand && (!scenarioTestsAllowed || !focusedTest);
             const validationCommand = runsCommand && !rejectedScenarioCommand && _isValidationShellCommand(args.command);
             const diagnosticTest = investigation && validationCommand && !codeMutationUsed && !resumedWork?.changed;
             let correctedCommand;
@@ -4475,12 +4480,16 @@ export function registerChatRoute(app, {
                 preflight = defect.handoff([args.title, args.prompt].join(' '), diagnosticOptions(params.tools));
               } else if (investigation && toolName === 'fauna_plan' && args.workItems?.length && !taskCoverage?.hasItems()) {
                 preflight = 'Use diagnostic plan steps without implementation workItems. Record the observed mismatch, not a verified repair.';
+              } else if (investigation?.recreate && toolName === 'fauna_plan' && !scenarioCheckAttempted
+                && Array.isArray(args.items) && args.items.some(item => item?.status === 'completed'
+                  && /^(?:run|execute)\b.*\b(?:reproduction|tests?|phpunit|fixture|scenario)\b/i.test(item.title))) {
+                preflight = 'No test outcome was observed. Run the isolated check or mark the execution step cancelled with the specific limitation.' + phpGuidance();
               } else if (taskRequirements.state.historyOnly && !PARALLEL_SAFE_TOOLS.has(toolName)
                 && toolName !== 'fauna_tool_search' && !(toolName === 'fauna_browser'
                   && ['console-logs', 'extract', 'screenshot', 'list-tabs'].includes(args.action))) {
                 preflight = 'Historical context only: inspect the reported problem with read-only tools. A new action requires explicit authorization.';
               } else if (rejectedScenarioCommand) {
-                preflight = 'This command is not an eligible scoped test. Use read tools to inspect the source and identify an existing isolated test with a direct runner. If unsupported, report the source trace and exact limitation.';
+                preflight = 'This command is not an eligible scoped test. Use a direct runner and a specific test file, without shell chains or pipes.' + phpGuidance();
               } else if (investigation && (FILE_MUTATION_TOOLS.has(toolName) || (toolName === 'fauna_browser'
                 && !isBrowserRead(args.action) && !['snapshot','extract','network','console-logs','list-tabs','screenshot','navigate'].includes(args.action)))) {
                 preflight = 'Use read-only observations and an isolated test. Do not submit live data or edit source for this investigation.';
@@ -4823,7 +4832,15 @@ export function registerChatRoute(app, {
                 }
                 persistBrowserVerification();
               }
-              if (toolName === 'fauna_read_file' && !toolFailed && !postHooks.blocked) sourceInspected = true;
+              if (toolName === 'fauna_read_file' && !toolFailed && !postHooks.blocked) {
+                sourceInspected = true;
+                const inspected = activityResult.paths?.[0];
+                if (investigation && scenarioTestsAllowed && inspected && /Test\.php$/i.test(inspected)
+                  && catalogPolicyAllows('fauna_file_search') && catalogPolicyAllows('fauna_shell_exec')) {
+                  phpSetup = phpTestPreflight(verificationProjectRoot, inspected, managedShellProfile.env.PATH);
+                  if (phpSetup) toolContent += '\n[Host]' + phpGuidance();
+                }
+              }
               if ((investigateSource || scenario) && toolName === 'fauna_grep' && !postHooks.blocked) projectSearchAttempted = true;
               if (coverageFiles || runsCommand || toolName === 'fauna_browser' || toolName === 'fauna_read_file') {
                 let observed;
@@ -4918,7 +4935,7 @@ export function registerChatRoute(app, {
                 if (suite) observed = { ...observed, testReport: suite };
                 if (scenario && focusedTest && !postHooks.blocked && Number.isInteger(observed?.exitCode)) {
                   const outcome = testOutcome(observed);
-                  scenarioCheckAttempted = outcome === 'assertion' || outcome === 'passed';
+                  scenarioCheckAttempted ||= outcome === 'assertion' || outcome === 'passed';
                   toolContent += `\n[Host] ${focusedTest.name} scenario: ${outcome}. This is not evidence of a live repair.`;
                 }
                 const reproducedInTest = defect.observe(executedTests ? 'fauna_shell_exec' : toolName, args, observed, toolFailed, focusedTest);
@@ -5598,10 +5615,10 @@ export function registerChatRoute(app, {
             forceToolChoice = 'fauna_read_file';
             retry('SCENARIO_SOURCE', 'Read the relevant project implementation or isolated regression test now. A missing live row does not prevent source diagnosis.');
           } else if (scenarioStalled && sourceInspected && !scenarioCheckIssued && catalogPolicyAllows('fauna_shell_exec')
-            && !/\b(?:no tests?|do not run|don't run|no shell|source only)\b/i.test(taskRequirements.intent)) {
+            && scenarioTestsAllowed) {
             scenarioCheckIssued = true;
             addCatalogTools(['fauna_shell_exec']);
-            retry('SCENARIO_CHECK', 'Run a focused existing isolated test for the reported inputs if safe. Otherwise trace those values through the actual source and explain what prevents execution. ' + scenarioGuidance);
+            retry('SCENARIO_CHECK', 'Run a focused existing isolated test for the reported inputs if safe. Otherwise trace those values through the actual source and explain what prevents execution. ' + scenarioGuidance + phpGuidance());
           } else if (browserBlocker && !networkAttempted && !networkRetryIssued
             && catalogPolicyAllows('fauna_browser')
             && !/\b(?:no|without|avoid|skip|do not|don't)\b.{0,32}\bnetwork\b/i.test(taskRequirements.intent)) {

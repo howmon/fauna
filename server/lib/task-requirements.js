@@ -12,8 +12,10 @@ const DISPLAY_FIELD = /\b(?:amount|total|subtotal|price|balance|quantity|count|v
 
 function localPage(text) {
   const urls = text.match(LOCAL_PAGE);
-  if (urls?.length !== 1 || !URL.canParse(urls[0])) return null;
-  const url = new URL(urls[0]);
+  if (urls?.length !== 1) return null;
+  const target = urls[0].replace(/[.,;!]+$/, '');
+  if (!URL.canParse(target)) return null;
+  const url = new URL(target);
   return url.search || url.hash ? null : url.href;
 }
 

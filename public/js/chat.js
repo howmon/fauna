@@ -917,6 +917,7 @@ function renderMessageQueue(conv) {
   queue.forEach(function(item, index) {
     var row = document.createElement('div');
     var label = document.createElement('span');
+    label.id = 'queued-message-' + index;
     var status = item.steering ? 'Steering' : conv._queuePaused ? 'Paused' : 'Queued';
     if (item.restored && item.attachments.length) status = 'Reattach before sending';
     else if (item.restored && item.steerId) status = 'Check steering before sending';
@@ -926,6 +927,8 @@ function renderMessageQueue(conv) {
     function action(name, onClick) {
       var button = document.createElement('button');
       button.type = 'button';
+      button.setAttribute('aria-describedby', label.id);
+      if (name !== 'Remove') button.className = 'queue-primary';
       button.textContent = name;
       button.onclick = onClick;
       row.appendChild(button);

@@ -10,8 +10,8 @@ export const testFile = /(?:^|[/\\])(?:tests?|__tests__|spec|src[/\\]test)[/\\]|
 const adapters = [
   ['Node', 'package.json', /^(?:node --test|(?:\.\/node_modules\/\.bin\/)?(?:vitest run|jest)(?: --reporter=json| --json)?) ([\w./-]+\.[cm]?[jt]sx?)$/],
   ['Python', 'pyproject.toml', /^(?:pytest|python\d* -m (?:pytest|unittest)) ([\w./-]+\.py)(?:::\w+)*$/],
-  ['Laravel', 'artisan', /^php artisan test ([\w./-]+\.php)(?: --filter[= ][a-zA-Z_]\w*)?$/],
-  ['PHPUnit', 'composer.json', /^(?:php )?(?:\.\/)?(?:vendor\/bin\/)?phpunit(?:\.phar)? ([\w./-]+\.php)(?: --filter[= ]\w+)?$/],
+  ['Laravel', 'artisan', /^php artisan test (?:--filter[= ][a-zA-Z_]\w* )?([\w./-]+\.php)(?: --filter[= ][a-zA-Z_]\w*)?$/],
+  ['PHPUnit', 'composer.json', /^(?:php )?(?:\.\/)?(?:vendor\/bin\/)?phpunit(?:\.phar)? (?:--filter[= ]\w+ )?([\w./-]+\.php)(?: --filter[= ]\w+)?$/],
   ['Ruby', 'Gemfile', /^(?:ruby(?: -Itest)?|(?:bundle exec )?rspec) ([\w./-]+\.rb)(?::\d+)?$/],
   ['Dart/Flutter', 'pubspec.yaml', /^(?:dart|flutter) test ([\w./-]+\.dart)$/],
   ['Go', 'go.mod', /^go test(?: -json)? ([\w./-]+_test\.go)(?: -run \^?Test\w+\$?)?$/],
@@ -51,6 +51,7 @@ function javaFiles(name) {
 
 function matchRunner(command) {
   if (typeof command !== 'string' || /[\r\n]/.test(command)) return null;
+  if (/--filter[= ].*--filter[= ]/.test(command)) return null;
   for (const [name, , pattern, resolve] of adapters) {
     const match = command.trim().match(pattern);
     if (match && !match[1]?.startsWith('-') && !match[2]?.startsWith('-')) return { name, match, resolve };
@@ -117,6 +118,37 @@ const binaries = {
   '.NET': 'dotnet', Swift: 'swift', CTest: 'ctest',
 };
 
+function executableOnPath(bin, searchPath) {
+  return searchPath.split(path.delimiter).some(dir => {
+    if (!path.isAbsolute(dir)) return false;
+    const file = path.join(dir, process.platform === 'win32' ? bin + '.exe' : bin);
+    if (!fs.statSync(file, { throwIfNoEntry: false })?.isFile()) return false;
+    try { fs.accessSync(file, fs.constants.X_OK); return true; }
+    catch (error) {
+      if (['EACCES', 'ENOENT'].includes(error.code)) return false;
+      throw error;
+    }
+  });
+}
+
+// Answer setup probes without executing compound shell strings or reading environment secrets.
+export function phpTestPreflight(root, inspected, searchPath) {
+  const base = fs.realpathSync(root);
+  const file = path.relative(base, inspected);
+  if (!/^[\w./-]+Test\.php$/i.test(file) || !pathWithinRoot(inspected, base)) return null;
+  const present = relative => {
+    const target = path.join(base, relative);
+    return !!fs.statSync(target, { throwIfNoEntry: false })?.isFile() && pathWithinRoot(fs.realpathSync(target), base);
+  };
+  const phpOnPath = executableOnPath('php', searchPath);
+  const phpunit = present('vendor/bin/phpunit');
+  const artisan = present('artisan');
+  const command = `php ${phpunit ? 'vendor/bin/phpunit' : 'artisan test'} ${file}`;
+  if (!testIdentity(base, base, command)) return null;
+  return { phpOnPath, phpunit, artisan, testingEnvFile: present('.env.testing'), phpunitXml: present('phpunit.xml'),
+    command: phpOnPath && (phpunit || artisan) ? command : null };
+}
+
 const nameTerms = file => path.parse(file).name.replace(/([a-z])([A-Z])/g, '$1 $2').toLowerCase().match(/[a-z0-9]{3,}/g) || [];
 
 export function relatedTests(entries, source) {
@@ -149,12 +181,7 @@ export function scenarioHints(entries, intent, root, searchPath = '') {
     if (score && file.length <= 180) (testFile.test(file) ? tests : sources).push({ file, score });
   }
   const top = list => list.sort((a, b) => b.score - a.score || a.file.localeCompare(b.file)).slice(0, 4).map(x => x.file);
-  const onPath = [...new Set([...runners].map(name => binaries[name]))].filter(bin =>
-    searchPath.split(path.delimiter).some(dir => {
-      if (!path.isAbsolute(dir)) return false;
-      const file = path.join(dir, process.platform === 'win32' ? bin + '.exe' : bin);
-      return fs.existsSync(file) && fs.statSync(file, { throwIfNoEntry: false })?.isFile();
-    }));
+  const onPath = [...new Set([...runners].map(name => binaries[name]))].filter(bin => executableOnPath(bin, searchPath));
   const selected = top(sources);
   const related = selected.map(source => ({ source, candidates: relatedTests(entries, source) }))
     .filter(link => link.candidates.length);
