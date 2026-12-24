@@ -24,13 +24,19 @@ function testIdentity(root, cwd, command) {
   return digest(JSON.stringify([cwd, command, real, digest(fs.readFileSync(real))]));
 }
 
+export function isScopedScenarioTest(root, cwd, command) {
+  if (typeof command !== 'string' || !root) return false;
+  const file = command.trim().match(runner)?.[1];
+  return !!file && testFile.test(file) && !!testIdentity(root, cwd || root, command);
+}
+
 function canonicalUrl(value) {
   try { return new URL(value).href; }
   catch { return null; }
 }
 
-export function createDefectEvidence({ intent, root, previous, sharedTab = false, displayDefect = false }) {
-  const incident = displayDefect || symptom.test(intent) || /\b(?:root cause|diagnose|debug|reproduce)\b/i.test(intent) || !!previous?.baseline;
+export function createDefectEvidence({ intent, root, previous, sharedTab = false, displayDefect = false, investigation = false }) {
+  const incident = investigation || displayDefect || symptom.test(intent) || /\b(?:root cause|diagnose|debug|reproduce)\b/i.test(intent) || !!previous?.baseline;
   const browserSymptom = /\b(?:browser|renderer|uncaught|web page|dropzone|drag.and.drop)\b/i.test(intent);
   const fileDrop = /\b(?:drag(?:ging)?|drop(?:ping)?|dropzone)\b/i.test(intent) && /\b(?:files?|pdfs?|uploads?)\b/i.test(intent);
   sharedTab ||= previous?.sharedTab === true;
@@ -93,7 +99,7 @@ export function createDefectEvidence({ intent, root, previous, sharedTab = false
       const mismatch = result.checks.find(check => check.ok === false && check.actual !== check.expected);
       failure = [...result.consoleErrors, mismatch && String(mismatch.actual)].filter(Boolean).join('\n');
       pass = passedBrowserVerification(result, { allowDisplay: display });
-    } else if (name === 'fauna_shell_exec' && !target && !browserSymptom && !fileDrop && !sharedTab && typeof args.command === 'string') {
+    } else if (name === 'fauna_shell_exec' && (investigation || (!target && !browserSymptom)) && !fileDrop && !sharedTab && typeof args.command === 'string') {
       if (result.timedOut || result.killed) return;
       kind = 'test';
       key = testIdentity(root, result.cwd || args.cwd || root, args.command);
@@ -107,6 +113,7 @@ export function createDefectEvidence({ intent, root, previous, sharedTab = false
       baseline = { kind, key };
     }
     if (baseline?.key === key) replayed = changed && !failed && pass;
+    return investigation && kind === 'test' && !!failure && baseline?.key === key;
   }
 
   function handoff(text, { browser, shell, ui }) {
@@ -126,15 +133,19 @@ export function createDefectEvidence({ intent, root, previous, sharedTab = false
     const missing = handoff(text, options);
     if (missing) return missing;
     if (!incident) return null;
+    const claimsRepair = resolution.test(text.replace(/\b(?:not|isn['’]t|wasn['’]t|haven['’]t|hasn['’]t)\s+(?:been\s+)?(?:fixed|repaired|resolved)\b/gi, ''));
+    if (investigation && !changed && claimsRepair) {
+      return 'Report the diagnostic result only. An isolated case does not establish a repair or verify the original record.';
+    }
     if (diagnosis.test(text) && (!baseline || ![...sources].some(file =>
       text.includes(file) && (!edits.size || edits.has(file))))) {
       return 'A definitive cause needs the observed failure and a cited source file you inspected. Otherwise describe it as a hypothesis.';
     }
-    if (!completing || (!changed && !implementing && !resolution.test(text))) return null;
+    if (!completing || (!changed && !implementing && !claimsRepair)) return null;
     if (sharedTab) return 'The reported environment is an attached browser tab. An internal browser or local fixture cannot verify that session.';
     if (fileDrop && !baseline) return 'Use native verify with wait-for-drop on the affected selector, then assert the expected DOM outcome. Clicks and redirects do not prove a file drop.';
-    if (!baseline || (ui && baseline.kind !== 'browser')) return 'Missing a matching failure before the fix. Reproduce the reported symptom first, or report BLOCKED if the original state is unavailable.';
-    if (!changed) return 'The failure was reproduced but no production fix was recorded. Implement the repair and replay the failing check or report BLOCKED with the cause.';
+    if (!baseline || (ui && baseline.kind !== 'browser')) return 'Reproduce the reported symptom first. If the original state is missing, trace the affected source and test an equivalent isolated case. Distinguish findings from proof of a live repair.';
+    if (!changed) return 'Use the reproduced failure to locate the cause, implement the requested repair and replay the failing check. If that is unsafe, explain the specific obstacle and the evidence.';
     if (!replayed) return 'Replay the original failing check after the fix with the same test contents and working directory, or the same tab, URL, interactions and assertions. A different passing check is not proof.';
     return null;
   }

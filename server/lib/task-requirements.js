@@ -35,6 +35,27 @@ export function isLocalDisplayDefect(text) {
   return displayMismatch(text) && !!String(text).split('\n\n[')[0].match(LOCAL_PAGE);
 }
 
+const diagnosticQuestion = /\b(?:can|could|would) you (?:check|investigate|explain|find out) (?:why|how)\b/i;
+const similarScenario = /^(?:please )?(?:recreate|reproduce|simulate) (?:a |an |the )?(?:similar |equivalent |same )?([\w-]+)(?: (?:amount )?(?:issue|failure|scenario))?[.! ]*$/i;
+
+function displayInvestigation(latest, previous) {
+  const followUp = latest.match(similarScenario);
+  const report = followUp ? previous : latest;
+  if (!report || (!followUp && !diagnosticQuestion.test(report))
+    || /\b(?:fix|patch|repair|implement|deploy|submit|delete|send|edit|assign)\b/i.test(report)) return null;
+  const target = localPage(report);
+  if (!target || !displayMismatch(report.split(diagnosticQuestion)[0])) return null;
+  const page = new URL(target).pathname.split('/').filter(Boolean).at(-1);
+  if (followUp && (!page || page.toLowerCase() !== followUp[1].toLowerCase())) return null;
+  return { target, recreate: !!followUp };
+}
+
+export function contextualDisplayInvestigation(messages, stored) {
+  const latest = textOf(messages?.findLast(message => message?.role === 'user'));
+  if (!diagnosticQuestion.test(latest) && !similarScenario.test(latest)) return null;
+  return buildTaskRequirements(messages, stored).investigation;
+}
+
 // Inherit a target, never an old instruction, amount, or permission.
 function displayTarget(report, prior) {
   if (!displayMismatch(report)) return null;
@@ -156,6 +177,7 @@ export function buildTaskRequirements(messages = [], stored = null, pendingTask 
   }
   const retained = [...requests.values()];
   const latest = messages.slice().reverse().map(textOf).find(Boolean) || '';
+  const investigation = displayInvestigation(latest, retained.at(-2));
   const approval = approvalKind(latest);
   let retry = false;
   let historyOnly = false;
@@ -177,16 +199,16 @@ export function buildTaskRequirements(messages = [], stored = null, pendingTask 
     if (!TASK_REFINEMENT.test(request) && (isImplementationIntent(request) || READ_ONLY_FOLLOWUP.test(request)
       || displayMismatch(request) || (localPage(request) && /\b404\b/.test(request)))) taskStart = index;
   }
-  const activeRequests = retained.slice(taskStart);
+  const activeRequests = retained.slice(investigation ? (investigation.recreate ? -2 : -1) : taskStart);
   const activeBounded = activeRequests.length <= MAX_REQUESTS ? activeRequests
     : [activeRequests[0], ...activeRequests.slice(-(MAX_REQUESTS - 1))];
   const target = (retry && pendingTask?.displayTarget) || displayTarget(activeBounded[0] || '', retained.slice(0, taskStart));
-  const bounded = !target && retained.length <= MAX_REQUESTS ? retained
+  const bounded = !investigation && !target && retained.length <= MAX_REQUESTS ? retained
     : activeBounded;
   const continuation = !!approval || retry || !latest || CONTINUATION.test(latest);
   const pageClarification = PAGE_CLARIFICATION.test(latest) && activeBounded.length === 2
     && READ_ONLY_FOLLOWUP.test(activeBounded[0]) && /\b404\b/.test(activeBounded[0]);
-  const refinement = TASK_REFINEMENT.test(latest) || pageClarification;
+  const refinement = TASK_REFINEMENT.test(latest) || pageClarification || !!investigation?.recreate;
   const current = (approval || resumeSignIn) && pendingTask?.intent ? pendingTask.intent
     : continuation || refinement ? activeBounded.join('\n') : latest;
   const intent = target && !/https?:\/\//i.test(current) && displayMismatch(current) ? `${current}\n${target}` : current;
@@ -194,12 +216,14 @@ export function buildTaskRequirements(messages = [], stored = null, pendingTask 
     || activeRequests.length > MAX_REQUESTS;
   return {
     intent,
-    readOnly: historyOnly || READ_ONLY_FOLLOWUP.test(intent),
+    investigation,
+    readOnly: !!investigation || historyOnly || READ_ONLY_FOLLOWUP.test(intent),
     state: {
       schemaVersion: 1,
       source: 'user-messages',
       goal: activeBounded[0] || latest.slice(0, MAX_REQUEST_CHARS),
-      ...(target && isLocalDisplayDefect(intent) ? { displayTarget: target } : {}),
+      ...(investigation ? { displayTarget: investigation.target }
+        : target && isLocalDisplayDefect(intent) ? { displayTarget: target } : {}),
       requirements: activeBounded,
       currentRequest: approval ? pendingTask?.currentRequest || activeBounded.at(-1) || '' : latest.slice(0, MAX_REQUEST_CHARS),
       continuation,

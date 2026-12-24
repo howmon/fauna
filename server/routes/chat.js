@@ -107,7 +107,7 @@ import { formatImageAssetContext, persistConversationImageAssets } from '../lib/
 import { projectCapabilities } from '../lib/capability-projection.js';
 import { correctedPreflight, deploymentObservation, detectAutoVerifyCommand, resolveBrowserExtensionRoot, resolveVerificationRoot, validationCommandKeys } from '../../lib/verification-command.js';
 import { ACTION_APPROVALS, browserFollowUp, buildTaskRequirements, isImplementationIntent, isLocalDisplayDefect, orchestrationApproval, reportedPageIssue, TASK_FIDELITY_RULES } from '../lib/task-requirements.js';
-import { createDefectEvidence } from '../lib/defect-evidence.js';
+import { createDefectEvidence, isScopedScenarioTest } from '../lib/defect-evidence.js';
 import { coverageContext, createTurnRecovery, EDIT_ACTION } from '../lib/turn-recovery.js';
 import { executionRecoveryHint } from '../lib/execution-recovery.js';
 import { isUiChange, passedBrowserVerification as validBrowserEvidence } from '../../lib/browser-verification.js';
@@ -1689,6 +1689,8 @@ export function registerChatRoute(app, {
         return true;
       };
       const taskRequirements = buildTaskRequirements(messages, storedConversation, unfinished ? previousRun.taskContext : null, { resumeSignIn });
+      const investigation = !noTools && !statusOnlyTurn && !isDelegation && !isolateContext && !isProjectSearch && !isCLI
+        && taskRequirements.investigation;
       const pageIssue = !statusOnlyTurn && !isDelegation && reportedPageIssue(taskRequirements.intent);
       const routeReport = pageIssue?.symptom === '404' && !isImplementationIntent(taskRequirements.intent);
       const httpDiagnosis = (taskRequirements.readOnly || routeReport) && /\b404\b/.test(taskRequirements.intent)
@@ -3230,6 +3232,10 @@ export function registerChatRoute(app, {
       let sourceInspected = false;
       const tracedFailures = [];
       let projectSearchAttempted = false;
+      let scenarioSearchIssued = false;
+      let scenarioReadIssued = false;
+      let scenarioCheckIssued = false;
+      let scenarioCheckAttempted = false;
       let observed404 = false;
       let logAttempted = !!resumedWork?.logAttempted;
       let noOutputStreamRetries = 0;
@@ -3359,9 +3365,19 @@ export function registerChatRoute(app, {
       })();
       const _hasSharedBrowserTabContext = /\[(?:Resolved live browser tab context|Same browser tab\(s\) as the previous turn|Browser-extension tab attached)/i.test(_lastUserQuery);
       const displayDefect = !noTools && !isDelegation && !taskRequirements.readOnly && isLocalDisplayDefect(taskRequirements.intent);
+      const scenario = (investigation || displayDefect) && !_hasSharedBrowserTabContext && !isOrchestratorTurn
+        && !isCLI && !isProjectSearch && !isolateContext && verificationProjectRoot && (taskCwd || _projectRecord?.rootPath)
+        && !/\b(?:browser only|no files?|do not read|don't read|without (?:files|source)|no tools)\b/i.test(taskRequirements.intent);
+      const scenarioGuidance = 'An empty list or missing relationship rules out that record, not the scenario. Inspect the calculation, save path, display mapping and project tests. Recreate equivalent inputs with synthetic related records in an isolated project test or disposable fixture. Check the submitted, stored and displayed values. Never change live relationships, substitute another customer, replay a submission or use a live database for a test. Report the first observed divergence, evidence and remaining uncertainty, not a list of actions you did not take. A fixture does not verify the original page.';
+      if (scenario) {
+        addCatalogTools(['fauna_grep', 'fauna_read_file', 'fauna_browser']);
+        allMessages.push({ role: 'system', content: scenarioGuidance });
+      }
+      if (investigation) allMessages.push({ role: 'system', content:
+        `Investigate ${investigation.target}. The goal is to ${investigation.recreate ? 'recreate a comparable case in isolation' : 'explain the mismatch'}, not to edit production files or create live records. Use fresh observations, not a prior assistant conclusion. Only run an existing focused test after checking isolation. If it cannot run, identify the precise missing prerequisite and still report the source findings as hypotheses.` });
       if (displayDefect && taskRequirements.state.displayTarget) allMessages.push({ role: 'system', content:
         `Reported page: ${taskRequirements.state.displayTarget}. Reproduce the current field mismatch on this page. Prior values and unrelated route or asset checks are not proof. Do not create or submit records without authorization.` });
-      const defect = createDefectEvidence({ intent: taskRequirements.intent, root: verificationProjectRoot, displayDefect,
+      const defect = createDefectEvidence({ intent: taskRequirements.intent, root: verificationProjectRoot, displayDefect, investigation: !!investigation,
         sharedTab: _hasSharedBrowserTabContext, previous: resumedWork?.defect });
       allowDisplay = (defect.allowDisplay || (routeReport && !_hasSharedBrowserTabContext && !/\b(?:click|submit|upload|select|e2e|end.to.end)\b/i.test(taskRequirements.intent)))
         && req.body?.requireBrowserVerification !== true;
@@ -3369,7 +3385,7 @@ export function registerChatRoute(app, {
         'For the reported display mismatch, navigate to the exact page and use fauna_browser snapshot to identify the correct row. Use verify with mode:"display" and a single visible element text/value assertion for the expected value before and after repair. Do not create another record or click unrelated controls.' });
       if (taskRequirements.state.historyOnly) allMessages.push({ role: 'system', content:
         'The user is following up on an earlier problem. Recover its context and inspect the current state. History is not fresh permission to repeat writes or external actions.' });
-      if (defect.incident && !noTools && !statusOnlyTurn) allMessages.push({ role: 'system', content:
+      if (defect.incident && !investigation && !noTools && !statusOnlyTurn) allMessages.push({ role: 'system', content:
         'Before editing production code, reproduce the reported failure. For UI use fauna_browser verify on the affected URL and tab, then replay identical steps and assertions after the fix. For code run a focused direct command such as node --test upload.test.cjs or pytest test_upload.py. Keep the failing test unchanged and repeat it in the same directory. Inspect and cite the relevant source before diagnosing a cause. Retrieve available diagnostics yourself. If the reported environment or failure cannot be reproduced, say BLOCKED: with the limitation; do not claim resolution.' });
       // Write-intent detection. Includes rewrite/rebuild/regenerate/generate/scaffold/produce/draft
       // so the inspection-only and declared-work-without-mutation guards catch build-artifact
@@ -4370,6 +4386,7 @@ export function registerChatRoute(app, {
             const executedTests = toolName === 'fauna_test_results' && !args.output;
             const runsCommand = toolName === 'fauna_shell_exec' || executedTests;
             const validationCommand = runsCommand && _isValidationShellCommand(args.command);
+            let reproducedInTest = false;
             let correctedCommand;
             let coverageFiles = null;
             await chatWake.whenAwake(upstreamAbort.signal);
@@ -4433,6 +4450,11 @@ export function registerChatRoute(app, {
                 && toolName !== 'fauna_tool_search' && !(toolName === 'fauna_browser'
                   && ['console-logs', 'extract', 'screenshot', 'list-tabs'].includes(args.action))) {
                 preflight = 'Historical context only: inspect the reported problem with read-only tools. A new action requires explicit authorization.';
+              } else if (investigation && runsCommand && (!scenario || !shellEnabled || !isScopedScenarioTest(verificationProjectRoot, args.cwd, args.command))) {
+                preflight = 'For this diagnosis, inspect project files with read tools. Run only a single existing isolated project test file with a direct test runner.';
+              } else if (investigation && (FILE_MUTATION_TOOLS.has(toolName) || (toolName === 'fauna_browser'
+                && !isBrowserRead(args.action) && !['snapshot','extract','network','console-logs','list-tabs','screenshot','navigate'].includes(args.action)))) {
+                preflight = 'Use read-only observations and an isolated test. Do not submit live data or edit source for this investigation.';
               } else if (FILE_MUTATION_TOOLS.has(toolName) && requiresImplementation) {
                 preflight = defect.beforeEdit(files);
               }
@@ -4773,7 +4795,7 @@ export function registerChatRoute(app, {
                 persistBrowserVerification();
               }
               if (toolName === 'fauna_read_file' && !toolFailed && !postHooks.blocked) sourceInspected = true;
-              if (investigateSource && toolName === 'fauna_grep' && !postHooks.blocked) projectSearchAttempted = true;
+              if ((investigateSource || scenario) && toolName === 'fauna_grep' && !postHooks.blocked) projectSearchAttempted = true;
               if (coverageFiles || runsCommand || toolName === 'fauna_browser' || toolName === 'fauna_read_file') {
                 let observed;
                 try { observed = JSON.parse(originalToolContent); }
@@ -4863,7 +4885,9 @@ export function registerChatRoute(app, {
                   correctedCommand = correctedPreflight(args.command, args.cwd || verificationProjectRoot, observed);
                   if (correctedCommand) toolContent += '\n[Host] The preflight failed before testing. Retry in the same directory: ' + correctedCommand;
                 }
-                defect.observe(executedTests ? 'fauna_shell_exec' : toolName, args, observed, toolFailed);
+                if (scenario && validationCommand && !postHooks.blocked && Number.isInteger(observed?.exitCode)
+                  && isScopedScenarioTest(verificationProjectRoot, args.cwd, args.command)) scenarioCheckAttempted = true;
+                reproducedInTest = defect.observe(executedTests ? 'fauna_shell_exec' : toolName, args, observed, toolFailed);
                 if (requiresImplementation && !codeMutationUsed && inspectionTools.has(toolName)
                   && (!toolFailed || (toolName === 'fauna_shell_exec' && _isValidationShellCommand(args.command)
                     && Number.isInteger(observed.exitCode)))) {
@@ -4943,7 +4967,7 @@ export function registerChatRoute(app, {
               allMessages.push({ role: 'tool', tool_call_id: tc.id, content: `Error: ${e.message}` });
               figma.log('✗ ' + toolName + ': ' + e.message, 'err');
             } finally {
-              if (validationCommand) {
+              if (validationCommand && !reproducedInTest) {
                 const key = validationKey(args.command, args.cwd || verificationProjectRoot);
                 trackPlanCheck(key, 'shell', tc.id, !toolFailed);
                 if (toolFailed) {
@@ -4966,7 +4990,8 @@ export function registerChatRoute(app, {
               if (toolName === 'fauna_browser' && args?.action === 'verify') {
                 trackPlanCheck('browser', 'browser', tc.id, !toolFailed && passedBrowserVerification(browserVerification));
               }
-              if (toolName === 'fauna_browser' && args?.action === 'verify' && (toolFailed || !passedBrowserVerification(browserVerification))) {
+              if (toolName === 'fauna_browser' && args?.action === 'verify' && (!investigation || codeMutationUsed || browserVerificationRequired)
+                && (toolFailed || !passedBrowserVerification(browserVerification))) {
                 browserVerificationRequired = true;
                 browserVerificationForced = true;
                 browserVerification = { ...browserVerification, ok: false };
@@ -5404,6 +5429,10 @@ export function registerChatRoute(app, {
           const needsAction = promisedAt === toolCallCount || (taskRequirements.state.retry && !toolCallCount)
             || endsWithForwardPromise(assistantText);
           const failedValidation = failedValidations.values().next().value;
+          const scenarioStalled = scenario && !requiresUserActionThisTurn && !browserAccessBlocked && !toolsLockedForFinalResponse
+            && params.tools?.length && !codeMutationUsed && !scenarioCheckAttempted
+            && (investigation?.recreate || (investigation && (!sourceInspected || /^BLOCKED:/im.test(visible)))
+              || /\b(?:no (?:data|records?|invoices?|tenant)|empty (?:list|table)|(?:cannot|could not|unable to) reproduce|unavailable to reproduce|(?:missing|requires?) (?:a )?tenant|row is absent)\b/i.test(visible));
           const browserBlocker = inconclusiveBrowserRead && !browserAccessBlocked && !requiresUserActionThisTurn
             && !statusOnlyTurn && !isOrchestratorTurn && !isProjectSearch && !isCLI && !toolsLockedForFinalResponse
             && params.tools?.length && /^BLOCKED\s*:/im.test(visible)
@@ -5493,6 +5522,22 @@ export function registerChatRoute(app, {
               send({ type: 'done', finish_reason: 'resume_incomplete' });
               continueLoop = false;
             }
+          } else if (scenarioStalled && !sourceInspected && !projectSearchAttempted && !scenarioSearchIssued
+            && catalogPolicyAllows('fauna_grep')) {
+            scenarioSearchIssued = true;
+            pendingBrowserDiagnostic = 'search';
+            forceToolChoice = 'fauna_grep';
+            retry('SCENARIO_SEARCH', 'Search the scoped project now for the affected calculation and matching test fixtures. Do not rely on a previous blocker. ' + scenarioGuidance);
+          } else if (scenarioStalled && !sourceInspected && !scenarioReadIssued && catalogPolicyAllows('fauna_read_file')) {
+            scenarioReadIssued = true;
+            pendingBrowserDiagnostic = 'source';
+            forceToolChoice = 'fauna_read_file';
+            retry('SCENARIO_SOURCE', 'Read the relevant project implementation or isolated regression test now. A missing live row does not prevent source diagnosis.');
+          } else if (scenarioStalled && sourceInspected && !scenarioCheckIssued && catalogPolicyAllows('fauna_shell_exec')
+            && !/\b(?:no tests?|do not run|don't run|no shell|source only)\b/i.test(taskRequirements.intent)) {
+            scenarioCheckIssued = true;
+            addCatalogTools(['fauna_shell_exec']);
+            retry('SCENARIO_CHECK', 'Run a focused existing isolated test for the reported inputs if safe. Otherwise trace those values through the actual source and explain what prevents execution. ' + scenarioGuidance);
           } else if (browserBlocker && !networkAttempted && !networkRetryIssued
             && catalogPolicyAllows('fauna_browser')
             && !/\b(?:no|without|avoid|skip|do not|don't)\b.{0,32}\bnetwork\b/i.test(taskRequirements.intent)) {

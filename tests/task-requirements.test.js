@@ -3,6 +3,21 @@ import { buildTaskRequirements, isImplementationIntent } from '../server/lib/tas
 import { profileRequest } from '../server/lib/request-profiler.js';
 
 describe('task requirements', () => {
+  it('keeps a similar-case request tied to the last matching display investigation without inheriting write permission', () => {
+    const user = content => ({ role: 'user', content });
+    const report = user('created an invoice of 150k but it shows 0 in the amount http://localhost:4000/invoice for plot 18. Can you check why the amount is not displaying correctly');
+    const latest = user('recreate similar invoice');
+    const stored = { messages: [user('Create a fresh 150k invoice'), report, { role: 'assistant', content: 'BLOCKED: No tenant.' }] };
+    for (const messages of [[report], [latest]]) {
+      expect(profileRequest({ messages, stored })).toMatchObject({ taskKind: 'engineering', mode: 'read_only', surface: 'product_ui' });
+      expect(buildTaskRequirements(messages, stored)).toMatchObject({ readOnly: true, investigation: { target: 'http://localhost:4000/invoice' } });
+    }
+    expect(buildTaskRequirements([latest], stored).state.requirements).toEqual([report.content, latest.content]);
+    for (const messages of [[latest], [report, user('recreate similar payment')], [report, user('Build the app'), latest],
+      [report, user('Create the ₦150,000 invoice')], [user(report.content + ' and fix it')]]) {
+      expect(buildTaskRequirements(messages).investigation).toBeFalsy();
+    }
+  });
   it('keeps a page clarification attached to the preceding read-only HTTP report only', () => {
     const user = content => ({ role: 'user', content });
     const report = 'why do i see unable to load service charge. And when i force creation it goes into 404 not found';

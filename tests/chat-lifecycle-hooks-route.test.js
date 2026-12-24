@@ -1631,6 +1631,53 @@ describe('POST /api/chat lifecycle hooks', () => {
     expect(pending).toContain('/invoice (amount): unverified');
   });
 
+  it('recovers an actionless similar-invoice blocker through source and a real isolated failing check', async () => {
+    vi.stubEnv('FAUNA_SMART_AGENT_V2', '1');
+    onTestFinished(() => vi.unstubAllEnvs());
+    llm.supportsTools = true;
+    const source = path.join(workspaceRoot, 'invoice.cjs');
+    write(source, 'module.exports = (entered, outstanding) => outstanding;');
+    write(path.join(workspaceRoot, 'invoice.test.cjs'), "require('node:assert').strictEqual(require('./invoice.cjs')(150000, 0), 150000);");
+    const answer = 'The isolated invoice.test.cjs reproduced 0 instead of 150000. invoice.cjs uses the outstanding balance. The original row remains unverified.';
+    llm.create.mockResolvedValueOnce(mockStopStream('BLOCKED: The unit has no tenant.'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_grep', { query: 'outstanding', include: '*.cjs' }, 'search'))
+      .mockResolvedValueOnce(mockStopStream('BLOCKED: No data available in table.'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_read_file', { path: source }, 'read'))
+      .mockResolvedValueOnce(mockStopStream('BLOCKED: The original row is absent.'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_shell_exec', { command: 'node --test invoice.test.cjs', cwd: workspaceRoot }, 'recreate'))
+      .mockImplementation(() => mockStopStream(answer));
+    const result = await app.invoke('POST', '/api/chat', { body: { taskCwd: workspaceRoot, messages: [
+      { role: 'user', content: 'created an invoice of 150k but it shows 0 in the amount http://127.0.0.1:43127/invoice for plot 18 property for 1 br. Can you check why the amount is not displaying correctly' },
+      { role: 'assistant', content: 'BLOCKED: original invoice missing.' },
+      { role: 'user', content: 'recreate similar invoice' },
+    ] } });
+    const events = parseSse(result.chunks);
+    expect(llm.create.mock.calls[1]?.[0].tool_choice?.function?.name).toBe('fauna_grep');
+    expect(llm.create.mock.calls[3]?.[0].tool_choice?.function?.name).toBe('fauna_read_file');
+    expect(JSON.stringify(llm.create.mock.calls[6]?.[0].messages)).toContain('ERR_ASSERTION');
+    expect(events.filter(e => e.type === 'content').map(e => e.content)).toEqual([answer]);
+    expect(events.some(e => e.type === 'client_tool_pending' || e.status === 'BLOCKED' || e.checkStatus === 'browser')).toBe(false);
+  });
+
+  it('answers a display question from inspected source without submitting, editing or claiming a live fix', async () => {
+    llm.supportsTools = true;
+    const source = path.join(workspaceRoot, 'invoice.cjs');
+    write(source, 'module.exports = (entered, outstanding) => outstanding;');
+    const answer = 'invoice.cjs uses outstanding rather than entered. That could explain zero; the original invoice is unverified.';
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_browser', { action: 'click', selector: '#submit' }, 'submit'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_write_file', { path: source, content: 'changed' }, 'edit'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_read_file', { path: source }, 'read'))
+      .mockResolvedValueOnce(mockStopStream('The invoice is fixed.'))
+      .mockImplementation(() => mockStopStream(answer));
+    const res = await app.invoke('POST', '/api/chat', { body: { taskCwd: workspaceRoot, messages: [
+      { role: 'user', content: 'Created an invoice of 150k but it shows 0 in the amount http://localhost:4000/invoice. Can you check why the amount is not displaying correctly?' },
+    ] } });
+    const events = parseSse(res.chunks);
+    expect(events.some(e => e.type === 'client_tool_pending')).toBe(false);
+    expect(fs.readFileSync(source, 'utf8')).toContain('=> outstanding');
+    expect(events.filter(e => e.type === 'content').map(e => e.content)).toEqual([answer]);
+  });
+
   it('rejects a local display defect ending with skill lookup, investigation or unsupported success', async () => {
     llm.supportsTools = true;
     const report = 'created an invoice of 150k but it shows 0 in the amount http://127.0.0.1:43127/invoice';
