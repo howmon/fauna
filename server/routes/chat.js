@@ -30,7 +30,7 @@ import { applyModelRequestCompatibility, resolveModelCapabilities } from '../llm
 import { FALLBACK_MODELS } from '../copilot/models.js';
 import { GEN_UI_CATALOG_PROMPT, GEN_UI_DYNAMIC_ENABLED_HINT, GEN_UI_SHORT_HINT } from '../prompts/gen-ui-catalog.js';
 import { FAUNA_CORE_GUIDELINES, FAUNA_FRONTEND_QUALITY } from '../prompts/core-guidelines.js';
-import { FAUNA_RESEARCH_GUIDELINES } from '../prompts/research-guidelines.js';
+import { FAUNA_RESEARCH_GUIDELINES, FAUNA_EXPLORATION_GUIDELINES, FAUNA_EXPERIMENT_GUIDELINES } from '../prompts/research-guidelines.js';
 import { computeContextFlags, computeToolFlags, filterToolSchemas } from '../prompts/context-gating.js';
 import { SELF_TOOL_DEFS, DYNAMIC_WIDGET_TOOL_DEFS, executeSelfTool, isSelfTool, getActivePlanForConv, listSkillsOnDisk, scopeSelfToolArgs } from '../../self-tools.js';
 import { TELEGRAM_MANAGEMENT_TOOL, isTelegramManagementMutation } from '../lib/telegram-management.js';
@@ -42,6 +42,7 @@ import { recoveryFingerprint } from '../lib/run-store.js';
 import { chatWake, retryProviderConnection } from '../lib/chat-wake.js';
 import { pinOutput, releasePinnedOutputs, stashOutput } from '../lib/tool-output-cache.js';
 import { runShell, formatShellResultForLLM, isUnboundedRecursiveSearch, annotateRegistryBlock } from '../lib/shell-runner.js';
+import { experiment } from '../lib/experiments.js';
 import { createManagedShellProfile } from '../lib/managed-shell-profile.js';
 import { runHooks } from '../lib/hooks-runtime.js';
 import { createTaskCoverage, hasUserFileDeferral } from '../lib/task-coverage.js';
@@ -108,7 +109,7 @@ import { projectCapabilities } from '../lib/capability-projection.js';
 import { correctedPreflight, deploymentObservation, detectAutoVerifyCommand, resolveBrowserExtensionRoot, resolveVerificationRoot, validationCommandKeys } from '../../lib/verification-command.js';
 import { ACTION_APPROVALS, browserFollowUp, buildTaskRequirements, isImplementationIntent, isLocalDisplayDefect, orchestrationApproval, reportedPageIssue, TASK_FIDELITY_RULES } from '../lib/task-requirements.js';
 import { createDefectEvidence } from '../lib/defect-evidence.js';
-import { isFocusedTestCommand, testIdentity, scenarioHints } from '../lib/scenario-tests.js';
+import { freshGradleReport, isFocusedTestCommand, testIdentity, scenarioHints } from '../lib/scenario-tests.js';
 import { getWorkspaceIndexAsync } from '../../lib/workspace-index.js';
 import { testOutcome } from '../../lib/test-results.js';
 import { coverageContext, createTurnRecovery, EDIT_ACTION } from '../lib/turn-recovery.js';
@@ -853,6 +854,7 @@ export function registerChatRoute(app, {
   });
   const actionResultCache = new ActionResultCache();
   const selfToolCatalog = new ToolCatalog(SELF_TOOL_DEFS, {
+    fauna_experiment: { cluster: 'experiment', effect: 'workspace_write', cachePolicy: 'fresh' },
     fauna_web_search: { cluster: 'research', effect: 'read', cachePolicy: 'fresh' },
     fauna_fetch_web: { cluster: 'research', effect: 'read', cachePolicy: 'fresh' },
     fauna_research_sources: { cluster: 'research', effect: 'read', deferred: false },
@@ -1989,7 +1991,10 @@ export function registerChatRoute(app, {
         // Baked into every conversation (skipped for delegation sub-agents to save tokens —
         // the orchestrator already enforces these and re-stating them in delegates wastes context).
         (isDelegation || (isolateContext && noTools)) ? '' : FAUNA_CORE_GUIDELINES,
-        (!smartAgentV2 || noTools || requestProfile.taskKind !== 'research') ? '' : FAUNA_RESEARCH_GUIDELINES,
+        smartAgentV2 && !noTools && !requestProfile.literature && (requestProfile.experiment || requestProfile.localResearchOnly)
+          ? FAUNA_EXPERIMENT_GUIDELINES : '',
+        (!smartAgentV2 || noTools || requestProfile.localResearchOnly) ? '' : requestProfile.literature ? FAUNA_EXPLORATION_GUIDELINES
+          : requestProfile.taskKind === 'research' ? FAUNA_RESEARCH_GUIDELINES : '',
         // Route before the model call and expose only the strongest candidates.
         // Bodies remain progressively disclosed through fauna_get_skill.
         (isDelegation || noTools) ? '' : buildRoutedSkillsContext(
@@ -2569,7 +2574,24 @@ export function registerChatRoute(app, {
         liveWidgets.set(reg.widgetId, reg);
       }
 
+      const experimentsAllowed = smartAgentV2 && !noTools && !isDelegation && !isolateContext && !bodyHeadlessTask
+        && !isOrchestratorTurn && !investigation && !inheritedTelegramPermissions && !isWin
+        && shellEnabled && shellBin && userConfigDir && verificationProjectRoot && (taskCwd || _projectRecord?.rootPath)
+        && (requestProfile.experiment || (taskScope.writable && (requestProfile.literature || requestProfile.localResearchOnly)))
+        && filterToolsByPolicy(selfToolCatalog.definitions(['fauna_shell_exec', 'fauna_apply_patch', 'fauna_experiment']), effectiveToolPolicy).length === 3;
+      let experimentStopped = false;
       const selfToolContext = {
+        experiment: experimentsAllowed ? async args => {
+          if (args.action === 'run' && experimentStopped) return { ok: false, error: 'Experiment budget stopped this turn.' };
+          const outcome = await experiment(args, {
+            root: verificationProjectRoot, configDir: userConfigDir, principal: req.body?.principalId || 'local-user',
+            writable: taskScope.writable && requestProfile.taskKind === 'engineering' && !taskRequirements.state.historyOnly,
+            shellBin, env: managedShellProfile.verificationEnv, signal: upstreamAbort.signal,
+            context: { conversationId: _reqConvId, projectId, runId: durableRunId, source: 'experiment' },
+          });
+          if (args.action === 'run' && outcome.experiment.status === 'stopped') experimentStopped = true;
+          return outcome;
+        } : null,
         outputScope,
         structuredTestResults: true,
         signal: upstreamAbort.signal,
@@ -3008,6 +3030,7 @@ export function registerChatRoute(app, {
         mcpTools = deduped;
       }
 
+      if (!experimentsAllowed && mcpTools) mcpTools = mcpTools.filter(tool => tool.function?.name !== 'fauna_experiment');
       const registeredToolNames = new Set((mcpTools || []).map(tool => tool.function?.name || tool.name));
       const registeredBuiltins = new Set((mcpTools || []).filter(tool =>
         selfToolCatalog.byName.get(tool.function?.name)?.definition === tool).map(tool => tool.function.name));
@@ -4385,7 +4408,7 @@ export function registerChatRoute(app, {
             const stepId = activeStepId();
             const executedTests = toolName === 'fauna_test_results' && !args.output;
             const runsCommand = toolName === 'fauna_shell_exec' || executedTests;
-            const focusedTest = runsCommand && (scenario || defect.incident) && shellEnabled && isFocusedTestCommand(args.command)
+            const focusedTest = runsCommand && (scenario || defect.incident || taskCoverage?.hasItems()) && shellEnabled && isFocusedTestCommand(args.command)
               && testIdentity(verificationProjectRoot, args.cwd, args.command);
             const rejectedScenarioCommand = investigation && runsCommand
               && (!scenario || !shellEnabled || !focusedTest || /\b(?:no tests?|do not run|don't run|no shell|source only)\b/i.test(taskRequirements.intent));
@@ -4891,6 +4914,8 @@ export function registerChatRoute(app, {
                   correctedCommand = correctedPreflight(args.command, args.cwd || verificationProjectRoot, observed);
                   if (correctedCommand) toolContent += '\n[Host] The preflight failed before testing. Retry in the same directory: ' + correctedCommand;
                 }
+                const suite = !postHooks.blocked && freshGradleReport(focusedTest, observed);
+                if (suite) observed = { ...observed, testReport: suite };
                 if (scenario && focusedTest && !postHooks.blocked && Number.isInteger(observed?.exitCode)) {
                   const outcome = testOutcome(observed);
                   scenarioCheckAttempted = outcome === 'assertion' || outcome === 'passed';
@@ -5170,6 +5195,7 @@ export function registerChatRoute(app, {
               persistBrowserVerification();
             }
             if (toolCallsSeen.has(callKey) && toolName !== 'fauna_workitem_verify'
+              && toolName !== 'fauna_experiment'
               && toolName !== 'fauna_browser'
               && toolName !== 'fauna_plan'
               && toolName !== 'fauna_test_results'

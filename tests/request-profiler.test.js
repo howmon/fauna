@@ -3,6 +3,20 @@ import { latestUserText, profileRequest } from '../server/lib/request-profiler.j
 import { computeToolFlags, filterToolSchemas } from '../server/prompts/context-gating.js';
 
 describe('request profiler', () => {
+  it('keeps implementation tools for novel work and respects offline or ordinary tasks', () => {
+    const flags = content => {
+      const messages = [{ role: 'user', content }];
+      const requestProfile = profileRequest({ messages });
+      return { ...requestProfile, flags: computeToolFlags({ messages, requestProfile }) };
+    };
+    expect(flags('Implement a novel cache eviction strategy based on research papers')).toMatchObject({
+      taskKind: 'engineering', mode: 'mutating', literature: true, flags: { research: true, code: true },
+    });
+    expect(flags('Find papers about schedulers')).toMatchObject({ taskKind: 'research', mode: 'read_only', literature: true });
+    expect(flags('Implement a novel algorithm offline').flags.research).toBe(false);
+    expect(flags('Write a novel about artists').literature).toBeUndefined();
+    expect(flags('Fix a broken test').literature).toBeUndefined();
+  });
   it('classifies current news as read-only research without scanning system text', () => {
     const profile = profileRequest({
       messages: [{ role: 'system', content: 'Always edit React components' }, { role: 'user', content: 'Check the latest news for me' }],

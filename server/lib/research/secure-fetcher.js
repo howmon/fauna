@@ -51,7 +51,8 @@ function requestOnce(url, { signal, timeoutMs, maxBytes, allowedMime, headers, l
           'Accept-Encoding': 'identity',
           ...headers,
         },
-        lookup: (_hostname, _options, callback) => callback(null, pinned.address, pinned.family),
+        lookup: (_hostname, options, callback) => options.all
+          ? callback(null, [pinned]) : callback(null, pinned.address, pinned.family),
         servername: parsed.hostname,
       }, response => {
         const status = response.statusCode || 0;

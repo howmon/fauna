@@ -5,6 +5,23 @@ import { executeSelfTool } from '../self-tools.js';
 
 describe('test results parser', () => {
   it.each([
+    ['Gradle', 'org.opentest4j.AssertionFailedError\n1 test completed, 1 failed\nBUILD FAILED', '1 test completed\nBUILD SUCCESSFUL'],
+    ['Maven', 'org.opentest4j.AssertionFailedError: expected 150000', 'Tests run: 1, Failures: 0, Errors: 0, Skipped: 0'],
+    ['.NET', 'Assert.Equal() Failure: Values differ', 'Passed! - Failed: 0, Passed: 1, Skipped: 0, Total: 1'],
+    ['Dart', 'Expected: <150000>\nActual: <0>', '00:01 +1: All tests passed!'],
+    ['PHPUnit', 'Failed asserting that 0 is identical to 150000.', 'OK (1 test, 1 assertion)'],
+    ['Swift Testing', 'Expectation failed: amount == 150000', 'Executed 0 tests\nTest run with 1 test passed after 0.001 seconds.'],
+  ])('recognizes %s assertions and successful execution', (_runner, failure, success) => {
+    expect(testOutcome({ exitCode: 1, stdout: failure })).toBe('assertion');
+    expect(testOutcome({ exitCode: 0, ok: true, stdout: success })).toBe('passed');
+  });
+
+  it.each(['BUILD SUCCESSFUL in 1s\n1 actionable task: 1 up-to-date', 'No tests were found!!!',
+    'Tests run: 1, Failures: 0, Errors: 0, Skipped: 1', 'No test matches the given testcase filter'])(
+    'does not accept build-only or empty output: %s', stdout => {
+      expect(testOutcome({ exitCode: 0, stdout, ok: true })).not.toBe('passed');
+    });
+  it.each([
     ['junit', '<testsuite><testcase name="amount"><failure message="0"/></testcase></testsuite>'],
     ['trx', '<TestRun xmlns="urn:trx"><Results><UnitTestResult testName="amount" outcome="Failed"/></Results></TestRun>'],
     ['json', JSON.stringify({ testResults: [{ assertionResults: [{ fullName: 'amount', status: 'failed' }] }] })],

@@ -5,6 +5,7 @@ const CANCEL_RE = /^(?:cancel|stop|abort|never mind|nevermind)(?:\s+(?:it|that|t
 const CONTINUE_RE = /^(?:continue|resume|keep going|go on|proceed|finish it|do the rest)[.!]?$/i;
 const DATA_MUTATION_RE = /^(?:please\s+)?(?:(?:resume|continue)\s+(?:seeding|populating|inserting)\b|(?:seed|populate|insert)\s+\S)/i;
 const RESEARCH_RE = /\b(news|research|latest|today|current events?|sources?|citations?|look up|web search|find online|search the web)\b/i;
+const LITERATURE_RE = /\b(?:literature review|research papers?|scholarly|peer.reviewed|arxiv|alphaxiv|openalex|(?:find|compare|review|search for) (?:\w+ ){0,3}papers|(?:novel|experimental|state.of.the.art) (?:\w+ ){0,3}(?:approach|algorithm|method|technique|strategy|solution|prototype)s?)\b/i;
 const BROWSER_RE = /\b(browser|navigate|click|fill (?:in|out)|sign in|log in|web ?page|website|screenshot|playwright)\b|https?:\/\//i;
 const MANAGEMENT_RE = /\b(settings?|permissions?|models?|agents?|projects?|backlog|work ?items?|notifications?)\b/i;
 const ENGINEERING_RE = /\b(implement|fix|debug|refactor|code|test|build|edit|write|create|delete|rename|install|file|function|class|component|endpoint|repository|repo)\b|\.(?:[cm]?[jt]sx?|py|rb|go|rs|java|swift|css|html|json|ya?ml|toml|sql)\b/i;
@@ -53,8 +54,15 @@ export function profileRequest({ messages = [], previousTask = null, noTools = f
   const text = httpReport || latestUserText(messages);
   const displayDefect = !noTools && contextualDisplayDefect(messages, stored);
   const investigation = !noTools && contextualDisplayInvestigation(messages, stored);
-  const turnIntent = investigation ? 'answer' : displayDefect ? 'execute' : httpReport ? 'answer' : classifyTurnIntent(text, previousTask);
-  const taskKind = displayDefect || httpReport || investigation ? 'engineering' : classifyTaskKind(text, previousTask, turnIntent);
+  const experiment = !noTools && !investigation && !displayDefect && !httpReport &&
+    /\b(?:experiments?|benchmark(?:s|ing)?)\b/i.test(text);
+  const runExperiment = experiment && /^(?:please\s+)?(?:run|perform|conduct|benchmark)\b/i.test(text);
+  const turnIntent = investigation ? 'answer' : displayDefect || runExperiment ? 'execute' : httpReport ? 'answer' : classifyTurnIntent(text, previousTask);
+  const localOnly = /\b(?:offline|local only|no (?:web|internet|external|research)|without (?:the )?(?:web|internet|external)|do not search|don't search)\b/i.test(text);
+  const literature = !noTools && !displayDefect && !httpReport && !investigation && LITERATURE_RE.test(text) && !localOnly;
+  const taskKind = displayDefect || httpReport || investigation || runExperiment ? 'engineering'
+    : literature ? (turnIntent === 'execute' && ENGINEERING_RE.test(text) ? 'engineering' : 'research')
+      : classifyTaskKind(text, previousTask, turnIntent);
   const mutating = turnIntent === 'execute';
   const freshness = LIVE_RE.test(text) ? 'live'
     : TODAY_RE.test(text) ? 'today'
@@ -75,6 +83,9 @@ export function profileRequest({ messages = [], previousTask = null, noTools = f
 
   return Object.freeze({
     turnIntent,
+    ...(experiment ? { experiment: true } : {}),
+    ...(literature ? { literature: true } : {}),
+    ...(localOnly && LITERATURE_RE.test(text) ? { localResearchOnly: true } : {}),
     taskKind,
     mode,
     freshness,

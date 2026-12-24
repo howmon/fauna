@@ -1416,7 +1416,7 @@ export const SELF_TOOL_DEFS = [
     type: 'function',
     function: {
       name: 'fauna_web_search',
-      description: 'Discover current web/news sources using a configured provider. Returns bounded metadata only; fetch selected pages with fauna_fetch_web.',
+      description: 'Discover news or scholarly papers (kind: papers, OpenAlex). Use public keywords only. Metadata is not proof; fetch selected pages with fauna_fetch_web.',
       parameters: {
         type: 'object',
         properties: {
@@ -1424,7 +1424,7 @@ export const SELF_TOOL_DEFS = [
           freshness: { type: 'string', enum: ['static', 'recent', 'today', 'live'] },
           limit: { type: 'number', description: 'Maximum sources, default 10.' },
           domains: { type: 'array', items: { type: 'string' } },
-          kind: { type: 'string', enum: ['news', 'web'] },
+          kind: { type: 'string', enum: ['news', 'web', 'papers'] },
         },
         required: ['query'],
       },
@@ -2176,6 +2176,26 @@ export const SELF_TOOL_DEFS = [
     },
   },
 
+  {
+    type: 'function',
+    function: {
+      name: 'fauna_experiment',
+      description: 'List project experiment history, get a result by id, or run a controlled comparison. Run requires hypothesis, command and patch. Uses committed HEAD and a candidate unified diff in separate disposable Git worktrees, not local edits. Only trusted foreground tests; not a sandbox. Compare metrics before adopting changes. Never counts as workspace verification.',
+      parameters: {
+        type: 'object', required: ['action'],
+        properties: {
+          action: { type: 'string', enum: ['list', 'get', 'run'] },
+          id: { type: 'string' },
+          hypothesis: { type: 'string', description: 'Prediction and measurable success criterion.' },
+          command: { type: 'string', description: 'Identical direct command for both trials, e.g. node bench.js. No shell operators.' },
+          patch: { type: 'string', description: 'Git unified diff against HEAD with a/ and b/ prefixes, maximum 64 KiB.' },
+          timeoutMs: { type: 'integer', minimum: 1, maximum: 180000 },
+          memoryMiB: { type: 'integer', minimum: 1, maximum: 1024 },
+          outputBytes: { type: 'integer', minimum: 1, maximum: 65536 },
+        },
+      },
+    },
+  },
   // ── Dev-server registry (list / stop / restart background dev servers) ──
   {
     type: 'function',
@@ -4012,9 +4032,12 @@ export async function executeSelfTool(toolName, args, context = {}) {
       if (!context.searchTools) return { status: 'unavailable', reason: 'Tool discovery is unavailable' };
       return context.searchTools(args.query, args.limit);
     case 'fauna_web_search':
+      if (context.requestProfile?.localResearchOnly) return { status: 'unavailable', reason: 'Local research only', sources: [] };
       if (!context.researchService) return { status: 'unavailable', reason: 'Research service is unavailable', sources: [] };
-      return context.researchService.search({ ...args, signal: context.signal, ...researchContext });
+      return context.researchService.search({ ...(context.requestProfile?.literature ? { kind: 'papers' } : {}),
+        ...args, signal: context.signal, ...researchContext });
     case 'fauna_fetch_web':
+      if (context.requestProfile?.localResearchOnly) return { status: 'unavailable', reason: 'Local research only', results: [] };
       if (!context.researchService) return { status: 'unavailable', reason: 'Research service is unavailable', results: [] };
       return context.researchService.fetchWeb({ ...args, signal: context.signal, ...researchContext });
     case 'fauna_research_sources':
@@ -4105,6 +4128,9 @@ export async function executeSelfTool(toolName, args, context = {}) {
       return JSON.stringify(ctxDeleteDoc(args.docId));
 
     // ── Shell exec ──
+    case 'fauna_experiment':
+      if (!context.experiment) return { ok: false, error: 'Experiments unavailable in this context.' };
+      return context.experiment(args);
     case 'fauna_shell_exec': {
       if (typeof context.runShell !== 'function') {
         return JSON.stringify({ ok: false, error: 'fauna_shell_exec is not available in this context.' });

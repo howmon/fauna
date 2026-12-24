@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, onTestFinished, vi } from 'vitest';
 import { EventEmitter } from 'node:events';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -1629,6 +1630,57 @@ describe('POST /api/chat lifecycle hooks', () => {
     const pending = parseSse((await submit('status-again', 'where are we?')).chunks).find(e => e.type === 'content').content;
     expect(pending).toContain('/invoice (404): unverified');
     expect(pending).toContain('/invoice (amount): unverified');
+  });
+
+  it.skipIf(process.platform === 'win32')('runs an isolated experiment through chat and returns fresh history without modifying HEAD', async () => {
+    vi.stubEnv('FAUNA_SMART_AGENT_V2', '1');
+    onTestFinished(() => vi.unstubAllEnvs());
+    llm.supportsTools = true;
+    registerChatRoute(app, makeDeps(workspaceRoot));
+    const git = (...args) => execFileSync('git', args, { cwd: workspaceRoot });
+    git('init', '-q');
+    const file = path.join(workspaceRoot, 'bench.js');
+    fs.writeFileSync(file, 'console.log(0)\n');
+    git('add', 'bench.js');
+    git('-c', 'user.name=Fixture', '-c', 'user.email=test@example.invalid', 'commit', '--no-gpg-sign', '-qm', 'baseline');
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_experiment', { action: 'list' }, 'prior'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_experiment', {
+        action: 'run', hypothesis: 'Expect 150000', command: 'node bench.js',
+        patch: '--- a/bench.js\n+++ b/bench.js\n@@ -1 +1 @@\n-console.log(0)\n+console.log(150000)\n',
+      }, 'compare'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_experiment', { action: 'list' }, 'after'))
+      .mockImplementation(() => mockStopStream('The isolated candidate produced 150000.'));
+    await app.invoke('POST', '/api/chat', { body: { taskCwd: workspaceRoot, messages: [
+      { role: 'user', content: 'Run an experiment comparing two amounts with node bench.js' },
+    ] } });
+    const messages = llm.create.mock.calls[3][0].messages;
+    const result = id => JSON.parse(messages.find(m => m.tool_call_id === id).content);
+    expect(result('prior').items).toEqual([]);
+    expect(result('compare')).toMatchObject({ ok: true, experiment: { candidate: { stdout: '150000\n' } } });
+    expect(result('after').items[0].id).toBe(result('compare').experiment.id);
+    expect(fs.readFileSync(file, 'utf8')).toBe('console.log(0)\n');
+  });
+
+  it('lets a novel engineering task consult papers without replacing local implementation and verification', async () => {
+    vi.stubEnv('FAUNA_SMART_AGENT_V2', '1');
+    onTestFinished(() => vi.unstubAllEnvs());
+    llm.supportsTools = true;
+    const researchService = { search: vi.fn(async () => ({ status: 'unavailable', reason: 'rate limit', sources: [] })) };
+    registerChatRoute(app, { ...makeDeps(workspaceRoot), researchService });
+    const file = path.join(workspaceRoot, 'cache.js');
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_web_search', { query: 'cache eviction' }, 'papers'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_write_file', { path: file, content: 'export const capacity = 10;' }, 'write'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_shell_exec', { command: 'node --check cache.js', cwd: workspaceRoot }, 'validate'))
+      .mockImplementation(() => mockStopStream('The local prototype passes syntax validation. Literature was unavailable.'));
+    const res = await app.invoke('POST', '/api/chat', { body: { taskCwd: workspaceRoot, messages: [
+      { role: 'user', content: 'Implement a novel cache prototype using research papers.' },
+    ] } });
+    const first = llm.create.mock.calls[0][0];
+    expect(first.tools.map(t => t.function.name)).toEqual(expect.arrayContaining(['fauna_web_search', 'fauna_fetch_web', 'fauna_shell_exec', 'fauna_experiment']));
+    expect(first.messages.some(m => m.role === 'system' && m.content.includes('Exploratory tasks'))).toBe(true);
+    expect(researchService.search).toHaveBeenCalledWith(expect.objectContaining({ kind: 'papers' }));
+    expect(fs.readFileSync(file, 'utf8')).toContain('capacity');
+    expect(parseSse(res.chunks).some(event => event.type === 'task_result' && event.status === 'DONE')).toBe(true);
   });
 
   it('switches repeated unsupported diagnostic commands to scoped discovery and keeps the source hypothesis', async () => {

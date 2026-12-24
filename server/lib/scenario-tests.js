@@ -11,7 +11,7 @@ const adapters = [
   ['Node', 'package.json', /^(?:node --test|(?:\.\/node_modules\/\.bin\/)?(?:vitest run|jest)(?: --reporter=json| --json)?) ([\w./-]+\.[cm]?[jt]sx?)$/],
   ['Python', 'pyproject.toml', /^(?:pytest|python\d* -m (?:pytest|unittest)) ([\w./-]+\.py)(?:::\w+)*$/],
   ['Laravel', 'artisan', /^php artisan test ([\w./-]+\.php)(?: --filter[= ][a-zA-Z_]\w*)?$/],
-  ['PHPUnit', 'composer.json', /^(?:\.\/)?(?:vendor\/bin\/)?phpunit ([\w./-]+\.php)(?: --filter[= ]\w+)?$/],
+  ['PHPUnit', 'composer.json', /^(?:php )?(?:\.\/)?(?:vendor\/bin\/)?phpunit(?:\.phar)? ([\w./-]+\.php)(?: --filter[= ]\w+)?$/],
   ['Ruby', 'Gemfile', /^(?:ruby(?: -Itest)?|(?:bundle exec )?rspec) ([\w./-]+\.rb)(?::\d+)?$/],
   ['Dart/Flutter', 'pubspec.yaml', /^(?:dart|flutter) test ([\w./-]+\.dart)$/],
   ['Go', 'go.mod', /^go test(?: -json)? ([\w./-]+_test\.go)(?: -run \^?Test\w+\$?)?$/],
@@ -22,11 +22,26 @@ const adapters = [
     return fs.readdirSync(folder).filter(f => f.endsWith('_test.go')).map(f => path.join(dir, f));
   }],
   ['Rust', 'Cargo.toml', /^cargo test(?: --offline)? --test ([\w-]+)(?: \w+)?$/, name => [`tests/${name}.rs`]],
-  ['Maven', 'pom.xml', /^mvn test -Dtest=([\w.]+)(?:#\w+)?$/, javaFiles],
-  ['Gradle', 'build.gradle', /^(?:gradle|\.\/gradlew) test --tests ([\w.]+)$/, javaFiles],
-  ['.NET', '*.csproj', /^dotnet test --filter (?:FullyQualifiedName~)?([\w.]+Tests?)$/, name => [`${name.split('.').at(-1)}.cs`]],
-  ['Swift', 'Package.swift', /^swift test --filter (\w+Tests?)(?:\/\w+)?$/, name => [`Tests/${name}/${name}.swift`, `Tests/${name}.swift`]],
-  ['CTest', 'CMakeLists.txt', /^ctest -R \^?(\w+)\$?$/, name => ['cpp', 'cc', 'cxx', 'c'].map(ext => `tests/${name}.${ext}`)],
+  ['Maven', 'pom.xml', /^(?:mvn|\.\/mvnw) test -Dtest=((?:\w+\.)*\w+)(?:#\w+)?$/, javaFiles],
+  ['Gradle', 'build.gradle', /^(?:gradle|\.\/gradlew) test --tests ((?:\w+\.)*\w+Tests?)(?:\.\w+)?(?: --rerun-tasks)?$/, javaFiles],
+  ['.NET', '*.csproj', /^dotnet test --filter (?:FullyQualifiedName[~=])?((?:\w+\.)*\w+Tests?)(?:\.\w+)?$/, name => {
+    const file = `${name.split('.').at(-1)}.cs`;
+    return [file, `Tests/${file}`, name.replaceAll('.', '/') + '.cs'];
+  }],
+  ['Swift', 'Package.swift', /^swift test --filter (?:(\w+)\.)?(\w+Tests?)(?:\/\w+)?$/, (module, name, cwd) => {
+    if (module) return [`Tests/${module}/${name}.swift`];
+    const dir = path.join(cwd, 'Tests');
+    if (!fs.existsSync(dir) || !fs.lstatSync(dir).isDirectory()) return [];
+    const suites = fs.readdirSync(dir, { withFileTypes: true }).filter(entry => entry.isDirectory());
+    return [`Tests/${name}.swift`, ...suites.map(entry => `Tests/${entry.name}/${name}.swift`)];
+  }],
+  ['CTest', 'CMakeLists.txt', /^ctest(?: --test-dir ([\w./-]+))? -R \^?([\w-]+)\$?(?: --output-on-failure)?$/, (build, name, cwd) => {
+    if (build) {
+      const dir = path.resolve(cwd, build);
+      if (!pathWithinRoot(dir, cwd) || !fs.existsSync(dir) || !pathWithinRoot(fs.realpathSync(dir), cwd)) return [];
+    }
+    return ['cpp', 'cc', 'cxx', 'c'].flatMap(ext => [`tests/${name}.${ext}`, `tests/${name}_test.${ext}`]);
+  }],
 ];
 
 function javaFiles(name) {
@@ -38,7 +53,7 @@ function matchRunner(command) {
   if (typeof command !== 'string' || /[\r\n]/.test(command)) return null;
   for (const [name, , pattern, resolve] of adapters) {
     const match = command.trim().match(pattern);
-    if (match && !match[1].startsWith('-')) return { name, match, resolve };
+    if (match && !match[1]?.startsWith('-') && !match[2]?.startsWith('-')) return { name, match, resolve };
   }
   return null;
 }
@@ -53,7 +68,7 @@ export function testIdentity(root, cwd, command) {
   const base = fs.realpathSync(root);
   if (!pathWithinRoot(dir, base) || !fs.statSync(dir).isDirectory()) return null;
   const { match, resolve, name } = runner;
-  const inputs = resolve ? resolve(match[1], match[2], dir) : [match[1]];
+  const inputs = resolve ? [...new Set(resolve(match[1], match[2], dir))] : [match[1]];
   if (!inputs.length || inputs.length > 128) return null;
   const hash = crypto.createHash('sha256').update(JSON.stringify([dir, command]));
   let count = 0, bytes = 0;
@@ -69,7 +84,31 @@ export function testIdentity(root, cwd, command) {
     hash.update(JSON.stringify([real, stat.size])).update(fs.readFileSync(real));
     count++;
   }
-  return count ? { key: hash.digest('hex'), name } : null;
+  if (count > 1 && name !== 'Go') return null;
+  if (!count) return null;
+  const identity = { key: hash.digest('hex'), name };
+  if (name === 'Gradle') {
+    const report = path.join(dir, 'build/test-results/test', `TEST-${match[1]}.xml`);
+    return { ...identity, report, previousReport: reportStamp(report, dir), dir };
+  }
+  return identity;
+}
+
+function reportStamp(report, dir) {
+  if (!fs.existsSync(report) || !pathWithinRoot(fs.realpathSync(report), dir)) return null;
+  const stat = fs.statSync(report, { bigint: true });
+  if (!stat.isFile() || stat.size > 1_000_000n) return null;
+  return `${stat.ino}:${stat.mtimeNs}:${stat.size}`;
+}
+
+// Gradle normally prints only BUILD SUCCESSFUL. Require a fresh suite report,
+// not a stale result left behind by an up-to-date or cached build.
+export function freshGradleReport(initial, result) {
+  if (!initial?.report || !Number.isInteger(result?.exitCode) || result.timedOut || result.killed
+    || result.reused || /:test\s+(?:UP-TO-DATE|FROM-CACHE|NO-SOURCE|SKIPPED)/.test(result.stdout || '')) return null;
+  const stamp = reportStamp(initial.report, initial.dir);
+  if (!stamp || stamp === initial.previousReport) return null;
+  return fs.readFileSync(initial.report, 'utf8');
 }
 
 const binaries = {

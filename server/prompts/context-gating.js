@@ -97,6 +97,7 @@ const TOOL_CLUSTERS = {
     'fauna_tool_search', 'fauna_research_sources',
   ]),
   research: new Set(['fauna_web_search', 'fauna_fetch_web']),
+  experiment: new Set(['fauna_experiment']),
   // Code editing + shell. The most-used cluster. Triggered by almost any
   // engineering request.
   code: new Set([
@@ -244,8 +245,9 @@ export function computeToolFlags({ messages, systemPrompt, isDelegation, isCLI, 
   const sticky = stickyToolFlags(messages);
   const userText = lastUserText(messages).slice(0, 4000);
   const probe = requestProfile ? userText : (userText + ' ' + (systemPrompt || '')).slice(0, 4000);
-  if (requestProfile?.taskKind === 'research') flags.research = true;
+  if (requestProfile?.taskKind === 'research' || requestProfile?.literature) flags.research = true;
   if (requestProfile?.taskKind === 'engineering') flags.code = true;
+  if (requestProfile?.experiment || requestProfile?.literature || requestProfile?.localResearchOnly) flags.experiment = true;
   if (requestProfile?.taskKind === 'browser') flags.browser = true;
   for (const cluster of Object.keys(TOOL_CLUSTERS)) {
     if (cluster === 'core') continue;
@@ -253,6 +255,7 @@ export function computeToolFlags({ messages, systemPrompt, isDelegation, isCLI, 
     const kw = TOOL_KW[cluster];
     if (DIRECT_TOOL_INTENTS[cluster]?.test(userText) || kw?.test(probe)) flags[cluster] = true;
   }
+  if (requestProfile?.localResearchOnly) flags.research = false;
   if (VISUALIZER_KW.test(probe)) flags.widget = true;
   // Surface-specific overrides
   if (isCLI) { flags.browser = false; flags.widget = false; flags.video = false; flags.automation = false; }

@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import https from 'node:https';
 import { extractReadableContent } from '../server/lib/research/content-extractor.js';
 import { rankChunks } from '../server/lib/research/chunk-ranker.js';
 import { parseFeed } from '../server/lib/research/news-feed-provider.js';
@@ -7,6 +8,20 @@ import { createResearchService } from '../server/lib/research/research-service.j
 import { isPublicAddress, secureFetch } from '../server/lib/research/secure-fetcher.js';
 
 describe('research security and extraction', () => {
+  it('returns the validated address in both supported Node lookup shapes', async () => {
+    const pinned = { address: '8.8.8.8', family: 4 };
+    const request = vi.spyOn(https, 'request').mockImplementation((_url, options) => {
+      const callback = vi.fn();
+      options.lookup('example.org', { all: true }, callback);
+      expect(callback).toHaveBeenCalledWith(null, [pinned]);
+      options.lookup('example.org', {}, callback);
+      expect(callback).toHaveBeenLastCalledWith(null, pinned.address, pinned.family);
+      throw new Error('lookup checked');
+    });
+    try {
+      await expect(secureFetch('https://example.org', { lookup: async () => [pinned] })).rejects.toThrow('lookup checked');
+    } finally { request.mockRestore(); }
+  });
   it('rejects private and metadata-style addresses', () => {
     expect(isPublicAddress('127.0.0.1')).toBe(false);
     expect(isPublicAddress('10.2.3.4')).toBe(false);
@@ -33,6 +48,32 @@ describe('research security and extraction', () => {
 });
 
 describe('research service', () => {
+  it('bounds paper discovery, removes retractions and duplicates, and keeps source lookup scoped', async () => {
+    const work = { id: 'https://openalex.org/W123', display_name: 'Test selection',
+      locations: [{ landing_page_url: 'https://example.org/a' }, { landing_page_url: 'http://arxiv.org/abs/1234.5678' }] };
+    const fetcher = vi.fn(async () => ({ status: 200, body: JSON.stringify({ results: [
+      work, work, { ...work, id: 'https://openalex.org/W456', is_retracted: true },
+    ] }) }));
+    const service = createResearchService({ fetcher });
+    const query = { query: 'test selection', kind: 'papers', domains: ['arxiv.org'], limit: 200, scope: 'one' };
+    const result = await service.search(query);
+    expect(result.sources).toMatchObject([{ evidence: 'metadata', url: 'https://arxiv.org/abs/1234.5678' }]);
+    expect(new URL(fetcher.mock.calls[0][0]).searchParams.get('per_page')).toBe('10');
+    const ids = [result.sources[0].sourceId];
+    expect(service.getSources(ids, { scope: 'two' })).toEqual([]);
+    expect(service.getSources(ids, { scope: 'one' })).toEqual(result.sources);
+    await service.search(query);
+    await expect(service.search({ ...query, query: '/private/workspace/code' })).resolves.toMatchObject({ status: 'unavailable' });
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
+  it('reports paper rate limits and access failures without retrying or treating error pages as evidence', async () => {
+    const fetcher = vi.fn(async () => ({ status: 429, body: 'limited' }));
+    const service = createResearchService({ fetcher });
+    await expect(service.search({ query: 'compilers', kind: 'papers' })).resolves.toMatchObject({ status: 'unavailable', sources: [] });
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    await expect(service.fetchWeb({ urls: ['https://example.org/paper'] })).resolves.toMatchObject({ status: 'unavailable' });
+  });
   it('performs one bounded batch fetch and preserves source provenance', async () => {
     const fetcher = vi.fn(async url => ({
       finalUrl: url,

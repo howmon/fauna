@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { extractReadableContent } from './content-extractor.js';
 import { chunkText, rankChunks } from './chunk-ranker.js';
 import { createNewsFeedProvider } from './news-feed-provider.js';
+import { createPaperProvider } from './paper-provider.js';
 import { ResearchCache, researchCacheKey } from './research-cache.js';
 import { secureFetch } from './secure-fetcher.js';
 
@@ -13,7 +14,7 @@ function ttlFor(freshness) {
 }
 
 export function createResearchService({ fetcher = secureFetch, providers = null, cache = new ResearchCache() } = {}) {
-  const providerList = providers || [createNewsFeedProvider({ fetcher })];
+  const providerList = providers || [createNewsFeedProvider({ fetcher }), createPaperProvider(fetcher)];
   const sources = new Map();
 
   function sourceKey(sourceId, { principal = 'local', policyHash = 'default', scope = 'global' } = {}) {
@@ -22,11 +23,13 @@ export function createResearchService({ fetcher = secureFetch, providers = null,
 
   function storeSource(source, context) {
     sources.set(sourceKey(source.sourceId, context), source);
+    if (sources.size > 2000) sources.delete(sources.keys().next().value);
   }
 
   async function search({ query, freshness = 'recent', limit = 10, domains = null, kind = 'news', signal = null, principal = 'local', policyHash = 'default', scope = 'global' }) {
     if (!query?.trim()) throw new Error('Research query is required');
-    const provider = kind === 'news' ? providerList[0] : providerList.find(item => item.kind === kind);
+    const provider = providerList.find(item => (item.kind || 'news') === kind);
+    if (kind === 'papers') limit = Number.isFinite(limit) ? Math.min(10, Math.max(1, Math.floor(limit))) : 10;
     if (!provider) return { status: 'unavailable', reason: `No ${kind} search provider is configured`, sources: [] };
     const key = researchCacheKey({ type: 'search', provider: provider.id, query, freshness, limit, domains, principal, policyHash, scope });
     try {
@@ -38,13 +41,13 @@ export function createResearchService({ fetcher = secureFetch, providers = null,
           const duplicate = source.duplicateGroup || source.url;
           if (seen.has(duplicate)) continue;
           seen.add(duplicate);
-          storeSource(source, { principal, policyHash, scope });
           deduped.push(source);
           if (deduped.length >= limit) break;
         }
         cache.set(key, deduped, ttlFor(freshness));
         return deduped;
       }, { signal });
+      for (const source of result.value) storeSource(source, { principal, policyHash, scope });
       return { status: 'ok', sources: result.value, cache: result.cache, missReason: result.missReason || null };
     } catch (error) {
       if (signal?.aborted) throw error;
@@ -59,6 +62,7 @@ export function createResearchService({ fetcher = secureFetch, providers = null,
       const key = researchCacheKey({ type: 'fetch-raw', url, freshness, principal, policyHash, scope });
       const outcome = await cache.coalesce(key, async operationSignal => {
         const response = await fetcher(url, { signal: operationSignal, maxBytes: 1_500_000 });
+        if (response.status >= 400) throw new Error(`Source returned HTTP ${response.status}`);
         const extracted = extractReadableContent(response.body, { contentType: response.headers['content-type'] || '', url: response.finalUrl });
         const value = { url: response.finalUrl, title: extracted.title, text: extracted.text, fetchedAt: new Date().toISOString() };
         cache.set(key, value, ttlFor(freshness));
