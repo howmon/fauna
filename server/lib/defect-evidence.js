@@ -117,7 +117,7 @@ export function createDefectEvidence({ intent, root, previous, sharedTab = false
     if (investigation && !changed && claimsRepair) {
       return 'Report the diagnostic result only. An isolated case does not establish a repair or verify the original record.';
     }
-    if (investigation && !baseline && /\b(?:I|we|test|fixture|check|scenario)\s+(?:successfully\s+)?(?:reproduced|recreated)\b/i.test(text)) {
+    if (investigation && !baseline && !options.recordVerified && /\b(?:I|we|test|fixture|check|scenario)\s+(?:successfully\s+)?(?:reproduced|recreated)\b/i.test(text)) {
       return 'No failing assertion was observed. Report the actual test outcome and any source hypothesis without claiming reproduction.';
     }
     if (investigation && !baseline && /\b(?:the (?:first |initial )?divergence (?:occurs|is|happens)|the (?:backend|server|controller) therefore (?:receives|stores|saves))\b/i.test(text)) {

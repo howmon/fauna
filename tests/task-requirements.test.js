@@ -3,6 +3,16 @@ import { buildTaskRequirements, isImplementationIntent } from '../server/lib/tas
 import { profileRequest } from '../server/lib/request-profiler.js';
 
 describe('task requirements', () => {
+  it('distinguishes an explicit record request from reproducing a symptom or discussing the steps', () => {
+    const user = content => ({ role: 'user', content });
+    const report = 'Created an invoice of 150k but it shows 0 in the amount http://localhost:4000/invoice. Deleted the invoice, recreate it and verify the errors';
+    expect(profileRequest({ messages: [user(report)] })).toMatchObject({ prepareForm: true, mode: 'mixed' });
+    expect(buildTaskRequirements([user(report), user('recreate the invoice')]).investigation?.prepareForm).toBe(true);
+    for (const messages of [[user(report), user('recreate similar invoice')], [user(report + ' in isolation, no live submission')],
+      [user(report.replace('recreate it', 'explain how to recreate it'))], [user(report), user('recreate the payment')]]) {
+      expect(buildTaskRequirements(messages).investigation?.prepareForm).not.toBe(true);
+    }
+  });
   it('keeps a similar-case request tied to the last matching display investigation without inheriting write permission', () => {
     const user = content => ({ role: 'user', content });
     const report = user('created an invoice of 150k but it shows 0 in the amount http://localhost:4000/invoice for plot 18. Can you check why the amount is not displaying correctly');

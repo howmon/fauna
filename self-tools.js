@@ -4418,7 +4418,7 @@ export async function executeSelfTool(toolName, args, context = {}) {
       if (typeof context.callClientTool !== 'function') {
         return JSON.stringify({ ok: false, error: 'fauna_browser is not available in this context (no renderer attached).' });
       }
-      const { __faunaIntentAuthorization: _untrustedAuthorization, ...trustedBrowserArgs } = args;
+      const { __faunaIntentAuthorization: _untrustedAuthorization, __faunaDraft: _untrustedDraft, ...trustedBrowserArgs } = args;
       const browserArgs = context.requestProfile?.taskKind === 'research'
         && context.requestProfile?.mode === 'read_only'
         && ['evaluate', 'eval'].includes(args.action)

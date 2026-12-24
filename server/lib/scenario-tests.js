@@ -52,8 +52,11 @@ function javaFiles(name) {
 function matchRunner(command) {
   if (typeof command !== 'string' || /[\r\n]/.test(command)) return null;
   if (/--filter[= ].*--filter[= ]/.test(command)) return null;
+  // Only quoted method alternatives are one shell argument. Keep the original
+  // command intact for execution and the content-bound replay identity.
+  const shape = command.trim().replace(/(--filter[= ])(['"])(?:\w+(?:\|\w+)*|\w+\(\w+(?:\|\w+)+\))\2(?= |$)/, '$1method');
   for (const [name, , pattern, resolve] of adapters) {
-    const match = command.trim().match(pattern);
+    const match = (name === 'PHPUnit' || name === 'Laravel' ? shape : command.trim()).match(pattern);
     if (match && !match[1]?.startsWith('-') && !match[2]?.startsWith('-')) return { name, match, resolve };
   }
   return null;

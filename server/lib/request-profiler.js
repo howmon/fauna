@@ -57,7 +57,7 @@ export function profileRequest({ messages = [], previousTask = null, noTools = f
   const experiment = !noTools && !investigation && !displayDefect && !httpReport &&
     /\b(?:experiments?|benchmark(?:s|ing)?)\b/i.test(text);
   const runExperiment = experiment && /^(?:please\s+)?(?:run|perform|conduct|benchmark)\b/i.test(text);
-  const turnIntent = investigation ? 'answer' : displayDefect || runExperiment ? 'execute' : httpReport ? 'answer' : classifyTurnIntent(text, previousTask);
+  const turnIntent = investigation ? (investigation.prepareForm ? 'execute' : 'answer') : displayDefect || runExperiment ? 'execute' : httpReport ? 'answer' : classifyTurnIntent(text, previousTask);
   const localOnly = /\b(?:offline|local only|no (?:web|internet|external|research)|without (?:the )?(?:web|internet|external)|do not search|don't search)\b/i.test(text);
   const literature = !noTools && !displayDefect && !httpReport && !investigation && LITERATURE_RE.test(text) && !localOnly;
   const taskKind = displayDefect || httpReport || investigation || runExperiment ? 'engineering'
@@ -74,7 +74,7 @@ export function profileRequest({ messages = [], previousTask = null, noTools = f
         : EXTERNAL_WRITE_RE.test(text) ? 'external_system'
           : taskKind === 'engineering' ? 'code'
             : 'none';
-  const mode = mutating ? (taskKind === 'research' ? 'mixed' : 'mutating') : 'read_only';
+  const mode = investigation?.prepareForm ? 'mixed' : mutating ? (taskKind === 'research' ? 'mixed' : 'mutating') : 'read_only';
   const budgetProfile = taskKind === 'research' ? 'research'
     : taskKind === 'engineering' ? 'engineering'
       : turnIntent === 'continue' ? 'autonomous'
@@ -83,6 +83,7 @@ export function profileRequest({ messages = [], previousTask = null, noTools = f
 
   return Object.freeze({
     turnIntent,
+    ...(investigation?.prepareForm ? { prepareForm: true } : {}),
     ...(experiment ? { experiment: true } : {}),
     ...(literature ? { literature: true } : {}),
     ...(localOnly && LITERATURE_RE.test(text) ? { localResearchOnly: true } : {}),

@@ -48,6 +48,8 @@ describe('focused test evidence', () => {
     ['vendor/bin/phpunit tests/AmountTest.php', 'tests/AmountTest.php'],
     ['php vendor/bin/phpunit tests/AmountTest.php --filter testTotal', 'tests/AmountTest.php'],
     ['php vendor/bin/phpunit --filter testTotal tests/AmountTest.php', 'tests/AmountTest.php'],
+    ["php vendor/bin/phpunit tests/AmountTest.php --filter='test_regular|test_manual'", 'tests/AmountTest.php'],
+    ["php vendor/bin/phpunit tests/AmountTest.php --filter='test_(regular|manual)'", 'tests/AmountTest.php'],
     ['php artisan test --filter=testTotal tests/AmountTest.php', 'tests/AmountTest.php'],
   ])('binds %s to unchanged scoped inputs', (command, file) => {
     const root = workspace();

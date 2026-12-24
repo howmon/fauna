@@ -53,6 +53,17 @@ async function invoiceFixture() {
     }
     if (req.method === 'POST' && url.pathname === '/invoice') {
       counters.submissions++;
+      if (url.searchParams.has('fixed')) {
+        let body = '';
+        req.on('data', chunk => { body += chunk; });
+        req.on('end', () => {
+          const fields = new URLSearchParams(body);
+          const ok = fields.get('amount') === '150000' && fields.get('unit') === '18';
+          res.writeHead(ok ? 201 : 422);
+          res.end(ok ? '150,000.00' : 'Invalid amount or unit');
+        });
+        return;
+      }
       res.writeHead(url.searchParams.has('missing') ? 404 : 422);
       return res.end('Invalid service charge');
     }
@@ -62,8 +73,8 @@ async function invoiceFixture() {
     }
     invoiceHits++;
     res.writeHead(200, { 'Content-Type': 'text/html', 'Cache-Control': 'no-store' });
-    res.end(`<form method="post" action="/invoice${url.searchParams.has('missing') ? '?missing' : ''}">
-      <button>Submit</button></form><output id="status"></output>
+    res.end(`<form method="post" action="/invoice${url.searchParams.has('missing') ? '?missing' : url.searchParams.has('fixed') ? '?fixed' : ''}">
+      <input type="number" id="amount" name="amount"><button>Submit</button></form><output id="status"></output>
       <table><tr id="invoice18">${url.searchParams.has('fixed') ? '<td>150000</td>' : fs.readFileSync(template, 'utf8')}</tr>
       <tr id="invoice19"><td>150000</td></tr></table>
       <script>
@@ -71,17 +82,24 @@ async function invoiceFixture() {
         setTimeout(() => {
           const unit = document.createElement('select');
           unit.id = 'unit';
+          unit.name = 'unit';
           unit.add(new Option('Select unit', ''));
           unit.add(new Option('Unit 18', '18'));
           unit.onchange = async () => {
             const r = await fetch('/charges' + location.search);
+            if (!r.ok) document.querySelector('#amount').value = '0';
             document.querySelector('#status').textContent = r.ok ? await r.text() : 'Unable to load service charge';
           };
           form.prepend(unit);
         }, 120);
         form.onsubmit = async event => {
           event.preventDefault();
-          const r = await fetch(form.action, {method: 'POST'});
+          const r = await fetch(form.action, {method: 'POST', body: new URLSearchParams(new FormData(form))});
+          if (r.status === 201) {
+            const row = document.querySelector('table').insertRow();
+            row.id = 'created18';
+            row.insertCell().textContent = await r.text();
+          }
           document.querySelector('#status').textContent = String(r.status);
         };
       </script>`);
@@ -146,12 +164,19 @@ it.runIf(process.platform === 'darwin')('keeps invoice diagnostics on the origin
       executeBrowserAction({ action: 'extract', selector }, id), [owner, selector]);
     expect((await read('a', '#invoice18 td')).text).toBe('0');
     expect((await read('b', '#invoice18 td')).text).toBe('150000');
+    const draft = (action, selector, value) => page.evaluate(args => executeBrowserAction(args, 'a'), {
+      action, selector, value, target: 'internal', __faunaDraft: { origin: projects[0].origin, id: 'recreate' },
+    });
+    expect(await draft('type', '#amount', '150000')).toMatchObject({ edited: true, retained: true });
     for (const owner of ['a', 'b']) {
       const selected = await page.evaluate(id => executeBrowserAction({ action: 'select', selector: '#unit', value: '18' }, id), owner);
       expect(selected.ok).toBe(true);
       await expect.poll(async () => (await read(owner, '#status')).text).toBe(owner === 'a' ? 'Unable to load service charge' : '150000');
     }
     expect(projects.map(p => p.counters)).toEqual([{ lookups: 1, submissions: 0 }, { lookups: 1, submissions: 0 }]);
+    expect((await read('a', '#amount')).elements[0].value).toBe('0');
+    expect(await draft('submit', 'button')).toMatchObject({ ok: false, submitted: false });
+    expect(await draft('type', '#amount', '150000')).toMatchObject({ retained: true });
     const trace = await nativeRead({ action: 'trace-read' });
     expect(trace.data.events).toContainEqual(expect.objectContaining({ method: 'GET', route: '/charges', status: 404 }));
     const har = await nativeRead({ action: 'trace-har' });
@@ -160,8 +185,10 @@ it.runIf(process.platform === 'darwin')('keeps invoice diagnostics on the origin
       response: expect.objectContaining({ status: 404 }),
     }));
     expect(passedBrowserVerification(har)).toBe(false);
+    expect(await draft('submit', 'button')).toMatchObject({ ok: true, submitted: true });
+    expect(await draft('submit', 'button')).toMatchObject({ ok: false });
     for (const [index, status] of [[0, '422'], [1, '404']]) {
-      await page.evaluate(async id => {
+      if (index) await page.evaluate(async id => {
         _setConvActiveTabId(id, 'a');
         await executeBrowserAction({ action: 'click', selector: 'button' }, 'a');
       }, ids[index]);
@@ -268,6 +295,14 @@ it.runIf(process.platform === 'darwin')('keeps invoice diagnostics on the origin
     expect(stale).toMatchObject({ ok: false, code: 'target_changed' });
     expect(JSON.stringify(stale)).not.toContain('Wrong page');
     expect(projects.map(p => p.counters.submissions)).toEqual([2, 0]);
+    const create = (action, selector, value) => page.evaluate(args => executeBrowserAction(args, 'b'), {
+      action, selector, value, target: 'internal', __faunaDraft: { origin: projects[1].origin, id: 'corrected' },
+    });
+    expect(await create('select', '#unit', '18')).toMatchObject({ edited: true });
+    expect(await create('type', '#amount', '150000')).toMatchObject({ retained: true });
+    expect(await create('submit', 'button')).toMatchObject({ submitted: true });
+    expect((await read('b', '#created18 td')).text).toBe('150,000.00');
+    expect(projects.map(p => p.counters.submissions)).toEqual([2, 1]);
   } finally {
     await app?.close();
     for (const { server, root } of projects) {

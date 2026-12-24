@@ -289,7 +289,10 @@ export class ToolGuardContext {
       this._browserActionTimestamps.push(now);
       // Prune timestamps older than 2s
       this._browserActionTimestamps = this._browserActionTimestamps.filter(t => now - t < 2000);
-      if (this._browserActionTimestamps.length > 3) {
+      if (this._browserActionTimestamps.length > 3 && browserAction === 'snapshot') {
+        // A snapshot already satisfies the observation the rate guard requests.
+        this.resetBrowserRate();
+      } else if (this._browserActionTimestamps.length > 3) {
         // Inject a snapshot so the model observes what happened
         return {
           action: 'inject_snapshot',

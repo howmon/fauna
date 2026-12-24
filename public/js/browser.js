@@ -1441,6 +1441,13 @@ async function executeBrowserAction(action, convId) {
     if (!resolved.selector) return resolved;
     action.selector = resolved.selector;
   }
+  if (action.__faunaDraft) {
+    if (!wv || !action.selector) throw new Error('Inspect the current form and specify one field or button.');
+    const script = '(' + _editBrowserDraft.toString() + ')(' + JSON.stringify(action) + ')';
+    // A submit can destroy the document. Never retry it on a navigation error.
+    if (action.action === 'submit') return wvExec(wv, script, 0);
+    return _readOwnedBrowserTarget(wv, convId, () => wvExec(wv, script, 0));
+  }
   if (wv && (action.action === 'snapshot' || (action.action === 'extract' && action.selector))) {
     return _readOwnedBrowserTarget(wv, convId, () => _inspectBrowserDom(wv, action));
   }
@@ -1889,6 +1896,60 @@ function _isLoginRedirect(requested, landed) {
 }
 
 // Runs in the guest document. References expire on navigation, replacement or a new snapshot.
+function _editBrowserDraft(action) {
+  const { id, origin } = action.__faunaDraft;
+  const reject = error => ({ ok: false, submitted: false, error });
+  if (location.origin !== origin) return reject('The current page is not the requested application.');
+  const nodes = document.querySelectorAll(action.selector);
+  const el = nodes[0];
+  if (nodes.length !== 1 || !el.getClientRects().length || getComputedStyle(el).visibility === 'hidden'
+    || el.matches(':disabled,[aria-disabled=true]') || el.readOnly) return reject('Inspect the form for one visible, enabled control.');
+  if (action.ref && document[Symbol.for('fauna.domSnapshot')]?.get(action.ref)?.node !== el)
+    return reject('The field changed. Take a fresh snapshot.');
+  if (action.action === 'click') {
+    const link = el.matches('a[href]') && el.origin === origin && /\/(?:create|new)\/?$/.test(el.pathname);
+    const modal = el.matches('[data-toggle=modal],[data-bs-toggle=modal],[data-ajax-popup=true],[aria-haspopup=dialog]')
+      && /create|new|add/i.test(el.innerText || el.title || el.getAttribute('aria-label') || el.dataset.title || '');
+    if ((!link && !modal) || el.type === 'submit') return reject('Use a creation link or dialog opener. For the filled form use submit, not click.');
+    el.click();
+    return { ok: true, opened: true };
+  }
+  const form = el.form;
+  if (!form || new URL(form.action).origin !== origin) return reject('Expected a field in the same application form.');
+  const key = Symbol.for('fauna.formDraft');
+  if (form[key]?.id !== id) form[key] = { id, values: new Map(), submitted: false };
+  const draft = form[key];
+  if (draft.submitted) return { ok: false, error: 'Already dispatched. Inspect the resulting page.' };
+  if (action.action === 'submit') {
+    if (el.type !== 'submit' || !draft.values.size || (el.hasAttribute('formaction') && new URL(el.formAction).origin !== origin))
+      return reject('Use the submit button belonging to the edited form.');
+    for (const [field, value] of draft.values) {
+      if (!field.isConnected || field.form !== form || field.disabled || field.value !== value)
+        return reject('A field changed before submission: ' + (field.name || field.id || field.tagName) + '. Inspect it and restore the requested value.');
+    }
+    if (!form.checkValidity()) return reject('Required fields are missing or invalid. Inspect :invalid controls.');
+    draft.submitted = true;
+    el.click();
+    return { ok: true, submitted: true, note: 'Dispatched once. Inspect the resulting record or validation errors.' };
+  }
+  let value = action.value ?? action.text ?? action.values?.[0];
+  if (typeof value !== 'string') return reject('Specify the exact field value.');
+  if (action.action === 'select' && el.tagName === 'SELECT' && !el.multiple) {
+    const options = Array.from(el.options).filter(o => !o.matches(':disabled') && (o.value === value || o.text.trim() === value));
+    if (options.length !== 1) return reject('No unique matching option. Inspect available choices; do not substitute another.');
+    value = options[0].value;
+  } else if (action.action !== 'type' || !el.matches('textarea,input') ||
+    !['text','number','date','datetime-local','textarea','tel','email','search'].includes(el.type) ||
+    el.matches('[autocomplete*=password],[autocomplete^=cc-],[autocomplete=one-time-code]')) {
+    return reject('Expected an editable, non-sensitive form field.');
+  }
+  draft.values.set(el, value);
+  el.value = value;
+  el.dispatchEvent(new Event('input', { bubbles: true }));
+  el.dispatchEvent(new Event('change', { bubbles: true }));
+  return { ok: true, edited: true, retained: el.value === value };
+}
+
 function _readBrowserDom(selector, ref) {
   const key = Symbol.for('fauna.domSnapshot');
   if (ref) {
@@ -1934,6 +1995,8 @@ function _readBrowserDom(selector, ref) {
       visible, disabled: el.matches(':disabled,[aria-disabled=true]'), readOnly: el.readOnly || undefined,
       width: Math.round(rect.width), height: Math.round(rect.height),
     };
+    if (el.matches('a[href]') && el.origin === location.origin && /\/(?:new|create)\/?$/.test(el.pathname)) item.creationPath = el.pathname;
+    if (el.matches('button,input')) item.type = el.type;
     if (el.tagName === 'SELECT') {
       item.optionCount = el.options.length;
       item.options = Array.from(el.options).slice(0, 20).map(o => ({

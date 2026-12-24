@@ -55,7 +55,10 @@ function displayInvestigation(latest, previous) {
   if (!target || !displayMismatch(report.split(diagnosticQuestion)[0])) return null;
   const page = new URL(target).pathname.split('/').filter(Boolean).at(-1);
   if (followUp && (!page || page.toLowerCase() !== followUp[1].toLowerCase())) return null;
-  return { target, recreate: inline || !!followUp };
+  const prepareForm = (/(?:^|[.,;!?]\s*|\band\s+)(?:please\s+)?recreate it\b/i.test(latest)
+    || /^(?:please )?recreate the [\w-]+[.! ]*$/i.test(latest))
+    && !/\b(?:similar|simulate|isolated?|fixture|test only|no (?:live|browser|submission)|do not|don['’]t|without submitting|ask before|read.only|offline|draft only|dry run)\b/i.test(`${report} ${latest}`);
+  return { target, recreate: inline || !!followUp, ...(prepareForm ? { prepareForm: true } : {}) };
 }
 
 export function contextualDisplayInvestigation(messages, stored) {

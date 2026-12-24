@@ -1750,6 +1750,46 @@ describe('POST /api/chat lifecycle hooks', () => {
     expect(events.some(e => e.type === 'client_tool_pending' || e.status === 'BLOCKED' || e.checkStatus === 'browser')).toBe(false);
   });
 
+  it('recovers a premature browser refusal, fills and dispatches once without a redundant approval, then inspects the outcome', async () => {
+    vi.stubEnv('FAUNA_SMART_AGENT_V2', '1');
+    onTestFinished(() => vi.unstubAllEnvs());
+    llm.supportsTools = true;
+    const url = 'http://localhost:4000/invoice';
+    const browser = (args, id) => mockToolCallStream('fauna_browser', args, id);
+    const cell = { action: 'assert', selector: '#row18 .amount', property: 'text', expected: '150,000' };
+    llm.create.mockResolvedValueOnce(mockStopStream('Browser automation was disallowed.'))
+      .mockResolvedValueOnce(browser({ action: 'snapshot' }, 'before'))
+      .mockResolvedValueOnce(browser({ action: 'type', selector: '#amount', text: '150000' }, 'amount'))
+      .mockResolvedValueOnce(browser({ action: 'submit', selector: '#save' }, 'submit'))
+      .mockResolvedValueOnce(mockStopStream('I submitted the invoice.'))
+      .mockResolvedValueOnce(browser({ action: 'snapshot', selector: '#row18' }, 'inspect'))
+      .mockResolvedValueOnce(browser({ action: 'submit', selector: '#save' }, 'duplicate'))
+      .mockResolvedValueOnce(browser({ action: 'verify', mode: 'display', url, steps: [cell] }, 'verify'))
+      .mockImplementation(() => mockStopStream('I recreated the invoice. Row 18 shows 150,000.'));
+    const calls = [];
+    const res = await app.invoke('POST', '/api/chat', {
+      body: { taskCwd: workspaceRoot, messages: [
+        { role: 'user', content: `Created an invoice of 150k but it shows 0 in the amount ${url}. Deleted the invoice, recreate it and verify the errors` },
+        { role: 'user', content: 'recreate the invoice' },
+      ] },
+      onEvent(event) {
+        if (event.type !== 'client_tool_pending') return;
+        calls.push(event.args);
+        const result = event.args.action === 'verify' ? {
+          ...browserEvidence, url, startUrl: url, mode: 'display', tabId: 'invoice', ok: true,
+          steps: [{ action: 'assert', ok: true }], checks: [{ ...cell, actual: cell.expected, matched: 1, visible: true, ok: true }],
+        } : event.args.action === 'type' ? { ok: true, edited: true }
+          : event.args.action === 'submit' ? { ok: true, submitted: true } : { ok: true, matched: 1, text: '150,000' };
+        void app.invoke('POST', '/api/client-tool-result', { body: { callId: event.callId, result } });
+      },
+    });
+    expect(calls.map(c => c.action)).toEqual(['snapshot', 'type', 'submit', 'snapshot', 'verify']);
+    expect(parseSse(res.chunks).filter(e => e.type === 'content').map(e => e.content)).toEqual(['I recreated the invoice. Row 18 shows 150,000.']);
+    expect(calls[1].__faunaDraft).toEqual(calls[2].__faunaDraft);
+    expect(calls[2].__faunaDraft.origin).toBe('http://localhost:4000');
+    expect(parseSse(res.chunks).some(e => ['tool_permission_request', 'requires_user_action'].includes(e.type))).toBe(false);
+  });
+
   it('replaces rejected PHP probes with scoped setup facts and a runnable test, not a completed reproduction', async () => {
     llm.supportsTools = true;
     const test = 'tests/Feature/InvoiceServiceChargeTest.php';
