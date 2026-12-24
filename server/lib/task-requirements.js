@@ -36,23 +36,25 @@ export function isLocalDisplayDefect(text) {
 }
 
 const diagnosticQuestion = /\b(?:can|could|would) you (?:check|investigate|explain|find out) (?:why|how)\b/i;
+const inlineRecreation = /\b(?:recreate|reproduce|simulate)\s+(?:it|this|that|the (?:issue|error|scenario|failure))\b/i;
 const similarScenario = /^(?:please )?(?:recreate|reproduce|simulate) (?:a |an |the )?(?:similar |equivalent |same )?([\w-]+)(?: (?:amount )?(?:issue|failure|scenario))?[.! ]*$/i;
 
 function displayInvestigation(latest, previous) {
   const followUp = latest.match(similarScenario);
   const report = followUp ? previous : latest;
-  if (!report || (!followUp && !diagnosticQuestion.test(report))
+  const inline = inlineRecreation.test(latest);
+  if (!report || (!followUp && !inline && !diagnosticQuestion.test(report))
     || /\b(?:fix|patch|repair|implement|deploy|submit|delete|send|edit|assign)\b/i.test(report)) return null;
   const target = localPage(report);
   if (!target || !displayMismatch(report.split(diagnosticQuestion)[0])) return null;
   const page = new URL(target).pathname.split('/').filter(Boolean).at(-1);
   if (followUp && (!page || page.toLowerCase() !== followUp[1].toLowerCase())) return null;
-  return { target, recreate: !!followUp };
+  return { target, recreate: inline || !!followUp };
 }
 
 export function contextualDisplayInvestigation(messages, stored) {
   const latest = textOf(messages?.findLast(message => message?.role === 'user'));
-  if (!diagnosticQuestion.test(latest) && !similarScenario.test(latest)) return null;
+  if (!diagnosticQuestion.test(latest) && !similarScenario.test(latest) && !inlineRecreation.test(latest)) return null;
   return buildTaskRequirements(messages, stored).investigation;
 }
 
@@ -177,7 +179,6 @@ export function buildTaskRequirements(messages = [], stored = null, pendingTask 
   }
   const retained = [...requests.values()];
   const latest = messages.slice().reverse().map(textOf).find(Boolean) || '';
-  const investigation = displayInvestigation(latest, retained.at(-2));
   const approval = approvalKind(latest);
   let retry = false;
   let historyOnly = false;
@@ -193,13 +194,16 @@ export function buildTaskRequirements(messages = [], stored = null, pendingTask 
       retry = historyOnly = true;
     }
   }
+  const currentReport = retry && !historyOnly ? retained.at(-1) : latest;
+  const investigation = currentReport && displayInvestigation(currentReport, retained.at(-2));
+  const scenarioFollowUp = investigation && similarScenario.test(currentReport);
   let taskStart = 0;
   for (let index = 0; index < retained.length; index++) {
     const request = retained[index];
     if (!TASK_REFINEMENT.test(request) && (isImplementationIntent(request) || READ_ONLY_FOLLOWUP.test(request)
       || displayMismatch(request) || (localPage(request) && /\b404\b/.test(request)))) taskStart = index;
   }
-  const activeRequests = retained.slice(investigation ? (investigation.recreate ? -2 : -1) : taskStart);
+  const activeRequests = retained.slice(investigation ? (scenarioFollowUp ? -2 : -1) : taskStart);
   const activeBounded = activeRequests.length <= MAX_REQUESTS ? activeRequests
     : [activeRequests[0], ...activeRequests.slice(-(MAX_REQUESTS - 1))];
   const target = (retry && pendingTask?.displayTarget) || displayTarget(activeBounded[0] || '', retained.slice(0, taskStart));
@@ -208,7 +212,7 @@ export function buildTaskRequirements(messages = [], stored = null, pendingTask 
   const continuation = !!approval || retry || !latest || CONTINUATION.test(latest);
   const pageClarification = PAGE_CLARIFICATION.test(latest) && activeBounded.length === 2
     && READ_ONLY_FOLLOWUP.test(activeBounded[0]) && /\b404\b/.test(activeBounded[0]);
-  const refinement = TASK_REFINEMENT.test(latest) || pageClarification || !!investigation?.recreate;
+  const refinement = TASK_REFINEMENT.test(latest) || pageClarification || !!scenarioFollowUp;
   const current = (approval || resumeSignIn) && pendingTask?.intent ? pendingTask.intent
     : continuation || refinement ? activeBounded.join('\n') : latest;
   const intent = target && !/https?:\/\//i.test(current) && displayMismatch(current) ? `${current}\n${target}` : current;

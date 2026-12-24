@@ -3374,7 +3374,7 @@ export function registerChatRoute(app, {
         allMessages.push({ role: 'system', content: scenarioGuidance });
       }
       if (investigation) allMessages.push({ role: 'system', content:
-        `Investigate ${investigation.target}. The goal is to ${investigation.recreate ? 'recreate a comparable case in isolation' : 'explain the mismatch'}, not to edit production files or create live records. Use fresh observations, not a prior assistant conclusion. Only run an existing focused test after checking isolation. If it cannot run, identify the precise missing prerequisite and still report the source findings as hypotheses.` });
+        `Investigate ${investigation.target}. The goal is to ${investigation.recreate ? 'recreate a comparable case in isolation' : 'explain the mismatch'}, not to edit production files or create live records. Use fresh observations, not a prior assistant conclusion. Plan diagnostic steps only, not implementation workItems or live repair checks. Inspect the existing test and its isolation before running it. For Laravel use php artisan test tests/Feature/ExampleTest.php --filter=method_name. If it cannot run, identify the precise missing prerequisite and still trace the reported inputs through the inspected source as a hypothesis.` });
       if (displayDefect && taskRequirements.state.displayTarget) allMessages.push({ role: 'system', content:
         `Reported page: ${taskRequirements.state.displayTarget}. Reproduce the current field mismatch on this page. Prior values and unrelated route or asset checks are not proof. Do not create or submit records without authorization.` });
       const defect = createDefectEvidence({ intent: taskRequirements.intent, root: verificationProjectRoot, displayDefect, investigation: !!investigation,
@@ -4385,8 +4385,10 @@ export function registerChatRoute(app, {
             const stepId = activeStepId();
             const executedTests = toolName === 'fauna_test_results' && !args.output;
             const runsCommand = toolName === 'fauna_shell_exec' || executedTests;
-            const validationCommand = runsCommand && _isValidationShellCommand(args.command);
-            let reproducedInTest = false;
+            const rejectedScenarioCommand = investigation && runsCommand
+              && (!scenario || !shellEnabled || !isScopedScenarioTest(verificationProjectRoot, args.cwd, args.command));
+            const validationCommand = runsCommand && !rejectedScenarioCommand && _isValidationShellCommand(args.command);
+            const diagnosticTest = investigation && validationCommand && !codeMutationUsed && !resumedWork?.changed;
             let correctedCommand;
             let coverageFiles = null;
             await chatWake.whenAwake(upstreamAbort.signal);
@@ -4446,11 +4448,13 @@ export function registerChatRoute(app, {
               let preflight = null;
               if (toolName === 'fauna_ask_user_decision') {
                 preflight = defect.handoff([args.title, args.prompt].join(' '), diagnosticOptions(params.tools));
+              } else if (investigation && toolName === 'fauna_plan' && args.workItems?.length && !taskCoverage?.hasItems()) {
+                preflight = 'Use diagnostic plan steps without implementation workItems. Record the observed mismatch, not a verified repair.';
               } else if (taskRequirements.state.historyOnly && !PARALLEL_SAFE_TOOLS.has(toolName)
                 && toolName !== 'fauna_tool_search' && !(toolName === 'fauna_browser'
                   && ['console-logs', 'extract', 'screenshot', 'list-tabs'].includes(args.action))) {
                 preflight = 'Historical context only: inspect the reported problem with read-only tools. A new action requires explicit authorization.';
-              } else if (investigation && runsCommand && (!scenario || !shellEnabled || !isScopedScenarioTest(verificationProjectRoot, args.cwd, args.command))) {
+              } else if (rejectedScenarioCommand) {
                 preflight = 'For this diagnosis, inspect project files with read tools. Run only a single existing isolated project test file with a direct test runner.';
               } else if (investigation && (FILE_MUTATION_TOOLS.has(toolName) || (toolName === 'fauna_browser'
                 && !isBrowserRead(args.action) && !['snapshot','extract','network','console-logs','list-tabs','screenshot','navigate'].includes(args.action)))) {
@@ -4887,7 +4891,12 @@ export function registerChatRoute(app, {
                 }
                 if (scenario && validationCommand && !postHooks.blocked && Number.isInteger(observed?.exitCode)
                   && isScopedScenarioTest(verificationProjectRoot, args.cwd, args.command)) scenarioCheckAttempted = true;
-                reproducedInTest = defect.observe(executedTests ? 'fauna_shell_exec' : toolName, args, observed, toolFailed);
+                const reproducedInTest = defect.observe(executedTests ? 'fauna_shell_exec' : toolName, args, observed, toolFailed);
+                if (diagnosticTest && toolFailed) {
+                  toolContent += reproducedInTest
+                    ? '\n[Host] Isolated assertion failed. Compare the values against the report; this is not live verification.'
+                    : '\n[Host] The command failed without a matching assertion. Inspect the runner error or truncated output. Do not claim reproduction or a passing check.';
+                }
                 if (requiresImplementation && !codeMutationUsed && inspectionTools.has(toolName)
                   && (!toolFailed || (toolName === 'fauna_shell_exec' && _isValidationShellCommand(args.command)
                     && Number.isInteger(observed.exitCode)))) {
@@ -4967,7 +4976,7 @@ export function registerChatRoute(app, {
               allMessages.push({ role: 'tool', tool_call_id: tc.id, content: `Error: ${e.message}` });
               figma.log('✗ ' + toolName + ': ' + e.message, 'err');
             } finally {
-              if (validationCommand && !reproducedInTest) {
+              if (validationCommand && !diagnosticTest) {
                 const key = validationKey(args.command, args.cwd || verificationProjectRoot);
                 trackPlanCheck(key, 'shell', tc.id, !toolFailed);
                 if (toolFailed) {

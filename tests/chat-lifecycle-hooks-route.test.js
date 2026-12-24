@@ -1659,6 +1659,41 @@ describe('POST /api/chat lifecycle hooks', () => {
     expect(events.some(e => e.type === 'client_tool_pending' || e.status === 'BLOCKED' || e.checkStatus === 'browser')).toBe(false);
   });
 
+  it.each([true, false])('recovers inline recreation of a deleted invoice without a repair checklist (Laravel assertion: %s)', async assertion => {
+    vi.stubEnv('FAUNA_SMART_AGENT_V2', '1');
+    onTestFinished(() => vi.unstubAllEnvs());
+    llm.supportsTools = true;
+    const report = 'created an invoice of 150k but it shows 0 in the amount http://127.0.0.1:43127/invoice for plot 18 property for 1 br. Can you check why the amount is not displaying correctly. Deleted the invoice, recreate it and verify the errors';
+    const messages = [{ role: 'user', content: 'Create a tenant' }, { role: 'user', content: report }];
+    const task = buildTaskRequirements(messages);
+    expect(task.state.requirements).toEqual([report]);
+    expect(task.investigation?.recreate).toBe(true);
+    expect(buildTaskRequirements([{ role: 'user', content: 'continue' }], null, task.state).investigation).toEqual(task.investigation);
+    const file = 'tests/Feature/InvoiceServiceChargeTest.php';
+    const command = `php artisan test ${file} --filter=manual_service_charge_amount_is_saved_and_displayed`;
+    write(path.join(workspaceRoot, file), '<?php // isolated regression fixture');
+    const source = path.join(workspaceRoot, 'InvoiceController.php');
+    write(source, '<?php $amount = $balance;');
+    const execute = vi.spyOn(shellRunner, 'runShell').mockResolvedValue({
+      cwd: workspaceRoot, command, ok: false, exitCode: 1, stderr: 'PHP Deprecated: legacy API',
+      stdout: assertion ? 'Failed asserting that 0 is identical to 150000.' : 'PHP Fatal error: missing extension',
+    });
+    onTestFinished(() => execute.mockRestore());
+    const claim = 'The isolated test reproduced 0 instead of 150000. InvoiceController.php uses the balance. The deleted row is not verified.';
+    const answer = assertion ? claim : 'The test failed before assertions due to a missing PHP extension. InvoiceController.php uses the balance, which could explain zero.';
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_plan', { workItems: [{ id: 'invoice-zero-display', verification: 'browser' }] }, 'plan'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_read_file', { path: source }, 'read'))
+      .mockResolvedValueOnce(mockStopStream('The original row is gone.'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_shell_exec', { command: command + ' && echo done', cwd: workspaceRoot }, 'compound'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_shell_exec', { command, cwd: workspaceRoot }, 'test'))
+      .mockResolvedValueOnce(mockStopStream(claim))
+      .mockImplementation(() => mockStopStream(answer));
+    const res = await app.invoke('POST', '/api/chat', { body: { taskCwd: workspaceRoot, messages } });
+    expect(execute).toHaveBeenCalledTimes(1);
+    expect(execute.mock.calls[0][0].command).toBe(command);
+    expect(parseSse(res.chunks).filter(e => e.type === 'content').map(e => e.content)).toEqual([answer]);
+  });
+
   it('answers a display question from inspected source without submitting, editing or claiming a live fix', async () => {
     llm.supportsTools = true;
     const source = path.join(workspaceRoot, 'invoice.cjs');

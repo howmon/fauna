@@ -12,8 +12,14 @@ const digest = value => crypto.createHash('sha256').update(value).digest('hex');
 const runner = /^(?:node --test|(?:\.\/node_modules\/\.bin\/)?(?:vitest run|jest|pytest)|python\d* -m pytest|php artisan test)\s+([a-z0-9_./-]+\.(?:[cm]?[jt]sx?|py|php))$/i;
 const testFile = /(?:^|[/\\])(?:tests?|__tests__)[/\\]|\.(?:test|spec)\.|(?:^|[/\\])test_|Test\.php$/i;
 
+function testPath(command) {
+  const direct = command.trim();
+  return direct.match(runner)?.[1]
+    || direct.match(/^php artisan test[ \t]+([a-zA-Z0-9_./-]+\.php)[ \t]+--filter(?:=|[ \t]+)[a-zA-Z_]\w*$/)?.[1];
+}
+
 function testIdentity(root, cwd, command) {
-  const file = command.trim().match(runner)?.[1];
+  const file = testPath(command);
   if (!file || !fs.existsSync(cwd)) return null;
   const target = path.resolve(cwd, file);
   if (!fs.existsSync(target)) return null;
@@ -26,7 +32,7 @@ function testIdentity(root, cwd, command) {
 
 export function isScopedScenarioTest(root, cwd, command) {
   if (typeof command !== 'string' || !root) return false;
-  const file = command.trim().match(runner)?.[1];
+  const file = testPath(command);
   return !!file && testFile.test(file) && !!testIdentity(root, cwd || root, command);
 }
 
@@ -105,9 +111,9 @@ export function createDefectEvidence({ intent, root, previous, sharedTab = false
       key = testIdentity(root, result.cwd || args.cwd || root, args.command);
       if (!key) return;
       const output = `${result.stdout || ''}\n${result.stderr || ''}`;
-      failure = result.exitCode > 0 && /AssertionError|ERR_ASSERTION|assertion failed|Expected:|E\s+assert\b/i.test(output) ? output : '';
+      failure = result.exitCode > 0 && /AssertionError|ERR_ASSERTION|assertion failed|Expected:|E\s+assert\b|Failed asserting that\b/i.test(output) ? output : '';
       pass = result.ok === true && result.exitCode === 0
-        && !/\b(?:0 passed|tests 0|no tests (?:found|ran)|[1-9]\d* skipped|skipped [1-9]\d*)\b/i.test(output);
+        && !/\b(?:0 passed|tests 0|no tests (?:found|ran|executed)|[1-9]\d* skipped|skipped [1-9]\d*)\b/i.test(output);
     } else return;
     if (!changed && !baseline && !pass && failure && (!expected || failure.toLowerCase().includes(expected))) {
       baseline = { kind, key };
@@ -136,6 +142,9 @@ export function createDefectEvidence({ intent, root, previous, sharedTab = false
     const claimsRepair = resolution.test(text.replace(/\b(?:not|isn['’]t|wasn['’]t|haven['’]t|hasn['’]t)\s+(?:been\s+)?(?:fixed|repaired|resolved)\b/gi, ''));
     if (investigation && !changed && claimsRepair) {
       return 'Report the diagnostic result only. An isolated case does not establish a repair or verify the original record.';
+    }
+    if (investigation && !baseline && /\b(?:I|we|test|fixture|check|scenario)\s+(?:successfully\s+)?(?:reproduced|recreated)\b/i.test(text)) {
+      return 'No failing assertion was observed. Report the actual test outcome and any source hypothesis without claiming reproduction.';
     }
     if (diagnosis.test(text) && (!baseline || ![...sources].some(file =>
       text.includes(file) && (!edits.size || edits.has(file))))) {
