@@ -2383,7 +2383,7 @@ export const SELF_TOOL_DEFS = [
             items: {
               type: 'object',
               properties: {
-                action: { type: 'string', enum: ['click', 'type', 'select', 'hover', 'press', 'wait-for-drop', 'assert'] },
+                action: { type: 'string', enum: ['click', 'type', 'select', 'hover', 'press', 'wait', 'wait-for-drop', 'assert'], description: 'wait polls for a visible enabled selector. It is not an interaction or an assertion.' },
                 selector: { type: 'string' },
                 text: { type: 'string' },
                 value: { type: 'string' },

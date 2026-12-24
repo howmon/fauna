@@ -1,4 +1,4 @@
-import { contextualDisplayDefect, contextualDisplayInvestigation, contextualHttpReport } from './task-requirements.js';
+import { contextualDisplayDefect, contextualDisplayInvestigation, contextualHttpReport, submissionFailure } from './task-requirements.js';
 
 const STATUS_RE = /^(?:status|progress|where (?:are we|did we get to)|what(?:'s| is) (?:running|left|the status))\??$/i;
 const CANCEL_RE = /^(?:cancel|stop|abort|never mind|nevermind)(?:\s+(?:it|that|the task))?[.!]?$/i;
@@ -60,7 +60,7 @@ export function profileRequest({ messages = [], previousTask = null, noTools = f
   const turnIntent = investigation ? (investigation.prepareForm ? 'execute' : 'answer') : displayDefect || runExperiment ? 'execute' : httpReport ? 'answer' : classifyTurnIntent(text, previousTask);
   const localOnly = /\b(?:offline|local only|no (?:web|internet|external|research)|without (?:the )?(?:web|internet|external)|do not search|don't search)\b/i.test(text);
   const literature = !noTools && !displayDefect && !httpReport && !investigation && LITERATURE_RE.test(text) && !localOnly;
-  const taskKind = displayDefect || httpReport || investigation || runExperiment ? 'engineering'
+  const taskKind = displayDefect || httpReport || investigation || runExperiment || submissionFailure(text) ? 'engineering'
     : literature ? (turnIntent === 'execute' && ENGINEERING_RE.test(text) ? 'engineering' : 'research')
       : classifyTaskKind(text, previousTask, turnIntent);
   const mutating = turnIntent === 'execute';

@@ -3,6 +3,18 @@ import { buildTaskRequirements, isImplementationIntent } from '../server/lib/tas
 import { profileRequest } from '../server/lib/request-profiler.js';
 
 describe('task requirements', () => {
+  it('restores explicit recreation across a navigation question and sign-in, not a task change', () => {
+    const user = content => ({ role: 'user', content });
+    const report = user('Created an invoice of 150k but it shows 0 in the amount http://localhost:4000/invoice. Deleted the invoice, recreate it and verify the errors');
+    const next = user('Continue recreating the invoice');
+    const messages = [report, user('recreate the invoice'), user("You can't even navigate the page again?"), next];
+    const task = buildTaskRequirements(messages);
+    expect(task.state.requirements).toEqual([report.content, next.content]);
+    expect(profileRequest({ messages })).toMatchObject({ taskKind: 'engineering', prepareForm: true });
+    const resumed = buildTaskRequirements([user('Continue the unfinished task.')], null, task.state, { resumeSignIn: true });
+    expect(resumed.investigation).toMatchObject({ target: 'http://localhost:4000/invoice', prepareForm: true });
+    expect(buildTaskRequirements([report, user('Change the dashboard'), next]).investigation).toBeFalsy();
+  });
   it('distinguishes an explicit record request from reproducing a symptom or discussing the steps', () => {
     const user = content => ({ role: 'user', content });
     const report = 'Created an invoice of 150k but it shows 0 in the amount http://localhost:4000/invoice. Deleted the invoice, recreate it and verify the errors';

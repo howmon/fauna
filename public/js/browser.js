@@ -1436,7 +1436,7 @@ async function executeBrowserAction(action, convId) {
     });
   }
 
-  if (wv && action.ref && ['click', 'type', 'select', 'hover'].includes(action.action)) {
+  if (wv && action.ref && ['click', 'type', 'select', 'hover', 'submit'].includes(action.action)) {
     var resolved = await _readOwnedBrowserTarget(wv, convId, () => _inspectBrowserDom(wv, { ref: action.ref }));
     if (!resolved.selector) return resolved;
     action.selector = resolved.selector;
@@ -1445,7 +1445,27 @@ async function executeBrowserAction(action, convId) {
     if (!wv || !action.selector) throw new Error('Inspect the current form and specify one field or button.');
     const script = '(' + _editBrowserDraft.toString() + ')(' + JSON.stringify(action) + ')';
     // A submit can destroy the document. Never retry it on a navigation error.
-    if (action.action === 'submit') return wvExec(wv, script, 0);
+    if (action.action === 'submit') {
+      const before = wv.getURL();
+      const result = await wvExec(wv, script, 0);
+      if (result.submitted) {
+        if (wv.isLoading?.()) {
+          await new Promise(resolve => {
+            const finish = () => {
+              clearTimeout(timer);
+              wv.removeEventListener('did-stop-loading', finish);
+              resolve();
+            };
+            const timer = setTimeout(finish, 5000);
+            wv.addEventListener('did-stop-loading', finish);
+            if (!wv.isLoading()) finish();
+          });
+        }
+        if (getActiveWebview(convId) !== wv) return { ok: false, code: 'target_changed', error: 'Submission attempted. Inspect the original tab; do not resubmit.' };
+        if (_isLoginRedirect(before, wv.getURL())) return { ok: false, code: 'authentication_required', error: 'Sign in and check the result before continuing.' };
+      }
+      return result;
+    }
     return _readOwnedBrowserTarget(wv, convId, () => wvExec(wv, script, 0));
   }
   if (wv && (action.action === 'snapshot' || (action.action === 'extract' && action.selector))) {
@@ -1895,7 +1915,7 @@ function _isLoginRedirect(requested, landed) {
   return login.test(landed) && !login.test(requested);
 }
 
-// Runs in the guest document. References expire on navigation, replacement or a new snapshot.
+// Runs in the guest document. Draft state belongs to the edited form.
 function _editBrowserDraft(action) {
   const { id, origin } = action.__faunaDraft;
   const reject = error => ({ ok: false, submitted: false, error });
@@ -1939,7 +1959,7 @@ function _editBrowserDraft(action) {
     if (options.length !== 1) return reject('No unique matching option. Inspect available choices; do not substitute another.');
     value = options[0].value;
   } else if (action.action !== 'type' || !el.matches('textarea,input') ||
-    !['text','number','date','datetime-local','textarea','tel','email','search'].includes(el.type) ||
+    !['text','number','date','month','time','datetime-local','textarea','tel','email','search'].includes(el.type) ||
     el.matches('[autocomplete*=password],[autocomplete^=cc-],[autocomplete=one-time-code]')) {
     return reject('Expected an editable, non-sensitive form field.');
   }
@@ -1947,7 +1967,8 @@ function _editBrowserDraft(action) {
   el.value = value;
   el.dispatchEvent(new Event('input', { bubbles: true }));
   el.dispatchEvent(new Event('change', { bubbles: true }));
-  return { ok: true, edited: true, retained: el.value === value };
+  return { ok: true, edited: true, retained: el.value === value,
+    selectedLabel: el.tagName === 'SELECT' ? el.selectedOptions[0]?.text.trim().slice(0, 120) : undefined };
 }
 
 function _readBrowserDom(selector, ref) {
@@ -1960,12 +1981,17 @@ function _readBrowserDom(selector, ref) {
     }
     return { ok: true, selector: entry.selector };
   }
-  const refs = new Map();
+  // A targeted inspection must not discard unrelated fields from the same form.
+  // Resolution still checks the document, URL, selector and node identity.
+  const refs = selector && document[key] instanceof Map ? document[key] : new Map();
   const prefix = Math.random().toString(36).slice(2, 10);
   const controls = 'a[href],button,input:not([type=hidden]),select,textarea,output,[role],[contenteditable=true],td,th';
   let nodes;
   try { nodes = document.querySelectorAll(selector || controls); }
   catch { return { ok: false, code: 'invalid_selector', error: 'Invalid CSS selector. Request a snapshot without a selector.' }; }
+  const form = nodes.length === 1 && nodes[0].tagName === 'FORM' ? nodes[0] : null;
+  const matches = nodes.length;
+  if (form) nodes = [form, ...form.querySelectorAll('button,input:not([type=hidden]),select,textarea,output,[role=alert],.invalid-feedback')];
   const elements = [];
   const clean = text => String(text || '').replace(/\s+/g, ' ').trim().slice(0, 100);
   function pathFor(el) {
@@ -1997,13 +2023,18 @@ function _readBrowserDom(selector, ref) {
     };
     if (el.matches('a[href]') && el.origin === location.origin && /\/(?:new|create)\/?$/.test(el.pathname)) item.creationPath = el.pathname;
     if (el.matches('button,input')) item.type = el.type;
+    if (!sensitive && el.matches('input,select,textarea')) {
+      item.name = el.name || undefined;
+      item.required = el.required || undefined;
+      if (el.willValidate && el.validity?.valid === false) item.validation = clean(el.validationMessage);
+    }
     if (el.tagName === 'SELECT') {
       item.optionCount = el.options.length;
       item.options = Array.from(el.options).slice(0, 20).map(o => ({
         value: clean(o.value), label: clean(o.text), selected: o.selected, disabled: o.matches(':disabled'),
       }));
     } else if (visible && !sensitive && !el.matches('input,textarea,[contenteditable]')) item.text = clean(el.innerText);
-    if (!sensitive && el.matches('select,output,input[type=number],input[type=range]')) item.value = clean(el.value);
+    if (!sensitive && el.matches('select,output,input[type=number],input[type=range],input[type=month],input[type=date]')) item.value = clean(el.value);
     if (el.matches('[aria-expanded]')) item.expanded = el.getAttribute('aria-expanded');
     chars += JSON.stringify(item).length;
     if (chars > 7000 && elements.length) break;
@@ -2011,8 +2042,9 @@ function _readBrowserDom(selector, ref) {
     elements.push(item);
   }
   document[key] = refs;
+  while (refs.size > 120) refs.delete(refs.keys().next().value);
   return { ok: true, url: location.href, title: document.title, readyState: document.readyState,
-    matched: nodes.length, truncated: nodes.length > elements.length, elements };
+    matched: matches, truncated: nodes.length > elements.length, elements };
 }
 
 async function _inspectBrowserDom(wv, action) {
@@ -2111,11 +2143,15 @@ async function _verifyBrowserJourney(action, convId) {
     var display = action.mode === 'display';
     if (display) evidence.mode = 'display';
     action.steps.forEach(function(step) {
-      if (!step || !/^(?:click|type|select|hover|press|wait-for-drop|assert)$/.test(step.action) || (step.action !== 'press' && !step.selector)) throw new Error('Invalid journey step');
+      if (!step || !/^(?:click|type|select|hover|press|wait|wait-for-drop|assert)$/.test(step.action) || (step.action !== 'press' && !step.selector)) throw new Error('Invalid journey step');
       if (display && (step.action !== 'assert' || !['text', 'value'].includes(step.property)
         || typeof step.expected !== 'string' || !step.expected.trim())) {
         evidence.code = 'invalid_display_assertion';
         throw new Error('Display verification requires an exact text or value assertion on one visible element');
+      }
+      if (step.action === 'wait') {
+        if (step.property && step.property !== 'visible') throw new Error('wait checks visibility and readiness; use assert for other properties');
+        return;
       }
       if (step.action !== 'assert') interacted = true;
       else {
@@ -2185,6 +2221,10 @@ async function _verifyBrowserJourney(action, convId) {
             evidence.snapshot = await _inspectBrowserDom(wv, {});
             throw new Error('Interaction target is missing, hidden, disabled, or read-only: ' + step.selector);
           }
+        }
+        if (step.action === 'wait') {
+          evidence.steps.push({ action: 'wait', selector: step.selector, ok: true });
+          continue;
         }
         if (step.action === 'wait-for-drop') {
           var timeout = Math.min(30000, started + 45000 - Date.now());

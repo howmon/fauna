@@ -107,7 +107,7 @@ import { buildDesignTaskContext } from '../../design-prompts.js';
 import { formatImageAssetContext, persistConversationImageAssets } from '../lib/attachment-assets.js';
 import { projectCapabilities } from '../lib/capability-projection.js';
 import { correctedPreflight, deploymentObservation, detectAutoVerifyCommand, resolveBrowserExtensionRoot, resolveVerificationRoot, validationCommandKeys } from '../../lib/verification-command.js';
-import { ACTION_APPROVALS, browserFollowUp, buildTaskRequirements, isImplementationIntent, isLocalDisplayDefect, orchestrationApproval, reportedPageIssue, TASK_FIDELITY_RULES } from '../lib/task-requirements.js';
+import { ACTION_APPROVALS, browserFollowUp, buildTaskRequirements, isImplementationIntent, isLocalDisplayDefect, orchestrationApproval, reportedPageIssue, submissionFailure, TASK_FIDELITY_RULES } from '../lib/task-requirements.js';
 import { createDefectEvidence } from '../lib/defect-evidence.js';
 import { freshGradleReport, isFocusedTestCommand, phpTestPreflight, testIdentity, scenarioHints } from '../lib/scenario-tests.js';
 import { getWorkspaceIndexAsync } from '../../lib/workspace-index.js';
@@ -266,7 +266,7 @@ export function extractEmbeddedUserAction(rawResult, toolName) {
 
 export function detectRequiredUserAction(toolName, args = {}, result = '') {
   const output = String(result || '');
-  if (toolName === 'fauna_browser' && ['navigate', 'verify', 'click'].includes(args.action)
+  if (toolName === 'fauna_browser' && ['navigate', 'verify', 'click', 'submit'].includes(args.action)
     && output.includes('authentication_required')) {
     let response;
     try { response = JSON.parse(output); } catch { response = null; }
@@ -1702,14 +1702,16 @@ export function registerChatRoute(app, {
         && taskRequirements.investigation;
       const pageIssue = !statusOnlyTurn && !isDelegation && reportedPageIssue(taskRequirements.intent);
       const routeReport = pageIssue?.symptom === '404' && !isImplementationIntent(taskRequirements.intent);
-      const httpDiagnosis = (taskRequirements.readOnly || routeReport) && /\b404\b/.test(taskRequirements.intent)
-        && /\b(?:logs?|request|route|page|browser|http|url|unable to load)\b/i.test(taskRequirements.intent);
-      const investigateSource = httpDiagnosis && /\b(?:page|unable to load)\b/i.test(taskRequirements.intent)
+      const failedSubmission = submissionFailure(taskRequirements.intent);
+      const httpStatus = failedSubmission ? 422 : 404;
+      const httpDiagnosis = failedSubmission || ((taskRequirements.readOnly || routeReport) && /\b404\b/.test(taskRequirements.intent)
+        && /\b(?:logs?|request|route|page|browser|http|url|unable to load)\b/i.test(taskRequirements.intent));
+      const investigateSource = httpDiagnosis && (failedSubmission || /\b(?:page|unable to load)\b/i.test(taskRequirements.intent))
         && !/\b(?:only|without|no files?|don't|do not|avoid|skip)\b/i.test(taskRequirements.intent)
         && verificationProjectRoot && (taskCwd || _projectRecord?.rootPath)
         && !statusOnlyTurn && !isCLI && !noTools && !isProjectSearch;
       const inspectNetwork = httpDiagnosis && !/\b(?:logs? only|only (?:check |read )?(?:the )?(?:storage )?logs?|(?:do not|don't|no|without).{0,24}browser)\b/i.test(taskRequirements.intent);
-      const reportedUrl = httpDiagnosis && taskRequirements.intent.match(/https?:\/\/[^\s?#]+/i)?.[0];
+      const reportedUrl = httpDiagnosis && (taskRequirements.state.submissionTarget || taskRequirements.intent.match(/https?:\/\/[^\s?#]+/i)?.[0]);
       const resumedWork = taskRequirements.state.continuation && previousRun?.taskContext?.goal === taskRequirements.state.goal
         ? unfinished : null;
       if (smartAgentV2 && resumedWork && previousRun.requestProfile && requestProfile.toolsAllowed) {
@@ -2848,6 +2850,11 @@ export function registerChatRoute(app, {
               }
             } catch (_) { /* non-fatal */ }
           }
+          if (/\bphp\s+artisan\s+tinker\b/.test(command)
+            && /^\s*(?:Error|[A-Za-z.\\]+Exception)\s+Class ["'][^\r\n]+["'] not found\b/im.test(`${result.stdout}\n${result.stderr}`)) {
+            return JSON.stringify({ ok: false, code: 'TINKER_CLASS_NOT_FOUND',
+              error: 'Tinker failed to resolve the model despite its exit code. Check the controller imports before querying it.' });
+          }
           if (/\bphp\s+artisan\s+route:list\b[^;&|\n]*--columns\b/.test(command)
             && /--columns["']? option does not exist/i.test(`${result.stdout}\n${result.stderr}`)) {
             unsupportedRouteColumns = true;
@@ -3240,7 +3247,8 @@ export function registerChatRoute(app, {
       let forceToolChoice = null;
       let missingRg = false;
       let unsupportedRouteColumns = false;
-      let networkAttempted = false;
+      let failedMethod = failedSubmission && resumedWork?.failedMethod;
+      let networkAttempted = !!failedMethod;
       let domObserved = false;
       let inconclusiveBrowserRead = false;
       let evaluationFallback = false;
@@ -3258,7 +3266,7 @@ export function registerChatRoute(app, {
       let phpSetup = null;
       let projectHasSources = true;
       const failureStreaks = new Map();
-      let observed404 = false;
+      let observedHttpFailure = !!failedMethod;
       let logAttempted = !!resumedWork?.logAttempted;
       let noOutputStreamRetries = 0;
       // Empty-final-response guard: fires when the stream finished normally
@@ -3390,13 +3398,18 @@ export function registerChatRoute(app, {
       const scenario = (investigation || displayDefect) && !_hasSharedBrowserTabContext && !isOrchestratorTurn
         && !isCLI && !isProjectSearch && !isolateContext && verificationProjectRoot && (taskCwd || _projectRecord?.rootPath)
         && !/\b(?:browser only|no files?|do not read|don't read|without (?:files|source)|no tools)\b/i.test(taskRequirements.intent);
-      const prepareForm = investigation?.prepareForm && !taskRequirements.state.historyOnly && !taskRequirements.state.retry && !bodyHeadlessTask
+      const resumedDraft = (resumeSignIn || approval) && resumedWork?.formDraft;
+      const prepareForm = investigation?.prepareForm && !taskRequirements.state.historyOnly
+        && (!taskRequirements.state.retry || resumedDraft) && !bodyHeadlessTask
         && !isOrchestratorTurn && !_hasSharedBrowserTabContext && !inheritedTelegramPermissions
         && browserEnabled && !projectBrowserDenied && catalogPolicyAllows('fauna_browser');
-      let draftEdited = false, submissionAttempted = false, draftRetry = false, outcomeRead = false, outcomeRetry = false;
+      let draftEdited = !!resumedDraft?.edited, submissionAttempted = !!resumedDraft?.submissionAttempted;
+      let draftRetry = false, outcomeRead = false, outcomeRetry = false;
       let recordVerified = false;
-      const draftId = prepareForm ? crypto.randomUUID() : null;
-      const draftGuidance = `Recreate the requested record in the internal browser at ${investigation?.target}. Start with navigate and snapshot. Check for an existing match first. Follow the observed creation link or open the create modal. Use type and select on the actual fields. Check the amount again after dependent options settle. Do not substitute a different customer, create missing relationships, or guess required values. If a field is overwritten, capture the divergence and correct it before submitting. Use fauna_browser action "submit" with the exact submit button selector once when all inputs match. The user already requested this; do not ask for redundant confirmation. Never retry submission. Inspect the resulting row and amount before claiming success. A passing test is not a recreated record.`;
+      const draftId = prepareForm ? resumedDraft?.id || crypto.randomUUID() : null;
+      const draftCheckpoint = () => prepareForm ? { formDraft: { id: draftId, edited: draftEdited, submissionAttempted } } : {};
+      const draftGuidance = submissionAttempted ? 'Submission was already attempted. Inspect the result on the current tab. Never repeat the submission.'
+        : `Recreate the requested record in the internal browser at ${investigation?.target}. ${resumedDraft ? 'Continue from the current tab; do not discard filled fields.' : 'Start with navigate and snapshot.'} Check for an existing match first. Follow the observed creation link or open the create modal. Snapshot the form selector once for its controls and validation. Use type and select on the actual fields. Check selected labels against every requested attribute, not just a similar name or number. Inspect dependent options and field errors before declaring a missing relationship. Do not substitute another entity, create missing relationships, or guess required values. If a field is overwritten, capture the divergence and correct it before submitting. Use fauna_browser action "submit" with the exact submit button selector once when all inputs match. Never retry submission. Inspect the resulting row and amount before claiming success. A passing test is not a recreated record.`;
       if (prepareForm) addCatalogTools(['fauna_browser', 'fauna_ask_user_decision']);
       const scenarioGuidance = prepareForm ? draftGuidance : 'Missing original data rules out that record, not the scenario. Follow the inputs through the implementation and related tests. Recreate equivalent inputs in an isolated project test or disposable fixture. Never change live relationships, substitute another customer, replay a submission or use a live database for a test. Report the first observed divergence, evidence and remaining uncertainty, not a list of actions you did not take. A fixture does not verify a live system.';
       const scenarioTestsAllowed = scenario && shellEnabled && !/\b(?:no tests?|do not run|don't run|no shell|source only)\b/i.test(taskRequirements.intent);
@@ -3651,7 +3664,17 @@ export function registerChatRoute(app, {
       let requiresUserActionThisTurn = null;
       let taskActionSucceeded = false;
       let resumedActionBlocked = false;
-      if (httpDiagnosis) allMessages.push({ role: 'system', content:
+      if (failedSubmission && !noTools && !isCLI && !isProjectSearch && !isOrchestratorTurn) {
+        addCatalogTools(['fauna_grep', 'fauna_read_file']);
+        if (failedMethod) {
+          allMessages.push({ role: 'system', content: `Already observed ${failedMethod} ${reportedUrl} returning 422 before the pause. Continue source investigation without repeating the request.` });
+        } else if (inspectNetwork && !_hasSharedBrowserTabContext && catalogPolicyAllows('fauna_browser')) {
+          addCatalogTools(['fauna_browser']);
+          forceToolChoice = 'fauna_browser';
+          pendingBrowserDiagnostic = 'network';
+        }
+        allMessages.push({ role: 'system', content: 'The user reports HTTP 422 during submission. Inspect recent network requests on the current tab before any navigation. Preserve the error page. Match the failed method and path to validation rules and the actual form field names; inspect rendered validation messages and relevant logs. Do not repeat the POST to discover its status. A page heading, successful GET, or passing unrelated test cannot establish which field failed. Use the existing focused regression or add one for the failing inputs. Do not substitute a different unit or customer.' });
+      } else if (httpDiagnosis) allMessages.push({ role: 'system', content:
         'Diagnose the reported 404 only. Read recent application or access logs. ' +
         (inspectNetwork && browserEnabled && !projectBrowserDenied ? 'If available, use fauna_browser action "network" on the existing internal tab before navigating. ' : '') +
         'Match the request method, path, status and time. A login redirect, old exception, unrelated asset or successful response does not identify the failing URL. Do not edit files or replay submissions. If the request is missing, report what you checked and ask for the failing URL.' });
@@ -4766,7 +4789,7 @@ export function registerChatRoute(app, {
               const requiredAction = originalAction;
               if (requiredAction && !requiresUserActionThisTurn) {
                 if (durableRunId && requiredAction.id === 'browser-sign-in' && (!args.target || args.target === 'internal')) {
-                  runStore.update(durableRunId, { unfinished: { root: verificationProjectRoot, browserSignIn: true,
+                  runStore.update(durableRunId, { unfinished: { root: verificationProjectRoot, browserSignIn: true, ...draftCheckpoint(),
                     browser: browserVerificationRequired, changed: codeMutationUsed || !!resumedWork?.changed, defect: defect.snapshot() } });
                 }
                 const pause = durableRunId && runStore
@@ -4940,10 +4963,17 @@ export function registerChatRoute(app, {
                 }
                 if (httpDiagnosis && toolName === 'fauna_browser' && args.action === 'network') {
                   if (!toolFailed && Array.isArray(observed?.requests)) {
-                    observed404 ||= observed.requests.some(entry => entry?.status === 404 && (reportedUrl
+                    const match = observed.requests.find(entry => entry?.status === httpStatus
+                      && (!failedSubmission || (reportedUrl && /^(POST|PUT|PATCH)$/i.test(entry.method)
+                        && Number.isFinite(entry.at) && Math.abs(Date.now() - entry.at) <= 600000)) && (reportedUrl
                       ? entry.url === reportedUrl
                       : !['image', 'font', 'stylesheet', 'media'].includes(entry.type) && !/\/favicon\.ico$/i.test(entry.url)));
-                    if (!observed404) toolContent += '\n[Host] No matching request established. Check the relevant log, then request the exact failing URL if still unknown.';
+                    if (match && failedSubmission) {
+                      failedMethod = match.method;
+                      toolContent += `\n[Host] ${failedMethod} ${reportedUrl} returned 422. Check the corresponding handler and validators; status alone does not identify the cause.`;
+                    }
+                    observedHttpFailure ||= !!match;
+                    if (!observedHttpFailure) toolContent += '\n[Host] No matching request established. Check the relevant log and source before asking for missing details.';
                   }
                 }
                 if (tracedFailures.length && toolName === 'fauna_grep' && !toolFailed && !postHooks.blocked && Array.isArray(observed.matches)) {
@@ -4958,11 +4988,12 @@ export function registerChatRoute(app, {
                   if (/(?:\.log\b|\blogs?\/|\bjournalctl\b)/i.test(source || '') && observed?.code !== 'USE_INDEXED_SEARCH') logAttempted = true;
                   const output = runsCommand ? observed?.stdout : observed?.content || (Array.isArray(observed?.matches)
                     ? observed.matches.map(hit => hit?.text).join('\n') : '');
-                  if (!toolFailed) observed404 ||= String(output || '').split('\n').some(line =>
-                    /HTTP\/[\d.]+[" ]+\s*404\b|\b(?:status|status_code)["':= ]+404\b/i.test(line)
+                  if (!toolFailed) observedHttpFailure ||= String(output || '').split('\n').some(line =>
+                    (failedSubmission ? /\b(?:POST|PUT|PATCH)\b.*(?:HTTP\/[\d.]+[" ]+\s*422\b|\b(?:status|status_code)["':= ]+422\b)/i
+                      : /HTTP\/[\d.]+[" ]+\s*404\b|\b(?:status|status_code)["':= ]+404\b/i).test(line)
                     && (!reportedUrl || (URL.canParse(reportedUrl) && line.split(/[\s"'?]+/).some(token =>
                       token === reportedUrl || token === new URL(reportedUrl).pathname))));
-                  if (logAttempted && inspectNetwork && !observed404 && !networkAttempted && !forceToolChoice
+                  if (logAttempted && inspectNetwork && !observedHttpFailure && !networkAttempted && !forceToolChoice
                     && !isOrchestratorTurn && mcpTools?.some(tool => tool.function?.name === 'fauna_browser')) {
                     forceToolChoice = 'fauna_browser';
                     toolContent += '\n[Host] Inspect the existing internal tab using action "network" now. Do not navigate or replay the request.';
@@ -5322,7 +5353,8 @@ export function registerChatRoute(app, {
                   continue;
                 }
                 if (durableRunId) runStore.update(durableRunId, { unfinished: {
-                  root: verificationProjectRoot, actionLimit: true, browser: browserVerificationRequired,
+                  root: verificationProjectRoot, actionLimit: true, browser: browserVerificationRequired, ...draftCheckpoint(),
+                  ...(failedMethod ? { failedMethod } : {}),
                   ...(httpDiagnosis && logAttempted ? { logAttempted: true } : {}),
                   ...(['fauna_read_file', 'fauna_grep', 'fauna_file_search'].includes(toolName) ? { pendingTool: toolName } : {}),
                   changed: codeMutationUsed || !!resumedWork?.changed, defect: defect.snapshot(),
@@ -5723,7 +5755,7 @@ export function registerChatRoute(app, {
             addCatalogTools(['fauna_read_file']);
             forceToolChoice = 'fauna_read_file';
             retry('HTTP_LOG', 'Read the requested application log now. Use a bounded range. Report an unavailable log explicitly; do not change files.');
-          } else if (inspectNetwork && !observed404 && !networkAttempted && !isOrchestratorTurn
+          } else if (inspectNetwork && !observedHttpFailure && !networkAttempted && !isOrchestratorTurn
             && params.tools?.some(t => t.function?.name === 'fauna_browser') && !recovery.count('HTTP_REQUEST')) {
             forceToolChoice = 'fauna_browser';
             retry('HTTP_REQUEST', 'Inspect the current tab with fauna_browser action "network" before concluding. Do not navigate. If unavailable, state the limitation and request the failing URL.');
@@ -5733,9 +5765,9 @@ export function registerChatRoute(app, {
             addCatalogTools(['fauna_grep', 'fauna_read_file']);
             pendingBrowserDiagnostic = 'search';
             forceToolChoice = 'fauna_grep';
-            retry('HTTP_SOURCE', 'Search the current project for the reported error text or route with fauna_grep and an include pattern. Trace the caller and handler before answering. Do not edit or submit. Distinguish source evidence from a live 404.');
-          } else if (httpDiagnosis && !observed404 && /\b(?:root cause (?:is|was)|caused by|404 (?:is|was) (?:because|due to)|fixed the 404)\b/i.test(visible)) {
-            retry('HTTP_EVIDENCE', 'No matching HTTP 404 was observed. State what was checked, label hypotheses and request the missing request URL instead of claiming a cause or fix.');
+            retry('HTTP_SOURCE', `Search the current project for the reported error text or route with fauna_grep and an include pattern. Trace the caller and handler before answering. Distinguish source evidence from a live ${httpStatus}.`);
+          } else if (httpDiagnosis && !observedHttpFailure && /\b(?:root cause (?:is|was)|caused by|(?:404|422) (?:is|was) (?:because|due to)|fixed the (?:404|422))\b/i.test(visible)) {
+            retry('HTTP_EVIDENCE', `No matching HTTP ${httpStatus} was observed. State what was checked, label hypotheses and request the missing request URL instead of claiming a cause or fix.`);
           // If this was an implementation request, read/search/audit tools are
           // not enough to terminate the turn. VS Code's agent loop keeps the
           // host in control until an edit/command mutation lands or the model

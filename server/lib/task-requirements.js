@@ -41,6 +41,26 @@ const diagnosticQuestion = /\b(?:can|could|would) you (?:check|investigate|expla
 const inlineRecreation = /\b(?:recreate|reproduce|simulate)\s+(?:it|this|that|the (?:issue|error|scenario|failure))\b/i;
 const codeInvestigation = /^(?:please |(?:can|could) you )?(?:reproduce|diagnose|investigate|debug)\b.*\b(?:bug|regression|exception|crash|failure|failing test|assertion|error)\b/i;
 const similarScenario = /^(?:please )?(?:recreate|reproduce|simulate) (?:a |an |the )?(?:similar |equivalent |same )?([\w-]+)(?: (?:amount )?(?:issue|failure|scenario))?[.! ]*$/i;
+const resumeCreation = /^(?:continue|resume) (?:re)?creating the ([\w-]+)[.! ]*$/i;
+const navigationQuestion = /^(?:you can['’]t even navigate the page again|can you navigate (?:to )?the page again)[?!. ]*$/i;
+
+export function submissionFailure(text) {
+  return /\b422\b/i.test(text) && /\b(?:unprocessable (?:content|entity)|validation|submit|submission|click(?:ed|ing)? (?:create|save))\b/i.test(text);
+}
+
+function creationReport(prior, entity) {
+  if (navigationQuestion.test(prior.at(-1))) prior.pop();
+  if (prior.at(-1)?.toLowerCase() === `recreate the ${entity.toLowerCase()}`) prior.pop();
+  return prior.at(-1);
+}
+
+function submissionTarget(prior) {
+  if (/^(?:continue the unfinished task|logged in|signed in)[.! ]*$/i.test(prior.at(-1))) prior.pop();
+  const latest = prior.pop() || '';
+  const entity = latest.match(resumeCreation)?.[1];
+  return entity ? displayInvestigation(`recreate the ${entity}`, creationReport(prior, entity))?.target
+    : displayInvestigation(latest, prior.at(-1))?.target;
+}
 
 function displayInvestigation(latest, previous) {
   const followUp = latest.match(similarScenario);
@@ -63,7 +83,7 @@ function displayInvestigation(latest, previous) {
 
 export function contextualDisplayInvestigation(messages, stored) {
   const latest = textOf(messages?.findLast(message => message?.role === 'user'));
-  if (!diagnosticQuestion.test(latest) && !similarScenario.test(latest) && !inlineRecreation.test(latest)
+  if (!diagnosticQuestion.test(latest) && !similarScenario.test(latest) && !resumeCreation.test(latest) && !inlineRecreation.test(latest)
     && !codeInvestigation.test(latest)) return null;
   return buildTaskRequirements(messages, stored).investigation;
 }
@@ -205,19 +225,21 @@ export function buildTaskRequirements(messages = [], stored = null, pendingTask 
     }
   }
   const currentReport = retry && !historyOnly ? retained.at(-1) : latest;
-  const investigation = currentReport && displayInvestigation(currentReport, retained.at(-2));
-  const scenarioFollowUp = investigation?.target && similarScenario.test(currentReport);
+  const resume = currentReport?.match(resumeCreation);
+  const previous = resume ? creationReport(retained.slice(0, -1), resume[1]) : retained.at(-2);
+  const investigation = currentReport && displayInvestigation(resume ? `recreate the ${resume[1]}` : currentReport, previous);
+  const scenarioFollowUp = investigation?.target && (resume || similarScenario.test(currentReport));
   let taskStart = 0;
   for (let index = 0; index < retained.length; index++) {
     const request = retained[index];
     if (!TASK_REFINEMENT.test(request) && (isImplementationIntent(request) || READ_ONLY_FOLLOWUP.test(request)
-      || displayMismatch(request) || (localPage(request) && /\b404\b/.test(request)))) taskStart = index;
+      || displayMismatch(request) || submissionFailure(request) || (localPage(request) && /\b404\b/.test(request)))) taskStart = index;
   }
-  const activeRequests = retained.slice(investigation ? (scenarioFollowUp ? -2 : -1) : taskStart);
+  const activeRequests = scenarioFollowUp ? [previous, currentReport] : retained.slice(investigation ? -1 : taskStart);
   const activeBounded = activeRequests.length <= MAX_REQUESTS ? activeRequests
     : [activeRequests[0], ...activeRequests.slice(-(MAX_REQUESTS - 1))];
   const target = (retry && pendingTask?.displayTarget) || displayTarget(activeBounded[0] || '', retained.slice(0, taskStart));
-  const bounded = !investigation && !target && retained.length <= MAX_REQUESTS ? retained
+  const bounded = !investigation && !target && !submissionFailure(activeBounded[0] || '') && retained.length <= MAX_REQUESTS ? retained
     : activeBounded;
   const continuation = !!approval || retry || !latest || CONTINUATION.test(latest);
   const pageClarification = PAGE_CLARIFICATION.test(latest) && activeBounded.length === 2
@@ -226,6 +248,8 @@ export function buildTaskRequirements(messages = [], stored = null, pendingTask 
   const current = (approval || resumeSignIn) && pendingTask?.intent ? pendingTask.intent
     : continuation || refinement ? activeBounded.join('\n') : latest;
   const intent = target && !/https?:\/\//i.test(current) && displayMismatch(current) ? `${current}\n${target}` : current;
+  const failedTarget = submissionFailure(intent) && (retry ? pendingTask?.submissionTarget
+    : localPage(intent) || (!/https?:\/\//i.test(intent) && submissionTarget(retained.slice(0, -1))));
   const truncated = retained.some(text => text.includes('[request middle omitted]'))
     || activeRequests.length > MAX_REQUESTS;
   return {
@@ -235,6 +259,7 @@ export function buildTaskRequirements(messages = [], stored = null, pendingTask 
     state: {
       schemaVersion: 1,
       source: 'user-messages',
+      ...(failedTarget ? { submissionTarget: failedTarget } : {}),
       goal: activeBounded[0] || latest.slice(0, MAX_REQUEST_CHARS),
       ...(investigation?.target ? { displayTarget: investigation.target }
         : target && isLocalDisplayDefect(intent) ? { displayTarget: target } : {}),

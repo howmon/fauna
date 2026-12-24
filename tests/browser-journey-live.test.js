@@ -74,7 +74,8 @@ async function invoiceFixture() {
     invoiceHits++;
     res.writeHead(200, { 'Content-Type': 'text/html', 'Cache-Control': 'no-store' });
     res.end(`<form method="post" action="/invoice${url.searchParams.has('missing') ? '?missing' : url.searchParams.has('fixed') ? '?fixed' : ''}">
-      <input type="number" id="amount" name="amount"><button>Submit</button></form><output id="status"></output>
+      <input type="number" id="amount" name="amount"><input type="month" id="invoice_month" value="2026-01" required>
+      <button>Submit</button></form><output id="status"></output>
       <table><tr id="invoice18">${url.searchParams.has('fixed') ? '<td>150000</td>' : fs.readFileSync(template, 'utf8')}</tr>
       <tr id="invoice19"><td>150000</td></tr></table>
       <script>
@@ -167,7 +168,15 @@ it.runIf(process.platform === 'darwin')('keeps invoice diagnostics on the origin
     const draft = (action, selector, value) => page.evaluate(args => executeBrowserAction(args, 'a'), {
       action, selector, value, target: 'internal', __faunaDraft: { origin: projects[0].origin, id: 'recreate' },
     });
+    expect(await draft('type', '#invoice_month', '2026-12')).toMatchObject({ edited: true, retained: true });
     expect(await draft('type', '#amount', '150000')).toMatchObject({ edited: true, retained: true });
+    const form = await read('a', 'form');
+    expect(form.matched).toBe(1);
+    expect(form.elements).toEqual(expect.arrayContaining([
+      expect.objectContaining({ selector: '#invoice_month', value: '2026-12', required: true }),
+      expect.objectContaining({ selector: '#amount', value: '150000' }),
+      expect.objectContaining({ type: 'submit' }),
+    ]));
     for (const owner of ['a', 'b']) {
       const selected = await page.evaluate(id => executeBrowserAction({ action: 'select', selector: '#unit', value: '18' }, id), owner);
       expect(selected.ok).toBe(true);
@@ -298,7 +307,8 @@ it.runIf(process.platform === 'darwin')('keeps invoice diagnostics on the origin
     const create = (action, selector, value) => page.evaluate(args => executeBrowserAction(args, 'b'), {
       action, selector, value, target: 'internal', __faunaDraft: { origin: projects[1].origin, id: 'corrected' },
     });
-    expect(await create('select', '#unit', '18')).toMatchObject({ edited: true });
+    expect(await create('select', '#unit', '18')).toMatchObject({ edited: true, selectedLabel: 'Unit 18' });
+    expect(await create('type', '#invoice_month', '2026-12')).toMatchObject({ retained: true });
     expect(await create('type', '#amount', '150000')).toMatchObject({ retained: true });
     expect(await create('submit', 'button')).toMatchObject({ submitted: true });
     expect((await read('b', '#created18 td')).text).toBe('150,000.00');
@@ -465,6 +475,7 @@ it('runs Fauna journey code against a real rendered theme fixture, detecting mis
     expect(fixedFixture, JSON.stringify(fixedFixture)).toMatchObject({ ok: true, consoleChecked: true });
     expect(passedBrowserVerification(fixedFixture)).toBe(true);
     const invoice = await sandbox._verifyBrowserJourney({ url: journey.url, steps: [
+      { action: 'wait', selector: '#unit', property: 'visible' },
       { action: 'select', selector: '#unit', value: '150000' },
       { action: 'assert', selector: '#amount', property: 'text', expected: '150000' },
     ] }, 'a');
@@ -494,6 +505,7 @@ it('runs Fauna journey code against a real rendered theme fixture, detecting mis
     expect(JSON.stringify(snapshot)).not.toContain('private');
     const unit = snapshot.elements.find(el => el.selector === '#unit');
     expect(unit.options.map(o => o.value)).toEqual(['0', '150000']);
+    await run({ action: 'snapshot', selector: '#amount' });
     expect((await run({ action: 'select', ref: unit.ref, value: '150000' })).ok).toBe(true);
     await page.evaluate(() => {
       const el = document.querySelector('#unit');

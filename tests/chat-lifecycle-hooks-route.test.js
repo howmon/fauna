@@ -508,6 +508,45 @@ describe('POST /api/chat lifecycle hooks', () => {
     expect(events.some(e => e.content?.includes('reloading it'))).toBe(false);
   });
 
+  it('restores form editing after sign-in and never dispatches a second submission after a redirect', async () => {
+    vi.stubEnv('FAUNA_SMART_AGENT_V2', '1');
+    onTestFinished(() => vi.unstubAllEnvs());
+    llm.supportsTools = true;
+    const runStore = createRunStore({ configDir: workspaceRoot });
+    registerChatRoute(app, { ...makeDeps(workspaceRoot), runStore });
+    const url = 'http://localhost:4000/invoice';
+    const actions = [];
+    const run = (runId, content) => app.invoke('POST', '/api/chat', {
+      body: { runId, conversationId: 'draft-login', taskCwd: workspaceRoot, messages: [{ role: 'user', content }] },
+      onEvent(event) {
+        if (event.type !== 'client_tool_pending') return;
+        actions.push(event.args);
+        const result = event.args.action === 'snapshot' ? { ok: true, matched: 1, url }
+          : event.args.action === 'type' ? { ok: true, edited: true }
+            : { ok: false, code: 'authentication_required' };
+        void app.invoke('POST', '/api/client-tool-result', { body: { callId: event.callId, result } });
+      },
+    });
+    const resume = id => {
+      runStore.resolvePause(id, runStore.get(id).pause.id, { decision: 'responded', response: 'Continue' });
+      runStore.setStatus(id, 'completed', { resumedBy: 'user' });
+    };
+    const call = (action, selector) => mockToolCallStream('fauna_browser', { action, selector, ...(action === 'navigate' ? { url } : {}) }, action);
+    llm.create.mockResolvedValueOnce(call('navigate')).mockImplementation(() => mockStopStream('Waiting for sign in.'));
+    await run('before', `Created an invoice of 150k but it shows 0 in the amount ${url}. Deleted the invoice, recreate it and verify the errors`);
+    resume('before');
+    llm.create.mockReset().mockResolvedValueOnce(call('snapshot')).mockResolvedValueOnce(call('type', '#amount'))
+      .mockResolvedValueOnce(call('submit', '#save')).mockImplementation(() => mockStopStream('Waiting for sign in.'));
+    await run('during', 'Continue the unfinished task.');
+    expect(runStore.get('during').unfinished.formDraft).toMatchObject({ edited: true, submissionAttempted: true });
+    resume('during');
+    llm.create.mockReset().mockResolvedValueOnce(call('snapshot')).mockResolvedValueOnce(call('submit', '#save'))
+      .mockImplementation(() => mockStopStream('The outcome is uncertain.'));
+    await run('after', 'Continue the unfinished task.');
+    expect(actions.map(a => a.action)).toEqual(['navigate', 'snapshot', 'type', 'submit', 'snapshot']);
+    expect(actions[2].__faunaDraft.id).toBe(runStore.get('before').unfinished.formDraft.id);
+  });
+
   it.each(['logged in manually, proceed', 'Retry the invoice workflow'])('does not publish actionless workflow progress for %s', async content => {
     llm.supportsTools = true;
     llm.create.mockImplementation(() => mockStopStream('The session is available. I’m re-running the invoice workflow.'));
@@ -598,6 +637,82 @@ describe('POST /api/chat lifecycle hooks', () => {
     expect(fs.readFileSync(file, 'utf8')).toBe('original');
   });
 
+  it('continues a matched 422 through bounded and unlimited grants without replaying the browser', async () => {
+    vi.stubEnv('FAUNA_SMART_AGENT_V2', '1');
+    onTestFinished(() => vi.unstubAllEnvs());
+    llm.supportsTools = true;
+    const runStore = createRunStore({ configDir: workspaceRoot });
+    const actionLimiter = new SessionActionLimiter({ maxActions: 1 });
+    registerChatRoute(app, { ...makeDeps(workspaceRoot), runStore, actionLimiter });
+    const url = 'http://localhost:4000/invoice';
+    const actions = [];
+    const report = 'Click create: 422 Unprocessable Entity';
+    let messages = [`Created an invoice of 150k but it shows 0 in the amount ${url}. Deleted the invoice, recreate it and verify the errors`,
+      'recreate the invoice', "You can't even navigate the page again?", 'Continue recreating the invoice', 'Continue the unfinished task.', report];
+    const files = ['InvoiceController.php', 'InvoiceRequest.php', 'InvoiceTest.php'].map(name => path.join(workspaceRoot, name));
+    files.forEach(file => write(file, '<?php // validation'));
+    for (const [index, grant] of ['allow-more', 'allow-session', null].entries()) {
+      const runId = 'validation-' + index;
+      llm.create.mockReset();
+      if (!index) llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_browser', { action: 'network' }, 'network'));
+      for (const file of files.slice(Math.max(0, index - 1), index + 1)) {
+        llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_read_file', { path: file }, path.basename(file)));
+      }
+      llm.create.mockImplementation(() => mockStopStream('The POST returned 422. The field remains unconfirmed.'));
+      const res = await app.invoke('POST', '/api/chat', {
+        body: { runId, conversationId: 'validation', taskCwd: workspaceRoot, messages: messages.map(content => ({ role: 'user', content })) },
+        onEvent(event) {
+          if (event.type !== 'client_tool_pending') return;
+          actions.push(event.args.action);
+          void app.invoke('POST', '/api/client-tool-result', { body: { callId: event.callId,
+            result: { ok: true, requests: [{ method: 'POST', status: 422, url, at: Date.now() }] } } });
+        },
+      });
+      expect(runStore.get(runId).taskContext).toMatchObject({ goal: report, submissionTarget: url });
+      const events = parseSse(res.chunks);
+      if (grant) {
+        expect(runStore.get(runId).unfinished).toMatchObject({ failedMethod: 'POST' });
+        const action = events.find(e => e.type === 'requires_user_action').action;
+        const response = action.options.find(o => o.id === grant).response;
+        runStore.resolvePause(runId, action.pauseId, { decision: 'responded', response });
+        runStore.setStatus(runId, 'completed', { resumedBy: 'user' });
+        messages = [response];
+      } else {
+        expect(events.filter(e => e.type === 'tool_activity_result').map(e => e.callId)).toEqual(['InvoiceRequest.php', 'InvoiceTest.php']);
+      }
+    }
+    expect(actions).toEqual(['network']);
+  });
+
+  it('inspects a failed submission before navigating and does not infer the cause from a GET 422', async () => {
+    vi.stubEnv('FAUNA_SMART_AGENT_V2', '1');
+    onTestFinished(() => vi.unstubAllEnvs());
+    llm.supportsTools = true;
+    const report = 'when i click create, i get "Oops! An Error Occurred\\nThe server returned a 422 Unprocessable Content".';
+    const file = path.join(workspaceRoot, 'InvoiceController.php');
+    write(file, '<?php // check required fields');
+    const answer = 'The GET did not identify the failed submission. The required field remains unconfirmed.';
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_browser', { action: 'network' }, 'inspect'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_read_file', { path: file }, 'read'))
+      .mockResolvedValueOnce(mockStopStream('The 422 was caused by the unit.'))
+      .mockImplementation(() => mockStopStream(answer));
+    const res = await app.invoke('POST', '/api/chat', {
+      body: { taskCwd: workspaceRoot, messages: [
+        { role: 'user', content: 'Created an invoice of 150k but it shows 0 in the amount http://localhost:4000/invoice. Deleted the invoice, recreate it and verify the errors' },
+        { role: 'user', content: report },
+      ] },
+      onEvent(event) {
+        if (event.type === 'client_tool_pending') void app.invoke('POST', '/api/client-tool-result', {
+          body: { callId: event.callId, result: { ok: true, requests: [{ method: 'GET', status: 422, url: 'http://localhost:4000/other' }] } },
+        });
+      },
+    });
+    const first = llm.create.mock.calls[0][0];
+    expect(first.tool_choice?.function.name).toBe('fauna_browser');
+    expect(first.tools.find(t => t.function.name === 'fauna_browser').function.parameters.properties.action.enum).toEqual(['network']);
+    expect(parseSse(res.chunks).filter(e => e.type === 'content').map(e => e.content)).toEqual([answer]);
+  });
+
   it('investigates a clarified invoice 404 despite cancelled steps and an ordinary prose refusal', async () => {
     vi.stubEnv('FAUNA_SMART_AGENT_V2', '1');
     onTestFinished(() => vi.unstubAllEnvs());
@@ -676,6 +791,21 @@ describe('POST /api/chat lifecycle hooks', () => {
     const text = parseSse(res.chunks).filter(event => event.type === 'content').map(event => event.content).join('');
     expect(text).not.toContain('caused by');
     expect(text).toContain('Only a redirect');
+  });
+
+  it('reports a Tinker model lookup failure even when PHP exits successfully', async () => {
+    llm.supportsTools = true;
+    const execute = vi.spyOn(shellRunner, 'runShell').mockResolvedValue({
+      ok: true, exitCode: 0, stdout: '  Error  Class "App\\Models\\Unit" not found.', stderr: '', cwd: workspaceRoot,
+    });
+    onTestFinished(() => execute.mockRestore());
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_shell_exec', { command: 'php artisan tinker --execute="dump(1)"' }, 'lookup'))
+      .mockImplementation(() => mockStopStream('The model lookup failed.'));
+    const res = await app.invoke('POST', '/api/chat', { body: { taskCwd: workspaceRoot,
+      messages: [{ role: 'user', content: 'Check the model in this repository.' }] } });
+    expect(parseSse(res.chunks).find(e => e.callId === 'lookup' && e.type === 'tool_activity_result')).toMatchObject({
+      status: 'failed', summary: expect.stringContaining('controller imports'),
+    });
   });
 
   it.each([

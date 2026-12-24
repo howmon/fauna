@@ -10,7 +10,7 @@ export const testFile = /(?:^|[/\\])(?:tests?|__tests__|spec|src[/\\]test)[/\\]|
 const adapters = [
   ['Node', 'package.json', /^(?:node --test|(?:\.\/node_modules\/\.bin\/)?(?:vitest run|jest)(?: --reporter=json| --json)?) ([\w./-]+\.[cm]?[jt]sx?)$/],
   ['Python', 'pyproject.toml', /^(?:pytest|python\d* -m (?:pytest|unittest)) ([\w./-]+\.py)(?:::\w+)*$/],
-  ['Laravel', 'artisan', /^php artisan test (?:--filter[= ][a-zA-Z_]\w* )?([\w./-]+\.php)(?: --filter[= ][a-zA-Z_]\w*)?$/],
+  ['Laravel', 'artisan', /^php artisan test (?:--filter[= ][a-zA-Z_]\w* )?([\w./-]+\.php)(?: --filter[= ][a-zA-Z_]\w*)?(?: --testdox)?$/],
   ['PHPUnit', 'composer.json', /^(?:php )?(?:\.\/)?(?:vendor\/bin\/)?phpunit(?:\.phar)? (?:--filter[= ]\w+ )?([\w./-]+\.php)(?: --filter[= ]\w+)?$/],
   ['Ruby', 'Gemfile', /^(?:ruby(?: -Itest)?|(?:bundle exec )?rspec) ([\w./-]+\.rb)(?::\d+)?$/],
   ['Dart/Flutter', 'pubspec.yaml', /^(?:dart|flutter) test ([\w./-]+\.dart)$/],
