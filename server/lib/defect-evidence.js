@@ -1,40 +1,14 @@
 import crypto from 'node:crypto';
-import fs from 'node:fs';
 import path from 'node:path';
 import { passedBrowserVerification } from '../../lib/browser-verification.js';
-import { pathWithinRoot } from './task-scope.js';
+import { testOutcome } from '../../lib/test-results.js';
+import { testFile, testIdentity } from './scenario-tests.js';
 
 const symptom = /\b(?:bug|regression|broken|crash(?:es|ed|ing)?|uncaught|exception|(?:type|reference|syntax)?error(?! handling| messages?\b)|fails?|failing|not working|still persists|doesn['’]t work)\b/i;
 const resolution = /\b(?:fixed|resolved|repaired|no longer (?:fails|throws|crashes|occurs)|works now|now works|zero (?:uncaught|browser|renderer) errors)\b/i;
 const diagnosis = /\b(?:root cause\s*(?:is\b|was\b|:)|caused by\b|the (?:recurring )?(?:failure|problem|error|issue) (?:is|was) (?:in|due to|caused by|a)\b|confirmed (?:that )?the cause\b)/i;
 const request = /\b(?:send|share|paste|provide|capture|show me|give me|i need|can you (?:get|check))\b[^.\n]{0,100}\b(?:console|stack(?: trace)?|logs?|test output|error message)\b/i;
 const digest = value => crypto.createHash('sha256').update(value).digest('hex');
-const runner = /^(?:node --test|(?:\.\/node_modules\/\.bin\/)?(?:vitest run|jest|pytest)|python\d* -m pytest|php artisan test)\s+([a-z0-9_./-]+\.(?:[cm]?[jt]sx?|py|php))$/i;
-const testFile = /(?:^|[/\\])(?:tests?|__tests__)[/\\]|\.(?:test|spec)\.|(?:^|[/\\])test_|Test\.php$/i;
-
-function testPath(command) {
-  const direct = command.trim();
-  return direct.match(runner)?.[1]
-    || direct.match(/^php artisan test[ \t]+([a-zA-Z0-9_./-]+\.php)[ \t]+--filter(?:=|[ \t]+)[a-zA-Z_]\w*$/)?.[1];
-}
-
-function testIdentity(root, cwd, command) {
-  const file = testPath(command);
-  if (!file || !fs.existsSync(cwd)) return null;
-  const target = path.resolve(cwd, file);
-  if (!fs.existsSync(target)) return null;
-  const real = fs.realpathSync(target);
-  if (!pathWithinRoot(real, root) || !pathWithinRoot(fs.realpathSync(cwd), root)) return null;
-  const stat = fs.statSync(real);
-  if (!stat.isFile() || stat.size > 8 * 1024 * 1024) return null;
-  return digest(JSON.stringify([cwd, command, real, digest(fs.readFileSync(real))]));
-}
-
-export function isScopedScenarioTest(root, cwd, command) {
-  if (typeof command !== 'string' || !root) return false;
-  const file = testPath(command);
-  return !!file && testFile.test(file) && !!testIdentity(root, cwd || root, command);
-}
 
 function canonicalUrl(value) {
   try { return new URL(value).href; }
@@ -75,7 +49,7 @@ export function createDefectEvidence({ intent, root, previous, sharedTab = false
     }
   }
 
-  function observe(name, args, result, failed) {
+  function observe(name, args, result, failed, initialTest) {
     if (name === 'fauna_read_file' && !failed && typeof args.path === 'string' && !testFile.test(args.path)) sources.add(path.basename(args.path));
     if (name === 'fauna_browser' && ['verify', 'console-logs'].includes(args.action)) {
       browserAttempted ||= args.action === 'console-logs' || result?.consoleChecked === true;
@@ -108,12 +82,12 @@ export function createDefectEvidence({ intent, root, previous, sharedTab = false
     } else if (name === 'fauna_shell_exec' && (investigation || (!target && !browserSymptom)) && !fileDrop && !sharedTab && typeof args.command === 'string') {
       if (result.timedOut || result.killed) return;
       kind = 'test';
-      key = testIdentity(root, result.cwd || args.cwd || root, args.command);
-      if (!key) return;
+      key = testIdentity(root, result.cwd || args.cwd || root, args.command)?.key;
+      if (!key || (initialTest !== undefined && key !== initialTest?.key)) return;
       const output = `${result.stdout || ''}\n${result.stderr || ''}`;
-      failure = result.exitCode > 0 && /AssertionError|ERR_ASSERTION|assertion failed|Expected:|E\s+assert\b|Failed asserting that\b/i.test(output) ? output : '';
-      pass = result.ok === true && result.exitCode === 0
-        && !/\b(?:0 passed|tests 0|no tests (?:found|ran|executed)|[1-9]\d* skipped|skipped [1-9]\d*)\b/i.test(output);
+      const outcome = testOutcome(result);
+      failure = outcome === 'assertion' ? output : '';
+      pass = outcome === 'passed';
     } else return;
     if (!changed && !baseline && !pass && failure && (!expected || failure.toLowerCase().includes(expected))) {
       baseline = { kind, key };
@@ -159,5 +133,8 @@ export function createDefectEvidence({ intent, root, previous, sharedTab = false
     return null;
   }
 
-  return { incident, allowDisplay, beforeEdit, edit, observe, handoff, review, snapshot: () => ({ baseline, changed, sharedTab }) };
+  return { incident, allowDisplay, beforeEdit, edit, observe, handoff, review, snapshot: () => ({
+    baseline, changed, sharedTab,
+    stage: changed ? (replayed ? 'verified' : 'implemented') : baseline ? 'reproduced' : 'investigating',
+  }) };
 }

@@ -1,9 +1,27 @@
 import { describe, it, expect, vi } from 'vitest';
 
-import { parseTestResults, runTestResults } from '../lib/test-results.js';
+import { parseTestResults, runTestResults, testOutcome } from '../lib/test-results.js';
 import { executeSelfTool } from '../self-tools.js';
 
 describe('test results parser', () => {
+  it.each([
+    ['junit', '<testsuite><testcase name="amount"><failure message="0"/></testcase></testsuite>'],
+    ['trx', '<TestRun xmlns="urn:trx"><Results><UnitTestResult testName="amount" outcome="Failed"/></Results></TestRun>'],
+    ['json', JSON.stringify({ testResults: [{ assertionResults: [{ fullName: 'amount', status: 'failed' }] }] })],
+    ['go-json', '{"Action":"run","Test":"amount"}\n{"Action":"fail","Test":"amount"}'],
+    ['tap', 'TAP version 13\nnot ok 1 - amount\n1..1'],
+  ])('recognizes %s records but never promotes them to a successful replay', (source, stdout) => {
+    expect(parseTestResults(stdout).failures[0]).toMatchObject({ source, name: expect.stringContaining('amount') });
+    expect(testOutcome({ exitCode: 1, stdout })).toBe('assertion');
+    expect(testOutcome({ exitCode: 0, ok: true, stdout })).not.toBe('passed');
+  });
+
+  it.each(['<testsuite><testcase name="x"><error/></testcase></testsuite>', '<testsuite>', 'No tests executed',
+    'TAP version 13\nok 1 - skipped # SKIP', 'running 0 tests', 'ok pkg (cached) [no tests to run]', 'unrecognized output'])(
+    'does not count missing or invalid evidence: %s', stdout => {
+      expect(testOutcome({ stdout, exitCode: 0, ok: true })).not.toBe('passed');
+      expect(testOutcome({ stdout, exitCode: 1, ok: false })).not.toBe('assertion');
+    });
   it('extracts Vitest-style failures', () => {
     const parsed = parseTestResults([
       ' FAIL  tests/example.test.js > feature > handles edge case',

@@ -5,6 +5,8 @@ import { commandWithPackageScript } from './dev-server-registry.js';
 import { passedBrowserVerification } from '../../lib/browser-verification.js';
 import { scrubSecrets } from './redactor.js';
 import { isImplementationIntent } from './task-requirements.js';
+import { isFocusedTestCommand } from './scenario-tests.js';
+import { testOutcome } from '../../lib/test-results.js';
 
 const STATUSES = new Set(['pending', 'implemented', 'verified', 'deferred', 'blocked']);
 const KINDS = new Set(['required', 'duplicate', 'already-resolved', 'suggestion']);
@@ -268,7 +270,7 @@ export function createTaskCoverage({ root, previous = null, currentRequest = '',
     const source = unwrap(command);
     const inspected = unwrap(script);
     const entry = /^(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?[\w:-]+(?:\s|$)/.test(source)
-      ? expanded !== command : BEHAVIOR_COMMAND.test(source) || STATIC_COMMAND.test(source);
+      ? expanded !== command : isFocusedTestCommand(source) || BEHAVIOR_COMMAND.test(source) || STATIC_COMMAND.test(source);
     const direct = entry && !/[;&|`<>\r\n]|\$\(/.test(command + script)
       && !/--(?:help|version|showConfig|listFilesOnly|listTests|collect-only|dry-run|list)\b/.test(inspected);
     // A deployment preflight can wrap the package's test suite. Only accept
@@ -289,13 +291,15 @@ export function createTaskCoverage({ root, previous = null, currentRequest = '',
           && /(?:^|\s)(?:pass\s+[1-9]\d*|[1-9]\d* passed)\b/im.test(result?.stdout || '');
       }
     }
-    const behavior = deploymentTests || (direct && BEHAVIOR_COMMAND.test(inspected));
+    const focused = direct && isFocusedTestCommand(inspected);
+    const behavior = deploymentTests || focused || (direct && BEHAVIOR_COMMAND.test(inspected));
     const staticCheck = direct && STATIC_COMMAND.test(inspected);
     const kind = browser ? 'browser' : behavior ? 'behavior' : 'static';
     const workspaceCheck = fs.existsSync(cwd) && within(fs.realpathSync(cwd));
     const emptyLaravelRun = /^(?:\S*[/\\])?php\s+artisan\s+test\b/.test(inspected)
       && /\b(?:no tests (?:found|executed|ran)|0 passed|tests:\s+0)\b/i.test(result?.stdout || '');
-    const ok = workspaceCheck && !emptyLaravelRun && (browser ? passedBrowserVerification(result, { allowDisplay })
+    const inconclusive = focused && (result?.stdout != null || result?.stderr != null) && testOutcome(result) !== 'passed';
+    const ok = workspaceCheck && !emptyLaravelRun && !inconclusive && (browser ? passedBrowserVerification(result, { allowDisplay })
       : (behavior || staticCheck) && result?.ok === true && result.exitCode === 0 && !result.timedOut && !result.killed);
     const key = crypto.createHash('sha256').update(JSON.stringify(browser ? {
       cwd, url: result?.url, steps: Array.isArray(result?.steps) ? result.steps.map(({ ok, ...step }) => step) : [],

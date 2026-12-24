@@ -37,10 +37,14 @@ export function isLocalDisplayDefect(text) {
 
 const diagnosticQuestion = /\b(?:can|could|would) you (?:check|investigate|explain|find out) (?:why|how)\b/i;
 const inlineRecreation = /\b(?:recreate|reproduce|simulate)\s+(?:it|this|that|the (?:issue|error|scenario|failure))\b/i;
+const codeInvestigation = /^(?:please |(?:can|could) you )?(?:reproduce|diagnose|investigate|debug)\b.*\b(?:bug|regression|exception|crash|failure|failing test|assertion|error)\b/i;
 const similarScenario = /^(?:please )?(?:recreate|reproduce|simulate) (?:a |an |the )?(?:similar |equivalent |same )?([\w-]+)(?: (?:amount )?(?:issue|failure|scenario))?[.! ]*$/i;
 
 function displayInvestigation(latest, previous) {
   const followUp = latest.match(similarScenario);
+  if ((!followUp || !previous) && codeInvestigation.test(latest) && !/https?:\/\/|\b(?:browser|webpage|live|sign.in|deploy|fix|resolve|repair|implement|edit|change|write|update|create|delete|patch|submit|send|install)\b/i.test(latest)) {
+    return { target: null, recreate: /\breproduce\b/i.test(latest) };
+  }
   const report = followUp ? previous : latest;
   const inline = inlineRecreation.test(latest);
   if (!report || (!followUp && !inline && !diagnosticQuestion.test(report))
@@ -54,7 +58,8 @@ function displayInvestigation(latest, previous) {
 
 export function contextualDisplayInvestigation(messages, stored) {
   const latest = textOf(messages?.findLast(message => message?.role === 'user'));
-  if (!diagnosticQuestion.test(latest) && !similarScenario.test(latest) && !inlineRecreation.test(latest)) return null;
+  if (!diagnosticQuestion.test(latest) && !similarScenario.test(latest) && !inlineRecreation.test(latest)
+    && !codeInvestigation.test(latest)) return null;
   return buildTaskRequirements(messages, stored).investigation;
 }
 
@@ -196,7 +201,7 @@ export function buildTaskRequirements(messages = [], stored = null, pendingTask 
   }
   const currentReport = retry && !historyOnly ? retained.at(-1) : latest;
   const investigation = currentReport && displayInvestigation(currentReport, retained.at(-2));
-  const scenarioFollowUp = investigation && similarScenario.test(currentReport);
+  const scenarioFollowUp = investigation?.target && similarScenario.test(currentReport);
   let taskStart = 0;
   for (let index = 0; index < retained.length; index++) {
     const request = retained[index];
@@ -226,7 +231,7 @@ export function buildTaskRequirements(messages = [], stored = null, pendingTask 
       schemaVersion: 1,
       source: 'user-messages',
       goal: activeBounded[0] || latest.slice(0, MAX_REQUEST_CHARS),
-      ...(investigation ? { displayTarget: investigation.target }
+      ...(investigation?.target ? { displayTarget: investigation.target }
         : target && isLocalDisplayDefect(intent) ? { displayTarget: target } : {}),
       requirements: activeBounded,
       currentRequest: approval ? pendingTask?.currentRequest || activeBounded.at(-1) || '' : latest.slice(0, MAX_REQUEST_CHARS),

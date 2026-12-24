@@ -62,7 +62,7 @@ export function profileRequest({ messages = [], previousTask = null, noTools = f
         : 'static';
   const surface = taskKind === 'research' ? 'web'
     : taskKind === 'browser' ? 'browser_ui'
-      : taskKind === 'engineering' && (displayDefect || investigation || PRODUCT_UI_RE.test(text)) ? 'product_ui'
+      : taskKind === 'engineering' && (displayDefect || investigation?.target || PRODUCT_UI_RE.test(text)) ? 'product_ui'
         : EXTERNAL_WRITE_RE.test(text) ? 'external_system'
           : taskKind === 'engineering' ? 'code'
             : 'none';

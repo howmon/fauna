@@ -16,7 +16,7 @@
 // Cache: per-containerTag with a 60s TTL on the static slice. Dynamic and
 // context are recomputed every call because they're query-dependent.
 
-import { listFacts, recallHybrid, projectContainerTag, GLOBAL_TAG } from '../../memory-store.js';
+import { listFacts, recallHybrid, projectContainerTag, GLOBAL_TAG, formatForSystemPrompt } from '../../memory-store.js';
 import { searchContext } from './context-store.js';
 import { embedText } from './embeddings.js';
 
@@ -49,7 +49,7 @@ export async function buildProfile(opts = {}) {
   const dynamicLimit = opts.dynamicLimit ?? DEFAULT_DYNAMIC;
   const contextLimit = opts.contextLimit ?? DEFAULT_CONTEXT;
 
-  const staticFacts = _getStaticFacts(containerTag, includeGlobal, staticLimit);
+  const staticFacts = opts.prompt ? [] : _getStaticFacts(containerTag, includeGlobal, staticLimit);
 
   // Dynamic + temporal — query-aware via hybrid recall when a query exists,
   // otherwise the recent-by-access window. Embedding is best-effort.
@@ -59,7 +59,7 @@ export async function buildProfile(opts = {}) {
       queryVec = await embedText(q, { embedder: opts.embedder });
     } catch (_) { /* lexical-only fallback */ }
   }
-  const dynamicSeed = q
+  const dynamicSeed = opts.prompt ? [] : q
     ? recallHybrid(q, queryVec, {
         containerTag, includeGlobal,
         limit: dynamicLimit * 2,    // overfetch, filter to non-static below
@@ -93,6 +93,7 @@ export async function buildProfile(opts = {}) {
 
   return {
     containerTag,
+    ...(opts.prompt ? { factsPrompt: formatForSystemPrompt({ containerTag, includeGlobal, query: q, queryVec, limit: 12 }) } : {}),
     query: q || null,
     static: staticFacts,
     dynamic,
@@ -140,7 +141,7 @@ export function formatProfileForPrompt(profile) {
         return `### Passage ${i + 1} ${head}\n${c.text}`;
       }).join('\n\n'));
   }
-  return parts.length ? '\n\n' + parts.join('\n\n') : '';
+  return (profile.factsPrompt || '') + (parts.length ? '\n\n' + parts.join('\n\n') : '');
 }
 
 /** Drop the static cache (after writes that may have changed durable facts). */

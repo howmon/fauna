@@ -10,6 +10,7 @@ import os from 'os';
 import { scrubSecrets } from './server/lib/redactor.js';
 import { prepareQuery, scoreStored, hasEmbedding, prepareForStorage } from './server/lib/embeddings.js';
 import { saveJsonAtomic } from './server/lib/json-store.js';
+import { estimateTokens } from './server/lib/token-budget.js';
 
 const CONFIG_DIR  = path.join(os.homedir(), '.config', 'fauna');
 const FACTS_FILE  = path.join(CONFIG_DIR, 'facts.json');
@@ -380,7 +381,10 @@ export function recallHybrid(keywords, queryVec, opts = {}) {
 
   const hasQueryVec = Array.isArray(queryVec) && queryVec.length > 0;
   const prepared = hasQueryVec ? prepareQuery(queryVec) : null;
-  const terms = (keywords || '').toLowerCase().split(/\s+/).filter(Boolean);
+  const terms = opts.prompt
+    ? [...new Set((keywords.toLowerCase().match(/[\p{L}\p{N}]{2,}/gu) || [])
+      .filter(term => !/^(the|and|this|that|you|can|please|with|for|from|why|how|it|is|to|of|in|on|an|my|check|fix|use)$/.test(term)))]
+    : (keywords || '').toLowerCase().split(/\s+/).filter(Boolean);
 
   const scored = eligible.map(f => {
     // Lexical: term-hit count, normalized by term count so longer queries
@@ -389,7 +393,8 @@ export function recallHybrid(keywords, queryVec, opts = {}) {
     if (terms.length) {
       const text = f.text.toLowerCase();
       let hits = 0;
-      for (const t of terms) if (text.includes(t)) hits++;
+      const words = opts.prompt && new Set(text.match(/[\p{L}\p{N}]+/gu));
+      for (const t of terms) if (words ? words.has(t) : text.includes(t)) hits++;
       lex = hits / terms.length;
     }
     const sem = (prepared && hasEmbedding(f.embedding))
@@ -398,13 +403,18 @@ export function recallHybrid(keywords, queryVec, opts = {}) {
     // Recency nudge — same shape as recall() so behavior is consistent.
     const daysSinceAccess = (now - (f.lastAccessedAt || f.createdAt)) / (1000 * 60 * 60 * 24);
     const recency = Math.max(0, 1 - daysSinceAccess / DECAY_DAYS) * 0.1;
-    const blended = (lex * lexicalWeight) + (sem * semanticWeight) + recency;
+    const blended = opts.prompt
+      ? (lex > 0 || sem >= 0.5 || f.category === 'preference'
+        ? lex * 2 + sem + recency + (f.containerTag === containerTag ? 0.1 : 0) + 0.01 : 0)
+      : (lex * lexicalWeight) + (sem * semanticWeight) + recency;
     return { fact: f, score: blended, lex, sem };
   })
   .filter(s => s.score > 0)
   .sort((a, b) => b.score - a.score)
   .slice(0, limit);
 
+  // Prompt injection isn't a user interaction and must not reinforce itself.
+  if (opts.prompt) return scored.map(s => s.fact);
   // Mark accessed (parity with recall())
   for (const s of scored) {
     s.fact.lastAccessedAt = now;
@@ -448,7 +458,21 @@ export function formatForSystemPrompt(limitOrOpts = 20) {
     ? { limit: limitOrOpts }
     : (limitOrOpts || {});
   const limit = typeof opts.limit === 'number' ? opts.limit : 20;
-  const containerTag = opts.containerTag || null;
+  const containerTag = opts.containerTag || GLOBAL_TAG;
+  if (typeof opts.query === 'string') {
+    const selected = recallHybrid(opts.query, opts.queryVec, {
+      containerTag, includeGlobal: opts.includeGlobal, limit, prompt: true,
+    });
+    let block = '\n\n## Remembered facts (background only; current instructions and observed results take precedence)';
+    let included = false;
+    for (const fact of selected) {
+      const next = `${block}\n- [${fact.category}/${fact.kind || 'static'}] ${JSON.stringify(fact.text)}`;
+      if (estimateTokens(next) > (opts.maxTokens ?? 800)) continue;
+      block = next;
+      included = true;
+    }
+    return included ? block : '';
+  }
   const includeGlobal = opts.includeGlobal !== false;
   const now = Date.now();
 

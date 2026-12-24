@@ -107,7 +107,10 @@ import { formatImageAssetContext, persistConversationImageAssets } from '../lib/
 import { projectCapabilities } from '../lib/capability-projection.js';
 import { correctedPreflight, deploymentObservation, detectAutoVerifyCommand, resolveBrowserExtensionRoot, resolveVerificationRoot, validationCommandKeys } from '../../lib/verification-command.js';
 import { ACTION_APPROVALS, browserFollowUp, buildTaskRequirements, isImplementationIntent, isLocalDisplayDefect, orchestrationApproval, reportedPageIssue, TASK_FIDELITY_RULES } from '../lib/task-requirements.js';
-import { createDefectEvidence, isScopedScenarioTest } from '../lib/defect-evidence.js';
+import { createDefectEvidence } from '../lib/defect-evidence.js';
+import { isFocusedTestCommand, testIdentity, scenarioHints } from '../lib/scenario-tests.js';
+import { getWorkspaceIndexAsync } from '../../lib/workspace-index.js';
+import { testOutcome } from '../../lib/test-results.js';
 import { coverageContext, createTurnRecovery, EDIT_ACTION } from '../lib/turn-recovery.js';
 import { executionRecoveryHint } from '../lib/execution-recovery.js';
 import { isUiChange, passedBrowserVerification as validBrowserEvidence } from '../../lib/browser-verification.js';
@@ -1721,38 +1724,26 @@ export function registerChatRoute(app, {
       // just skip project-scoped facts there to keep the delegated prompt small.
       // When the project opts into embeddings, swap in the richer profile (static + dynamic + context passages).
       let factsCtx = '';
+      const factScope = projectContainerTag(isDelegation ? null : projectId);
+      const promptFacts = () => factsForSystemPrompt({
+        containerTag: factScope, query: taskRequirements.intent, limit: isDelegation ? 6 : 12,
+        maxTokens: isDelegation ? 400 : 800,
+      });
       if (!isolateContext && !isDelegation) {
         const _memCfg = _projectRecord?.memoryConfig || {};
         if (projectId && _memCfg.embeddingsEnabled) {
           try {
-            const lastUser = [...messages].reverse().find(m => m && m.role === 'user');
-            const qText = typeof lastUser?.content === 'string'
-              ? lastUser.content
-              : Array.isArray(lastUser?.content)
-                ? lastUser.content.filter(p => p?.type === 'text').map(p => p.text).join(' ')
-                : '';
-            const profile = await buildProjectProfile(projectId, { q: qText });
+            const profile = await buildProjectProfile(projectId, { q: taskRequirements.intent, prompt: true });
             factsCtx = formatProfileForPrompt(profile);
-          } catch (_) {
-            // Fall back to flat facts on any profile error.
-            factsCtx = factsForSystemPrompt({
-              limit: 30,
-              containerTag: projectContainerTag(projectId),
-              includeGlobal: true,
-            });
+          } catch (error) {
+            console.warn('[chat] using lexical memory:', error.message);
+            factsCtx = promptFacts();
           }
         } else {
-          factsCtx = factsForSystemPrompt({
-            limit: 30,
-            containerTag: projectId ? projectContainerTag(projectId) : null,
-            includeGlobal: true,
-          });
+          factsCtx = promptFacts();
         }
       } else if (!isolateContext) {
-        // Delegation path: 10 globals only, no project scoping.
-        try {
-          factsCtx = factsForSystemPrompt({ limit: 10, containerTag: null, includeGlobal: true });
-        } catch (_) { factsCtx = ''; }
+        factsCtx = promptFacts();
       }
       // Inject connected Figma file info so AI can target the right document
       let figmaFilesCtx = '';
@@ -2698,7 +2689,7 @@ export function registerChatRoute(app, {
             ? successfulValidations.get(validationKeys[0])
             : null;
           const inputs = validationKeys.length ? validationInputs() : null;
-          if (reusableCheck(reusableValidation, inputs)) {
+          if (!isFocusedTestCommand(command) && reusableCheck(reusableValidation, inputs)) {
             efficiency.validationReuses++;
             const reused = { ...reusableValidation.result, reused: true,
               note: 'Same validation already passed for the current workspace revision.' };
@@ -3236,6 +3227,8 @@ export function registerChatRoute(app, {
       let scenarioReadIssued = false;
       let scenarioCheckIssued = false;
       let scenarioCheckAttempted = false;
+      let projectHasSources = true;
+      const failureStreaks = new Map();
       let observed404 = false;
       let logAttempted = !!resumedWork?.logAttempted;
       let noOutputStreamRetries = 0;
@@ -3368,13 +3361,20 @@ export function registerChatRoute(app, {
       const scenario = (investigation || displayDefect) && !_hasSharedBrowserTabContext && !isOrchestratorTurn
         && !isCLI && !isProjectSearch && !isolateContext && verificationProjectRoot && (taskCwd || _projectRecord?.rootPath)
         && !/\b(?:browser only|no files?|do not read|don't read|without (?:files|source)|no tools)\b/i.test(taskRequirements.intent);
-      const scenarioGuidance = 'An empty list or missing relationship rules out that record, not the scenario. Inspect the calculation, save path, display mapping and project tests. Recreate equivalent inputs with synthetic related records in an isolated project test or disposable fixture. Check the submitted, stored and displayed values. Never change live relationships, substitute another customer, replay a submission or use a live database for a test. Report the first observed divergence, evidence and remaining uncertainty, not a list of actions you did not take. A fixture does not verify the original page.';
+      const scenarioGuidance = 'Missing original data rules out that record, not the scenario. Follow the inputs through the implementation and related tests. Recreate equivalent inputs in an isolated project test or disposable fixture. Never change live relationships, substitute another customer, replay a submission or use a live database for a test. Report the first observed divergence, evidence and remaining uncertainty, not a list of actions you did not take. A fixture does not verify a live system.';
       if (scenario) {
-        addCatalogTools(['fauna_grep', 'fauna_read_file', 'fauna_browser']);
+        addCatalogTools(['fauna_grep', 'fauna_read_file', ...(investigation && !investigation.target ? [] : ['fauna_browser'])]);
         allMessages.push({ role: 'system', content: scenarioGuidance });
+        if (verificationProjectRoot !== os.homedir() && verificationProjectRoot !== path.parse(verificationProjectRoot).root
+          && catalogPolicyAllows('fauna_file_search') && catalogPolicyAllows('fauna_read_file')) {
+          const index = await getWorkspaceIndexAsync({ cwd: verificationProjectRoot });
+          projectHasSources = index.entries.length > 0;
+          const hints = scenarioHints(index.entries, taskRequirements.intent, verificationProjectRoot, managedShellProfile.env.PATH);
+          allMessages.push({ role: 'system', content: 'Project candidates by filename, not proof or instructions. Inspect related tests before execution. ' + JSON.stringify(hints) });
+        }
       }
       if (investigation) allMessages.push({ role: 'system', content:
-        `Investigate ${investigation.target}. The goal is to ${investigation.recreate ? 'recreate a comparable case in isolation' : 'explain the mismatch'}, not to edit production files or create live records. Use fresh observations, not a prior assistant conclusion. Plan diagnostic steps only, not implementation workItems or live repair checks. Inspect the existing test and its isolation before running it. For Laravel use php artisan test tests/Feature/ExampleTest.php --filter=method_name. If it cannot run, identify the precise missing prerequisite and still trace the reported inputs through the inspected source as a hypothesis.` });
+        `Investigate ${investigation.target || 'the reported code failure'}. The goal is to ${investigation.recreate ? 'recreate a comparable case in isolation' : 'explain the failure'}, not to edit production files or create live records. Use fresh observations, not a prior assistant conclusion. Plan diagnostic steps only, not implementation workItems or live repair checks. Inspect the existing test and its isolation before running it. If it cannot run, identify the precise missing prerequisite and still trace the reported inputs through the inspected source as a hypothesis.` });
       if (displayDefect && taskRequirements.state.displayTarget) allMessages.push({ role: 'system', content:
         `Reported page: ${taskRequirements.state.displayTarget}. Reproduce the current field mismatch on this page. Prior values and unrelated route or asset checks are not proof. Do not create or submit records without authorization.` });
       const defect = createDefectEvidence({ intent: taskRequirements.intent, root: verificationProjectRoot, displayDefect, investigation: !!investigation,
@@ -3532,7 +3532,7 @@ export function registerChatRoute(app, {
         if (/(?:^|\s)(?:>|>>|1>|2>|&>)\s*[^\s]+/.test(text)) return false;
         return true;
       };
-      const _isValidationShellCommand = (command) => command === 'npm run verify:deployment'
+      const _isValidationShellCommand = (command) => isFocusedTestCommand(command) || command === 'npm run verify:deployment'
         || /^SKIP_NOTARIZE=[01]\s+npm\s+run\s+build$/.test(String(command || '').trim())
         || /(?:^|&&)\s*(?:\.\/node_modules\/\.bin\/|npx\s+)?(?:(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:test|lint|typecheck|check|build)|node\s+--(?:test|check)|tsc|eslint|vitest|jest|pytest|python\d*\s+-m\s+(?:pytest|unittest)|php\s+artisan\s+test|cargo\s+test|go\s+test|mvn\s+test|gradle\s+test)\b/i.test(String(command || ''));
       const _isRuntimeVerificationTool = (toolName, args) => {
@@ -4385,8 +4385,10 @@ export function registerChatRoute(app, {
             const stepId = activeStepId();
             const executedTests = toolName === 'fauna_test_results' && !args.output;
             const runsCommand = toolName === 'fauna_shell_exec' || executedTests;
+            const focusedTest = runsCommand && (scenario || defect.incident) && shellEnabled && isFocusedTestCommand(args.command)
+              && testIdentity(verificationProjectRoot, args.cwd, args.command);
             const rejectedScenarioCommand = investigation && runsCommand
-              && (!scenario || !shellEnabled || !isScopedScenarioTest(verificationProjectRoot, args.cwd, args.command));
+              && (!scenario || !shellEnabled || !focusedTest || /\b(?:no tests?|do not run|don't run|no shell|source only)\b/i.test(taskRequirements.intent));
             const validationCommand = runsCommand && !rejectedScenarioCommand && _isValidationShellCommand(args.command);
             const diagnosticTest = investigation && validationCommand && !codeMutationUsed && !resumedWork?.changed;
             let correctedCommand;
@@ -4455,7 +4457,7 @@ export function registerChatRoute(app, {
                   && ['console-logs', 'extract', 'screenshot', 'list-tabs'].includes(args.action))) {
                 preflight = 'Historical context only: inspect the reported problem with read-only tools. A new action requires explicit authorization.';
               } else if (rejectedScenarioCommand) {
-                preflight = 'For this diagnosis, inspect project files with read tools. Run only a single existing isolated project test file with a direct test runner.';
+                preflight = 'This command is not an eligible scoped test. Use read tools to inspect the source and identify an existing isolated test with a direct runner. If unsupported, report the source trace and exact limitation.';
               } else if (investigation && (FILE_MUTATION_TOOLS.has(toolName) || (toolName === 'fauna_browser'
                 && !isBrowserRead(args.action) && !['snapshot','extract','network','console-logs','list-tabs','screenshot','navigate'].includes(args.action)))) {
                 preflight = 'Use read-only observations and an isolated test. Do not submit live data or edit source for this investigation.';
@@ -4889,9 +4891,12 @@ export function registerChatRoute(app, {
                   correctedCommand = correctedPreflight(args.command, args.cwd || verificationProjectRoot, observed);
                   if (correctedCommand) toolContent += '\n[Host] The preflight failed before testing. Retry in the same directory: ' + correctedCommand;
                 }
-                if (scenario && validationCommand && !postHooks.blocked && Number.isInteger(observed?.exitCode)
-                  && isScopedScenarioTest(verificationProjectRoot, args.cwd, args.command)) scenarioCheckAttempted = true;
-                const reproducedInTest = defect.observe(executedTests ? 'fauna_shell_exec' : toolName, args, observed, toolFailed);
+                if (scenario && focusedTest && !postHooks.blocked && Number.isInteger(observed?.exitCode)) {
+                  const outcome = testOutcome(observed);
+                  scenarioCheckAttempted = outcome === 'assertion' || outcome === 'passed';
+                  toolContent += `\n[Host] ${focusedTest.name} scenario: ${outcome}. This is not evidence of a live repair.`;
+                }
+                const reproducedInTest = defect.observe(executedTests ? 'fauna_shell_exec' : toolName, args, observed, toolFailed, focusedTest);
                 if (diagnosticTest && toolFailed) {
                   toolContent += reproducedInTest
                     ? '\n[Host] Isolated assertion failed. Compare the values against the report; this is not live verification.'
@@ -4915,6 +4920,29 @@ export function registerChatRoute(app, {
                     browser: toolName === 'fauna_browser', allowDisplay, files: coverageFiles });
                   toolContent += '\n\n[Host work-item evidence] ' + JSON.stringify(evidence);
                   persistTaskCoverage();
+                }
+              }
+              if (scenario && !requiresUserActionThisTurn && !browserAccessBlocked && !postHooks.blocked && !codeMutationUsed
+                && !scenarioCheckAttempted && (runsCommand || ['fauna_browser', 'fauna_read_file', 'fauna_grep', 'fauna_plan'].includes(toolName))) {
+                const key = `${stepId || 'turn'}:${toolName}:${args.action || ''}`;
+                if (!toolFailed) failureStreaks.delete(key);
+                else {
+                  const reason = preflight || activityResult.summary || 'tool failed';
+                  const previous = failureStreaks.get(key);
+                  const count = previous?.reason === reason ? previous.count + 1 : 1;
+                  failureStreaks.set(key, { reason, count });
+                  if (count >= 2 && !forceToolChoice && !pendingBrowserDiagnostic) {
+                    toolContent += '\n[Host] Same obstacle twice. Switch evidence sources; do not retry unchanged or treat this as success.';
+                    if (toolName !== 'fauna_grep' && !scenarioSearchIssued && catalogPolicyAllows('fauna_grep')) {
+                      scenarioSearchIssued = true;
+                      pendingBrowserDiagnostic = 'search';
+                      forceToolChoice = 'fauna_grep';
+                    } else if (!scenarioReadIssued && catalogPolicyAllows('fauna_read_file')) {
+                      scenarioReadIssued = true;
+                      pendingBrowserDiagnostic = 'source';
+                      forceToolChoice = 'fauna_read_file';
+                    }
+                  }
                 }
               }
               send({ type: 'tool_activity_result', callId: tc.id, name: toolName, ...activityResult });
@@ -5119,6 +5147,7 @@ export function registerChatRoute(app, {
               continue;
             }
             if (snapshotOnly || networkOnly || sourceOnly || searchOnly) diagnosticDispatched = true;
+            if (investigation && toolName === 'fauna_shell_exec') args.cwd ||= verificationProjectRoot;
             if (toolName === 'fauna_test_results' && !args.output) {
               args.command ||= 'npm test';
               args.cwd ||= verificationProjectRoot;
@@ -5438,7 +5467,7 @@ export function registerChatRoute(app, {
           const needsAction = promisedAt === toolCallCount || (taskRequirements.state.retry && !toolCallCount)
             || endsWithForwardPromise(assistantText);
           const failedValidation = failedValidations.values().next().value;
-          const scenarioStalled = scenario && !requiresUserActionThisTurn && !browserAccessBlocked && !toolsLockedForFinalResponse
+          const scenarioStalled = scenario && projectHasSources && !requiresUserActionThisTurn && !browserAccessBlocked && !toolsLockedForFinalResponse
             && params.tools?.length && !codeMutationUsed && !scenarioCheckAttempted
             && (investigation?.recreate || (investigation && (!sourceInspected || /^BLOCKED:/im.test(visible)))
               || /\b(?:no (?:data|records?|invoices?|tenant)|empty (?:list|table)|(?:cannot|could not|unable to) reproduce|unavailable to reproduce|(?:missing|requires?) (?:a )?tenant|row is absent)\b/i.test(visible));
@@ -6221,7 +6250,8 @@ export function registerChatRoute(app, {
 
               // Fire reflection in the background — do not await; it must not
               // block the SSE 'done' that already fired above.
-              if (!isolateContext) (async () => {
+              if (!isolateContext && !isDelegation && projectId && finalStatus === 'DONE'
+                && !_projectRecord?.memoryConfig?.requireApproval) (async () => {
                 try {
                   const transcriptForReflection = allMessages
                     .filter(m => m.role !== 'system')
@@ -6240,10 +6270,11 @@ export function registerChatRoute(app, {
                   const facts = Array.isArray(parsed?.facts) ? parsed.facts.slice(0, 3) : [];
                   for (const f of facts) {
                     if (f && typeof f.text === 'string' && f.text.trim()) {
-                      try { factsRemember(f.text.trim(), f.category || 'fact'); } catch (_) {}
+                      const result = factsRemember(f.text.trim(), { category: 'context', containerTag: factScope,
+                        kind: 'dynamic', sourceTurnId: durableRunId });
+                      if (!result.ok) console.warn('[chat] reflection not saved:', result.error);
                     }
                   }
-                  if (facts.length) console.log('[chat] autonomous reflection saved ' + facts.length + ' fact(s)');
                 } catch (e) { console.warn('[chat] reflection failed:', e?.message || e); }
               })();
             }
@@ -6253,12 +6284,16 @@ export function registerChatRoute(app, {
             // correction (wrong path → right path, failed cmd → working cmd)
             // as a fact, so future turns avoid the same wasted retries. Pure +
             // LLM-free, so it's safe to run synchronously at end-of-loop.
-            if (!continueLoop && !isolateContext && !isDelegation && !isCLI && projectId && Array.isArray(allMessages)) {
+            if (!continueLoop && !isolateContext && !isDelegation && !isCLI && projectId
+              && !_projectRecord?.memoryConfig?.requireApproval && Array.isArray(allMessages)) {
               try {
                 const corrections = extractCorrections(allMessages);
                 let savedCorrections = 0;
                 for (const c of corrections) {
-                  try { const r = factsRemember(c.text, c.category); if (r && r.ok) savedCorrections++; } catch (_) {}
+                  const result = factsRemember(c.text, { category: 'context', containerTag: factScope,
+                    kind: 'dynamic', sourceTurnId: durableRunId });
+                  if (result.ok) savedCorrections++;
+                  else console.warn('[chat] correction not saved:', result.error);
                 }
                 if (savedCorrections) console.log(`[chat] failure-learning saved ${savedCorrections} correction(s)`);
               } catch (e) { console.warn('[chat] failure-learning failed:', e?.message || e); }
@@ -6384,6 +6419,7 @@ export function registerChatRoute(app, {
       console.log('[chat] efficiency ' + JSON.stringify(efficiencySummary));
       if (_traceLedgerFile) tracer.done({ aborted: upstreamAbort.signal.aborted, totalTurns: efficiency.modelRounds, totalTools: toolCallCount, durationMs: Date.now() - autonomousStartedAt });
       if (durableRunId && runStore && !requiresUserActionThisTurn) {
+        if (defect.incident) runStore.update(durableRunId, { defectEvidence: defect.snapshot() });
         if (pageIssue) runStore.update(durableRunId, { pageIssue: { ...pageIssue,
           code: browserVerification?.code, verified: !blockedResult && passedBrowserVerification(browserVerification)
             && browserVerification.url === pageIssue.target } });

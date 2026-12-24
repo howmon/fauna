@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { scrubSecrets } from './redactor.js';
+import { isFocusedTestCommand } from './scenario-tests.js';
 
 const execFileAsync = promisify(execFile);
 export const TEST_OUTPUT_LIMIT = 64 * 1024;
@@ -9,6 +10,7 @@ const RECENT_RUN_LIMIT = 20;
 const ACTIVE_STATUSES = new Set(['running', 'stopping']);
 
 export function isTestCommand(command) {
+  if (isFocusedTestCommand(command)) return true;
   const executable = '(?:["\\\']?(?:[^\\s"\\\']*[/\\\\])?)';
   const manager = executable + '(?:bun|npm|pnpm|yarn)["\\\']?\\s+(?:run\\s+)?test(?::[\\w:-]+)?\\b';
   const runner = '(?:npx\\s+(?:--no-install\\s+)?)?' + executable + '(?:vitest|jest|pytest)["\\\']?\\b';

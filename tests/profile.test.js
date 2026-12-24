@@ -64,6 +64,19 @@ describe('profile builder', () => {
       .toEqual(['exam tomorrow', 'opened file foo.js'].sort());
   });
 
+  it('applies the same prompt filter to static and dynamic facts in the profile path', async () => {
+    const containerTag = projectContainerTag('billing');
+    remember('Invoice rounding', { containerTag });
+    remember('Invoice migration', { containerTag, kind: 'dynamic' });
+    remember('Deployment update', { containerTag });
+    remember('Invoice elsewhere', { containerTag: projectContainerTag('other') });
+    const profile = await buildProfile({ containerTag, prompt: true, q: 'invoice', embedder: stubEmbed });
+    const text = formatProfileForPrompt(profile);
+    expect(text).toContain('Invoice rounding');
+    expect(text).toContain('Invoice migration');
+    expect(text).not.toMatch(/elsewhere|Deployment/);
+  });
+
   it('includes context passages when query + context-store hit', async () => {
     const tag = projectContainerTag('p2');
     await ingestDocument({

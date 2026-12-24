@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import fs from 'fs';
+import { estimateTokens } from '../server/lib/token-budget.js';
 import {
   remember, recall, forget, listFacts, getFact, runDecay,
   formatForSystemPrompt, exportFacts, importFacts, getStats, _resetCache,
@@ -171,6 +172,23 @@ describe('memory-store', () => {
   });
 
   describe('formatForSystemPrompt()', () => {
+    it('ranks within scope without promoting unrelated memories or reinforcing automatic recall', () => {
+      const containerTag = projectContainerTag('billing');
+      remember('Write concise answers', 'preference');
+      remember('Invoice totals in another app', { containerTag: projectContainerTag('other') });
+      remember('Invoice totals use cents', { containerTag });
+      remember('Deploy release tags', { containerTag });
+      const query = 'Check the invoice totals';
+      const before = exportFacts().map(f => f.accessCount);
+      expect(formatForSystemPrompt({ query, containerTag: null })).not.toContain('Invoice');
+      expect(formatForSystemPrompt({ query, containerTag, limit: 1 })).toContain('use cents');
+      const prompt = formatForSystemPrompt({ query, containerTag, maxTokens: 80 });
+      expect(prompt).toContain('concise answers');
+      expect(prompt).not.toMatch(/another app|release tags/);
+      expect(estimateTokens(prompt)).toBeLessThanOrEqual(80);
+      expect(formatForSystemPrompt({ query, containerTag, maxTokens: 5 })).toBe('');
+      expect(exportFacts().map(f => f.accessCount)).toEqual(before);
+    });
     it('returns empty string when no facts', () => {
       const prompt = formatForSystemPrompt();
       expect(prompt).toBe('');

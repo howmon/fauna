@@ -102,6 +102,13 @@ describe('host-observed requirement coverage', () => {
     expect(correctedPreflight('sha256sum library.mjs && npm test', root, { exitCode: 1, stderr: 'Assertion failed' })).toBeNull();
   });
 
+  it('uses focused runner evidence for behavior checks, not an empty or skipped report', () => {
+    const command = 'ruby amount_test.rb';
+    expect(observe(coverage, 'skipped', command, { ...passed, stdout: '0 runs, 0 assertions' }).ok).toBe(false);
+    expect(observe(coverage, 'checked', command, { ...passed, stdout: '1 runs, 1 assertions, 0 failures' }))
+      .toMatchObject({ ok: true, kind: 'behavior' });
+  });
+
   it('accepts direct Laravel tests but not empty, compound or failed runs', () => {
     const command = 'php artisan test tests/Feature/InvoiceServiceChargeTest.php';
     expect(observe(coverage, 'empty', command, { ...passed, stdout: 'INFO No tests found.' }).ok).toBe(false);

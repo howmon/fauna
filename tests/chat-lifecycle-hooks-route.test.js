@@ -1631,6 +1631,45 @@ describe('POST /api/chat lifecycle hooks', () => {
     expect(pending).toContain('/invoice (amount): unverified');
   });
 
+  it('switches repeated unsupported diagnostic commands to scoped discovery and keeps the source hypothesis', async () => {
+    llm.supportsTools = true;
+    write(path.join(workspaceRoot, 'go.mod'), 'module billing');
+    write(path.join(workspaceRoot, 'invoice.go'), 'package billing\nconst Amount = 0');
+    write(path.join(workspaceRoot, 'invoice_test.go'), 'package billing');
+    const shell = vi.spyOn(shellRunner, 'runShell');
+    const answer = 'invoice.go sets Amount to zero. This is a hypothesis; the test has not run.';
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_shell_exec', { command: 'go test ./...' }, 'all'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_shell_exec', { command: 'go test -v ./...' }, 'again'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_grep', { query: 'Amount' }, 'search'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_read_file', { path: path.join(workspaceRoot, 'invoice.go') }, 'read'))
+      .mockImplementation(() => mockStopStream(answer));
+    const result = await app.invoke('POST', '/api/chat', { body: { taskCwd: workspaceRoot, messages: [
+      { role: 'user', content: 'Diagnose the invoice calculation regression in Go' },
+    ] } });
+    expect(shell).not.toHaveBeenCalled();
+    expect(llm.create.mock.calls[0][0].messages.some(m => m.role === 'system'
+      && m.content.includes('invoice_test.go') && m.content.includes('invoice.go'))).toBe(true);
+    expect(llm.create.mock.calls[2][0].tool_choice?.function?.name).toBe('fauna_grep');
+    expect(parseSse(result.chunks).filter(e => e.type === 'content').map(e => e.content)).toEqual([answer]);
+  });
+
+  it('saves a corrected file path as project context rather than global guidance', async () => {
+    llm.supportsTools = true;
+    const projectId = 'billing';
+    vi.spyOn(projectManager, 'getProject').mockReturnValue({ id: projectId, rootPath: workspaceRoot, permissions: {} });
+    const remember = vi.spyOn(memoryStore, 'remember').mockReturnValue({ ok: true });
+    write(path.join(workspaceRoot, 'src/amount.py'), 'amount = 150000');
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_read_file', { path: path.join(workspaceRoot, 'amount.py') }, 'wrong'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_read_file', { path: path.join(workspaceRoot, 'src/amount.py') }, 'right'))
+      .mockImplementation(() => mockStopStream('The amount is 150000.'));
+    await app.invoke('POST', '/api/chat', { body: { projectId, taskCwd: workspaceRoot, messages: [
+      { role: 'user', content: 'Read amount.py' },
+    ] } });
+    expect(remember).toHaveBeenCalledWith(expect.stringContaining('src/amount.py'), expect.objectContaining({
+      category: 'context', kind: 'dynamic', containerTag: 'project:billing',
+    }));
+  });
+
   it('recovers an actionless similar-invoice blocker through source and a real isolated failing check', async () => {
     vi.stubEnv('FAUNA_SMART_AGENT_V2', '1');
     onTestFinished(() => vi.unstubAllEnvs());
@@ -3080,10 +3119,9 @@ describe('POST /api/chat lifecycle hooks', () => {
     expect(events.filter(event => event.type === 'error')).toEqual([]);
   });
 
-  it('rejects an evidence-free autonomous BLOCKED marker once', async () => {
+  it('rejects an evidence-free autonomous BLOCKED marker once without learning global lessons from it', async () => {
     llm.create
       .mockResolvedValueOnce(mockStopStream('BLOCKED: I am stuck.'))
-      .mockResolvedValueOnce(mockStopStream('BLOCKED: `npm test` failed with exit code 1 and stderr reported a missing module.'))
       .mockResolvedValueOnce(mockStopStream('BLOCKED: `npm test` failed with exit code 1 and stderr reported a missing module.'));
 
     const res = await app.invoke('POST', '/api/chat', {
@@ -3095,13 +3133,11 @@ describe('POST /api/chat lifecycle hooks', () => {
       },
     });
 
-    expect(llm.create).toHaveBeenCalledTimes(3);
+    expect(llm.create).toHaveBeenCalledTimes(2);
     expect(llm.create.mock.calls[1][0].messages.some(message =>
       message.role === 'user' && /without concrete blocker evidence/.test(message.content)
     )).toBe(true);
-    expect(llm.create.mock.calls[2][0].messages.some(message =>
-      message.role === 'system' && /extract durable lessons/.test(message.content)
-    )).toBe(true);
+    expect(parseSse(res.chunks).some(event => event.type === 'task_result' && event.status === 'BLOCKED')).toBe(true);
   });
 
   it('separates narrated tool rounds from the next model response', async () => {

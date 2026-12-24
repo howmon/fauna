@@ -88,6 +88,7 @@
     "pdf-to-img": "^6.1.0",
     "playwright-core": "1.66.0-alpha-2026-11-18",
     "qrcode": "^1.5.4",
+    "saxes": "^5.0.1",
     "sharp": "^0.34.5",
     "sherpa-onnx-node": "^1.13.3",
     "turndown": "^7.2.2",
