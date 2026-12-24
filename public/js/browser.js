@@ -84,6 +84,7 @@ function getActiveWebview(convId) {
 function _renderTabBar() {
   var bar = document.getElementById('browser-tab-bar');
   if (!bar) return;
+  _renderHarButton();
   var addBtn = document.getElementById('browser-tab-add');
   bar.querySelectorAll('.browser-tab').forEach(function(el) { el.remove(); });
   var tabs = _getConvTabs();
@@ -432,6 +433,75 @@ function browserForward() {
 function browserRefresh() {
   var wv = getActiveWebview();
   if (wv) wv.reload();
+}
+
+const _harRecordings = new WeakMap();
+
+globalThis.faunaApp?.onBrowserHarStopped?.((id, reason) => {
+  for (const browser of Object.values(_browserTabsByConv)) {
+    const wv = browser.tabs.find(tab => _harRecordings.get(tab.wv) === id)?.wv;
+    if (!wv) continue;
+    if (reason === 'expired') _harRecordings.delete(wv);
+    if (wv === getActiveWebview()) {
+      _renderHarButton();
+      _showToast(reason === 'expired'
+        ? 'Fauna discarded the unsaved recording after 24 hours.'
+        : 'Recording stopped because storage is unavailable. Select Stop within 24 hours to save it.', true);
+    }
+    break;
+  }
+});
+
+function _renderHarButton() {
+  const button = document.getElementById('bp-har');
+  if (!button || globalThis.faunaApp?.browserApiVersion !== 1) return;
+  const wv = getActiveWebview();
+  const active = _harRecordings.has(wv);
+  button.style.display = wv ? '' : 'none';
+  button.classList.toggle('active', active);
+  button.title = active ? 'Stop and save redacted HAR' : 'Record redacted network traffic (HAR)';
+  button.setAttribute('aria-label', button.title);
+  button.setAttribute('aria-pressed', String(active));
+  button.firstElementChild.className = active ? 'ti ti-player-stop' : 'ti ti-player-record';
+}
+
+async function browserToggleHar() {
+  const wv = getActiveWebview();
+  if (!wv) return;
+  const button = document.getElementById('bp-har');
+  const recording = _harRecordings.has(wv);
+  button.disabled = true;
+  try {
+    if (recording) _harRecordings.delete(wv);
+    const guestId = wv.getWebContentsId();
+    const result = await window.faunaApp.browserHar(guestId, recording ? 'save' : 'start');
+    if (!result.ok) {
+      if (result.code === 'cancelled') return _showToast('Network capture discarded.');
+      const messages = {
+        trace_busy: 'A network trace is already running on this tab.',
+        unsupported_target: 'Open an HTTP or HTTPS page before recording.',
+        trace_unavailable: 'The capture is no longer available. Start a new recording.',
+        low_disk_space: 'Not enough free disk space for network capture.',
+        storage_unavailable: 'Temporary storage is unavailable for network capture.',
+        save_failed: 'Could not save the HAR file.',
+      };
+      if (result.retry) _harRecordings.set(wv, guestId);
+      const message = messages[result.code] || 'This tab is unavailable for network recording.';
+      return _showToast(message + (result.retry ? ' Select Stop within 24 hours to retry saving.' : ''), true);
+    }
+    if (recording) {
+      _showToast(`${result.stopped ? 'Recording stopped early. ' : ''}Saved ${result.count} redacted HAR entries. Dropped: ${result.dropped}. Pending: ${result.pending}.`);
+    } else {
+      _harRecordings.set(wv, guestId);
+      _showToast('Recording this tab. Select Stop to save a redacted HAR.');
+    }
+  } catch (error) {
+    console.warn('[browser-har] Capture failed:', error.name);
+    _showToast('Network recording failed. Check that the tab is still open.', true);
+  } finally {
+    button.disabled = false;
+    _renderHarButton();
+  }
 }
 
 function _checkAntibotChallenge() {

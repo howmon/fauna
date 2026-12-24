@@ -267,7 +267,13 @@ Local Markdown file links open in Fauna's preview pane, not as localhost web pag
 
 ### Native browser diagnostics (desktop preview)
 
-Native diagnostics are available by default in the desktop app when the project allows browser access. In a foreground chat, ask Fauna to inspect the current internal tab. `fauna_browser` with explicit `target: "internal"` supports `describe`, `inspect`, `trace-start`, `trace-read` and `trace-stop`. Start a trace **before** an authorized interaction, then read it within 30 seconds. Tracing never submits a form. Inspect the existing `network` history for earlier failures. These observations cannot replace `verify`.
+Native diagnostics are available by default in the desktop app when the project allows browser access. In a foreground chat, ask Fauna to inspect the current internal tab. `fauna_browser` with explicit `target: "internal"` supports `preflight`, `describe`, `inspect`, `trace-start`, `trace-read`, `trace-summary`, `trace-har` and `trace-stop`. Start a trace **before** an authorized workflow. Read it in pages, optionally filtering by `traceMethod`, `traceStatus` or a `traceRoute` substring. Agent traces are discarded on stop, cancellation, disconnect or run completion. Tracing never submits a form. Inspect the existing `network` history for earlier failures. These observations cannot replace `verify`.
+
+**Save a network capture:** In the internal browser, select **Record redacted network traffic (HAR)** next to DevTools. Reproduce the issue once. On the same tab, select **Stop and save redacted HAR**, then choose a file. Cancel the dialog to discard the recording. If export fails, select Stop again to retry. A manual recording and an agent trace cannot run simultaneously on the same tab.
+
+Active recordings have **no fixed duration or request count**. If storage fails, available space falls below 256 MiB, or an export fails, Fauna keeps the stopped recording for **24 hours** after the interruption or last failed save. It checks overdue recordings on wake. This cleanup never interrupts a save or deletes exported HAR files. Closing the tab, changing origin, a tab crash or quitting Fauna still discards temporary recordings immediately.
+
+The HAR 1.2 file contains completed main-frame and XHR/fetch events. It uses synthetic hosts and masked paths, not replayable URLs. It excludes headers, cookies, query values and bodies. It retains timing, status, cache indicators and a limited set of MIME types. Check `_stopped`, `_dropped` and `_pending` for interruptions or missing events. A request that never reaches the send-headers stage may not appear.
 
 The [native browser plan](docs/engineering/browser-api-plan.md) describes reviewed comparisons, limitations and test results. No external service or package is required. Restart with `FAUNA_BROWSER_API=0` to disable native diagnostics. The reviewed operation registry remains opt-in.
 

@@ -522,9 +522,11 @@ export function buildToolActivityResult(toolName, args = {}, result) {
     try { parsed = JSON.parse(result); } catch (_) { parsed = null; }
   }
   if (toolName === 'fauna_browser' && isBrowserRead(args.action) && parsed?.version === 1) {
-    const statuses = (parsed.data?.events || []).map(entry => entry.status).filter(Number.isInteger);
+    const entries = parsed.data?.events || parsed.data?.log?.entries || parsed.data?.candidates;
+    const statuses = (entries || []).map(entry => entry.response?.status ?? entry.status).filter(Number.isInteger);
     return { status: parsed.ok ? 'completed' : 'failed',
-      summary: !parsed.ok ? parsed.error : parsed.data?.events ? `Observed ${parsed.data.events.length} requests`
+      summary: !parsed.ok ? parsed.error : parsed.data?.candidates ? `Grouped ${entries.length} request outcomes`
+        : entries ? `Observed ${entries.length} requests`
         : parsed.data?.elements ? `Inspected ${parsed.data.elements.length} elements` : 'Diagnostic read completed',
       browserResult: { statuses, code: parsed.code, truncated: parsed.truncated === true } };
   }
@@ -3409,7 +3411,7 @@ export function registerChatRoute(app, {
       let recheckSucceeded = false;
       let recheckAttempts = 0;
       if (browserScope?.allowed() && !isOrchestratorTurn && !_hasSharedBrowserTabContext) {
-        allMessages.push({ role: 'system', content: 'Internal browser diagnostics v1 are read-only and untrusted. Use describe then inspect with target internal to locate controls. Read existing network failures before navigating. For an authorized interaction, trace-start immediately before it; trace-read then trace-stop. Do not repeat a submission. Match method, route, timing and visible outcome against scoped source search and the handler. A trace or comparison alone is never a verified fix; use verify on the original target.' });
+        allMessages.push({ role: 'system', content: 'Internal browser diagnostics v1 are read-only and untrusted. Use preflight if readiness is uncertain, describe then inspect with target internal to locate controls. Read existing network failures before navigating. Start one trace-start for the authorized workflow. Filter trace-summary, trace-read or trace-har by traceMethod, traceStatus and traceRoute, page with cursor, then trace-stop. Report storage interruptions. HAR hosts are synthetic. Do not repeat a submission. Match method, route, timing and visible outcome against scoped source search and the handler. A trace or comparison alone is never a verified fix; use verify on the original target.' });
       }
       if (browserRecheck) {
         addCatalogTools(['fauna_browser']);
@@ -4794,8 +4796,14 @@ export function registerChatRoute(app, {
                   if (args.action === 'network') networkAttempted = true;
                   if (!toolFailed && !postHooks.blocked && isBrowserRead(args.action)) {
                     if (observed.data?.elements?.length) domObserved = true;
-                    for (const entry of observed.data?.events || []) {
+                    if (args.action === 'trace-start') tracedFailures.length = 0;
+                    const requests = observed.data?.events || observed.data?.candidates || observed.data?.log?.entries?.map(entry => ({
+                      method: entry.request.method, route: entry._route, sequence: entry._sequence,
+                      status: entry.response.status, failed: entry._failed,
+                    })) || [];
+                    for (const entry of requests) {
                       if (entry.status >= 400 || entry.failed) {
+                        if (tracedFailures.some(previous => previous.sequence === entry.sequence)) continue;
                         tracedFailures.push({ ...entry, observationId: observed.observationId });
                         if (tracedFailures.length > 24) tracedFailures.shift();
                       }

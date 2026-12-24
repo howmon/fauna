@@ -92,6 +92,12 @@ contextBridge.exposeInMainWorld('faunaApp', {
     return ipcRenderer.invoke('fauna:browser-network', id);
   },
   browserApiVersion: process.env.FAUNA_BROWSER_API === '0' ? 0 : 1,
+  browserHar(id, action) {
+    return ipcRenderer.invoke('fauna:browser-har', id, action);
+  },
+  onBrowserHarStopped(callback) {
+    ipcRenderer.on('fauna:browser-har-stopped', (_event, id, reason) => callback(id, reason));
+  },
   browserRead(message) {
     return ipcRenderer.invoke('fauna:browser-read', message);
   },

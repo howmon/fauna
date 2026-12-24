@@ -18,7 +18,7 @@ import { createSelfUpdater } from './lib/self-updater.js';
 import { installV8SafetyFlags, V8_SAFETY_MODE } from './lib/v8-runtime-guard.js';
 import { nativeHttpsFetch } from './server/copilot/native-https-fetch.js';
 import { classifyWindowNavigation, loadWindowWhenReady } from './lib/window-startup.js';
-import { createBrowserNetwork } from './lib/browser-network.js';
+import { createBrowserNetwork, handleBrowserHar } from './lib/browser-network.js';
 import { browserApi } from './lib/browser-api.js';
 
 process.noDeprecation = true;
@@ -39,6 +39,8 @@ const PORT      = 3737;
 const browserApiEnabled = process.env.FAUNA_BROWSER_API !== '0';
 const browserNetwork = createBrowserNetwork({ tracing: browserApiEnabled });
 if (browserApiEnabled) {
+  ipcMain.handle('fauna:browser-har', (event, id, action) =>
+    handleBrowserHar(browserNetwork, BrowserWindow.fromWebContents(event.sender), dialog, event, id, action));
   ipcMain.handle('fauna:browser-read', (event, message) => {
     if (event.senderFrame !== event.sender.mainFrame) return false;
     return browserApi.receive(event.sender, browserNetwork, message);
@@ -1353,6 +1355,7 @@ app.whenReady().then(async () => {
       }
     });
     const wakeChats = () => {
+      browserNetwork.purgeExpired();
       chatWake.resume();
       for (const win of windows) {
         if (!win.isDestroyed()) win.webContents.send('fauna:chat-wake');
@@ -1515,6 +1518,7 @@ app.on('window-all-closed', () => {
 // reconnect loop) cannot keep the process alive and cause a phantom restart.
 app.on('before-quit', () => {
   app.isQuitting = true;
+  browserNetwork.close();
   if (app.hasSingleInstanceLock()) {
     try { prepareChatShutdown(app.quittingForUpdate === true); }
     catch (error) { console.error('[chat] Could not checkpoint active chats:', error.message); }

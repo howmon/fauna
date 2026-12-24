@@ -7,7 +7,7 @@ import { pathToFileURL } from 'node:url';
 import { chromium, _electron } from 'playwright-core';
 import { passedBrowserVerification } from '../lib/browser-verification.js';
 import { createServer } from 'node:http';
-import { createHash } from 'node:crypto';
+import { createHash, randomInt } from 'node:crypto';
 
 async function openGuestWindow(app, native = false) {
   await app.firstWindow();
@@ -24,6 +24,9 @@ async function openGuestWindow(app, native = false) {
       Object.assign(globalThis.fixture, { api, scope });
       ipcMain.handle('fauna:browser-read', (event, message) =>
         event.senderFrame === event.sender.mainFrame && api.receive(event.sender, network, message));
+      const dialog = { showSaveDialog: async () => ({ canceled: false, filePath: globalThis.fixture.harPath }) };
+      ipcMain.handle('fauna:browser-har', (event, id, action) =>
+        load(modulePath).handleBrowserHar(network, BrowserWindow.fromWebContents(event.sender), dialog, event, id, action));
     }
     await win.loadURL('about:blank');
   }, { modulePath: path.resolve('lib/browser-network.js'), native, preload: native ? path.resolve('main-preload.js') : undefined });
@@ -34,6 +37,7 @@ async function invoiceFixture() {
   const counters = { lookups: 0, submissions: 0 };
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'fauna-invoice-')));
   const template = path.join(root, 'amount.html');
+  let invoiceHits = 0;
   fs.writeFileSync(template, '<td>0</td>');
   const server = createServer((req, res) => {
     const url = new URL(req.url, 'http://localhost');
@@ -56,7 +60,8 @@ async function invoiceFixture() {
       res.writeHead(404);
       return res.end();
     }
-    res.writeHead(200, { 'Content-Type': 'text/html' });
+    invoiceHits++;
+    res.writeHead(200, { 'Content-Type': 'text/html', 'Cache-Control': 'no-store' });
     res.end(`<form method="post" action="/invoice${url.searchParams.has('missing') ? '?missing' : ''}">
       <button>Submit</button></form><output id="status"></output>
       <table><tr id="invoice18">${url.searchParams.has('fixed') ? '<td>150000</td>' : fs.readFileSync(template, 'utf8')}</tr>
@@ -82,7 +87,7 @@ async function invoiceFixture() {
       </script>`);
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  return { origin: `http://127.0.0.1:${server.address().port}`, counters, server, root, template };
+  return { origin: `http://127.0.0.1:${server.address().port}`, counters, server, root, template, get invoiceHits() { return invoiceHits; } };
 }
 
 it.runIf(process.platform === 'darwin')('keeps invoice diagnostics on the originating guest across two projects and four tabs', async () => {
@@ -98,6 +103,8 @@ it.runIf(process.platform === 'darwin')('keeps invoice diagnostics on the origin
       var state = { currentId: 'b' }, _isElectronRenderer = true, _browserTabsByConv = {}, _domReadyWebviews = new WeakSet();
       var conversations = { a: { projectId: 'a', _activeRunId: 'run', _activeTurnId: 'turn' }, b: { projectId: 'b' } };
       function getConv(id) { return conversations[id]; }
+      function _showToast(message) { window.lastToast = message; }
+      ${source.slice(source.indexOf('const _harRecordings'), source.indexOf('function _checkAntibotChallenge'))}
       ${source.slice(source.indexOf('function _getConvBrowser('), source.indexOf('function _renderTabBar('))}
       ${source.slice(source.indexOf('function _waitForDomReady'), source.indexOf('function _mapBrowserActionToExtAction'))}
       ${source.slice(source.indexOf('async function executeBrowserAction('), source.indexOf("\nif (typeof window !== 'undefined' && window.faunaApp?.onBrowserTool)"))}
@@ -126,6 +133,7 @@ it.runIf(process.platform === 'darwin')('keeps invoice diagnostics on the origin
         void win.webContents.executeJavaScript(`handleBrowserRead(${JSON.stringify(ticket)},'a','run','turn')`);
       }, new AbortController().signal);
     }, args);
+    expect(await nativeRead({ action: 'preflight' })).toMatchObject({ data: { trace: 'available', route: '/invoice' } });
     const field = await nativeRead({ action: 'inspect', selector: '#unit' });
     expect(field).toMatchObject({ ok: true, version: 1, data: { elements: [{ tag: 'select', options: 2, formMethod: 'post' }] } });
     const description = await nativeRead({ action: 'describe' });
@@ -146,6 +154,12 @@ it.runIf(process.platform === 'darwin')('keeps invoice diagnostics on the origin
     expect(projects.map(p => p.counters)).toEqual([{ lookups: 1, submissions: 0 }, { lookups: 1, submissions: 0 }]);
     const trace = await nativeRead({ action: 'trace-read' });
     expect(trace.data.events).toContainEqual(expect.objectContaining({ method: 'GET', route: '/charges', status: 404 }));
+    const har = await nativeRead({ action: 'trace-har' });
+    expect(har.data.log.entries).toContainEqual(expect.objectContaining({
+      request: expect.objectContaining({ url: 'https://app.invalid/charges' }),
+      response: expect.objectContaining({ status: 404 }),
+    }));
+    expect(passedBrowserVerification(har)).toBe(false);
     for (const [index, status] of [[0, '422'], [1, '404']]) {
       await page.evaluate(async id => {
         _setConvActiveTabId(id, 'a');
@@ -173,11 +187,11 @@ it.runIf(process.platform === 'darwin')('keeps invoice diagnostics on the origin
     await page.evaluate(id => _setConvActiveTabId(id, 'a'), ids[0]);
     const { root, template, origin } = projects[0];
     const hash = file => createHash('sha256').update(fs.readFileSync(file)).digest('hex');
-    const review = async version => {
+    const review = async (version, expected = 150000) => {
       const file = path.join(root, 'browser-operations.json');
       fs.writeFileSync(file, JSON.stringify([{ id: 'amount', version, role: 'public', reviewed: true, reviewer: 'fixture',
         expires: new Date(Date.now() + 60000).toISOString(), workspace: root, projectId: 'a', origin,
-        path: '/invoice', selector: '#invoice18 td', expected: 150000, source: 'amount.html', sha256: hash(template) }]));
+        path: '/invoice', selector: '#invoice18 td', expected, source: 'amount.html', sha256: hash(template) }]));
       await app.evaluate((_, { root, digest }) => {
         process.env.FAUNA_BROWSER_REGISTRY = '1';
         process.env.FAUNA_BROWSER_REGISTRY_SHA256 = digest;
@@ -188,13 +202,39 @@ it.runIf(process.platform === 'darwin')('keeps invoice diagnostics on the origin
     const compare = version => nativeRead({ action: 'read-operation', operation: 'amount', version });
     expect((await nativeRead({ action: 'operations' })).data.items).toEqual([{ id: 'amount', version: 1 }]);
     expect(await compare(1)).toMatchObject({ ok: true, data: { matches: false } });
+    const hitsBefore = projects[0].invoiceHits;
+    const harPath = path.join(root, 'invoice.har');
+    await app.evaluate((_, file) => { globalThis.fixture.harPath = file; }, harPath);
+    await page.evaluate(async () => {
+      document.body.insertAdjacentHTML('beforeend', '<button id="bp-har"><i></i></button>');
+      state.currentId = 'a';
+      await browserToggleHar();
+    });
+    expect(await page.locator('#bp-har').getAttribute('aria-pressed')).toBe('true');
     fs.writeFileSync(template, '<td>150000</td>');
     expect(await compare(1)).toMatchObject({ ok: false, code: 'invalid_registry' });
     await page.evaluate(url => getActiveWebview('a').loadURL(url), origin + '/invoice');
+    expect(projects[0].invoiceHits).toBe(hitsBefore + 1);
+    await page.evaluate(() => browserToggleHar());
+    expect(await page.locator('#bp-har').getAttribute('aria-pressed')).toBe('false');
+    const saved = JSON.parse(fs.readFileSync(harPath, 'utf8'));
+    expect(saved.log.entries).toContainEqual(expect.objectContaining({
+      request: expect.objectContaining({ url: 'https://app.invalid/invoice' }),
+      response: expect.objectContaining({ status: 200 }), _cached: false,
+    }));
+    expect(JSON.stringify(saved)).not.toContain(origin);
     await review(2);
     expect(await compare(1)).toMatchObject({ ok: false, code: 'operation_unavailable' });
     expect(await compare(2)).toMatchObject({ ok: true, data: { matches: true } });
     expect((await read('a', '#invoice18 td')).text).toBe('150000');
+    const freshAmount = randomInt(150001, 999999);
+    fs.writeFileSync(template, `<td>${freshAmount}</td>`);
+    await review(3, freshAmount);
+    expect(await compare(3)).toMatchObject({ ok: true, data: { matches: false } });
+    await page.evaluate(url => getActiveWebview('a').loadURL(url), origin + '/invoice');
+    expect(projects[0].invoiceHits).toBe(hitsBefore + 2);
+    expect(await compare(3)).toMatchObject({ ok: true, data: { matches: true } });
+    expect((await read('a', '#invoice18 td')).text).toBe(String(freshAmount));
     if (process.env.FAUNA_BROWSER_BENCH === '1') {
       await expect.poll(async () => (await nativeRead({ action: 'inspect', selector: '#unit' })).ok).toBe(true);
       const samples = { legacy: [], native: [] };
