@@ -246,6 +246,25 @@ describe('host-observed requirement coverage', () => {
     expect(verify(restored).ok).toBe(false);
   });
 
+  it('corrects a never-existent guessed source only after inspection and requires a fresh check', () => {
+    const actual = path.join(root, 'Settings.mjs');
+    fs.writeFileSync(actual, 'export const value = 1;');
+    const guessed = { ...requirement, files: ['library.mjs', 'Guessed.mjs'] };
+    const corrected = { ...requirement, files: ['library.mjs', 'Settings.mjs'] };
+    coverage.update([guessed]);
+    observe(coverage, 'old');
+    expect(coverage.update([corrected]).ok).toBe(false);
+    coverage.observeFile(actual);
+    expect(coverage.update([corrected]).ok).toBe(true);
+    expect(coverage.update([{ id: requirement.id, status: 'verified', evidenceIds: ['old'] }]).ok).toBe(false);
+    observe(coverage);
+    expect(coverage.update([{ id: requirement.id, status: 'verified', evidenceIds: ['test'] }]).coverage.complete).toBe(true);
+    const pinned = createTaskCoverage({ root, currentRequest: 'Check Guessed.mjs' });
+    pinned.update([guessed]);
+    pinned.observeFile(actual);
+    expect(pinned.update([corrected]).ok).toBe(false);
+  });
+
   it('identifies a deleted registered test fixture instead of suggesting unchanged runner retries', () => {
     const testFile = path.join(root, 'library.test.mjs');
     fs.writeFileSync(testFile, "import './library.mjs';");

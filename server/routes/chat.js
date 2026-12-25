@@ -107,12 +107,12 @@ import { buildDesignTaskContext } from '../../design-prompts.js';
 import { formatImageAssetContext, persistConversationImageAssets } from '../lib/attachment-assets.js';
 import { projectCapabilities } from '../lib/capability-projection.js';
 import { correctedPreflight, deploymentObservation, detectAutoVerifyCommand, resolveBrowserExtensionRoot, resolveVerificationRoot, validationCommandKeys } from '../../lib/verification-command.js';
-import { ACTION_APPROVALS, browserFollowUp, buildTaskRequirements, isImplementationIntent, isLocalDisplayDefect, orchestrationApproval, reportedPageIssue, submissionFailure, TASK_FIDELITY_RULES } from '../lib/task-requirements.js';
+import { ACTION_APPROVALS, asksAboutPriorTurns, browserFollowUp, buildTaskRequirements, isImplementationIntent, isLocalDisplayDefect, orchestrationApproval, reportedPageIssue, submissionFailure, TASK_FIDELITY_RULES } from '../lib/task-requirements.js';
 import { createDefectEvidence } from '../lib/defect-evidence.js';
 import { freshGradleReport, isFocusedTestCommand, phpTestPreflight, testIdentity, scenarioHints } from '../lib/scenario-tests.js';
 import { getWorkspaceIndexAsync } from '../../lib/workspace-index.js';
 import { testOutcome } from '../../lib/test-results.js';
-import { coverageContext, createTurnRecovery, EDIT_ACTION, projectCapabilitiesFor, projectRecovery, resumeVerification, verifiedExistingBehavior } from '../lib/turn-recovery.js';
+import { batchUpdateReceipt, coverageContext, createTurnRecovery, EDIT_ACTION, projectCapabilitiesFor, projectRecovery, resumeVerification, verifiedExistingBehavior } from '../lib/turn-recovery.js';
 import { executionRecoveryHint } from '../lib/execution-recovery.js';
 import { isUiChange, passedBrowserVerification as validBrowserEvidence } from '../../lib/browser-verification.js';
 import { browserWebEvidence } from '../../lib/web-evidence.js';
@@ -1175,9 +1175,10 @@ export function registerChatRoute(app, {
         return;
       }
     }
-    const autonomousMode = (bodyAutonomousMode === true || bodyAutonomousMode === false)
+    const retrospective = !bodyHeadlessTask && !isDelegation && !isProjectSearch && asksAboutPriorTurns(messages);
+    const autonomousMode = !retrospective && ((bodyAutonomousMode === true || bodyAutonomousMode === false)
       ? bodyAutonomousMode
-      : _projectAutonomous;
+      : _projectAutonomous);
 
     // Acceptance criteria + QA gate (only meaningful when autonomousMode).
     // Per-conversation override wins; otherwise fall back to project record.
@@ -1700,6 +1701,12 @@ export function registerChatRoute(app, {
       const taskRequirements = buildTaskRequirements(messages, storedConversation, unfinished ? previousRun.taskContext : null, { resumeSignIn });
       const investigation = !noTools && !statusOnlyTurn && !isDelegation && !isolateContext && !isProjectSearch && !isCLI
         && taskRequirements.investigation;
+      const batchUpdate = !investigation && !taskRequirements.readOnly && !isDelegation
+        && /^(?:please )?(?:update all (?:users?|accounts?|records?|rows?|entries)\b|retry (?:\w+ ){1,3}update[.! ]*$)/i.test(taskRequirements.intent);
+      let batchReceipt = null;
+      const priorBatch = batchUpdate && /^retry\b/i.test(taskRequirements.state.currentRequest)
+        && previousRun?.agentName === (agentName || null)
+        && previousRun?.taskScope?.root === verificationProjectRoot && previousRun.batchReceipt;
       const pageIssue = !statusOnlyTurn && !isDelegation && reportedPageIssue(taskRequirements.intent);
       const routeReport = pageIssue?.symptom === '404' && !isImplementationIntent(taskRequirements.intent);
       const failedSubmission = submissionFailure(taskRequirements.intent);
@@ -2005,6 +2012,9 @@ export function registerChatRoute(app, {
         // Baked into every conversation (skipped for delegation sub-agents to save tokens —
         // the orchestrator already enforces these and re-stating them in delegates wastes context).
         (isDelegation || (isolateContext && noTools)) ? '' : FAUNA_CORE_GUIDELINES,
+        retrospective ? 'Explain the delay from the conversation history. Distinguish observed facts from inference. Do not repeat the task, disclose secrets or claim new verification.' : '',
+        batchUpdate ? 'This is an application data operation, not a source edit. Check current state before repeating any prior write. If the requested state already holds, report it without rewriting records. Verify the actual data, not an unrelated test suite. Return only aggregate counts; never print credentials or hashes.' : '',
+        priorBatch ? 'The previous command reported a checked update. On this retry, inspect current state first. Do not replay the change to produce evidence.' : '',
         requestProfile.feature === 'plan' ? 'Deliver the requested plan now. Recommend a default for unresolved design choices, explain assumptions and alternatives, and keep implementation separate.'
           : requestProfile.feature === 'delegated' ? 'The user delegated implementation choices. Choose a sensible approach within the requested scope, implement it and verify it. Do not stop at a recap of previous work.' : '',
         smartAgentV2 && !noTools && !requestProfile.literature && (requestProfile.experiment || requestProfile.localResearchOnly)
@@ -3282,6 +3292,7 @@ export function registerChatRoute(app, {
       let networkAttempted = !!failedMethod;
       let domObserved = false;
       let inconclusiveBrowserRead = false;
+      let navigationNeedsSnapshot = false;
       let evaluationFallback = false;
       let browserAccessBlocked = false;
       let networkRetryIssued = false;
@@ -3826,6 +3837,7 @@ export function registerChatRoute(app, {
       let inspectionSucceeded = false;
       const answeringQuestion = requestProfile.turnIntent === 'answer' && !requiresImplementation && !approval;
       const hasDoneEvidence = () => qaRan || deployResultSummary?.ok || validationToolUsed
+        || (!!batchReceipt && !codeMutationUsed && !browserVerificationRequired)
         || (answeringQuestion && inspectionSucceeded && !codeMutationUsed && !browserVerificationRequired)
         || passedBrowserVerification(browserVerification) || (toolCallCount > 0 && !toolFailureObserved)
         || (taskCoverage?.hasItems() && taskCoverage.report().complete);
@@ -4091,7 +4103,7 @@ export function registerChatRoute(app, {
           delete params.tools;
           delete params.tool_choice;
         }
-        if (statusOnlyTurn) {
+        if (statusOnlyTurn || retrospective) {
           delete params.tools;
           delete params.tool_choice;
         }
@@ -4560,6 +4572,8 @@ export function registerChatRoute(app, {
               let preflight = null;
               if (toolName === 'fauna_ask_user_decision') {
                 preflight = defect.handoff([args.title, args.prompt].join(' '), diagnosticOptions(params.tools));
+              } else if ((batchReceipt || priorBatch) && runsCommand && /->update\s*\(/.test(args.command)) {
+                preflight = 'The application already reported an update. Inspect the current state without repeating the write.';
               } else if (investigation && toolName === 'fauna_plan' && args.workItems?.length && !taskCoverage?.hasItems()) {
                 preflight = 'Use diagnostic plan steps without implementation workItems. Record the observed mismatch, not a verified repair.';
               } else if (investigation?.recreate && toolName === 'fauna_plan' && !scenarioCheckAttempted
@@ -4944,6 +4958,7 @@ export function registerChatRoute(app, {
               if (toolName === 'fauna_read_file' && !toolFailed && !postHooks.blocked) {
                 sourceInspected = true;
                 const inspected = activityResult.paths?.[0];
+                if (inspected) taskCoverage?.observeFile(inspected);
                 if (investigation && scenarioTestsAllowed && inspected && /Test\.php$/i.test(inspected)
                   && catalogPolicyAllows('fauna_file_search') && catalogPolicyAllows('fauna_shell_exec')) {
                   phpSetup = phpTestPreflight(verificationProjectRoot, inspected, managedShellProfile.env.PATH);
@@ -4956,6 +4971,14 @@ export function registerChatRoute(app, {
                 let observed;
                 try { observed = JSON.parse(originalToolContent); }
                 catch { observed = { ok: false, error: 'No structured execution result.' }; }
+                if (batchUpdate && toolName === 'fauna_shell_exec' && !toolFailed && !postHooks.blocked && !batchReceipt) {
+                  batchReceipt = batchUpdateReceipt(args.command, observed, priorBatch);
+                  if (batchReceipt) {
+                    if (durableRunId) runStore.update(durableRunId, { batchReceipt });
+                    toolContent += '\n[Host] The application reported a matching batch outcome. Do not repeat the write or edit project files. Distinguish application output from independent verification. Report only aggregate results.';
+                    actionResultCache.invalidate(actionCacheScope, toolName);
+                  }
+                }
                 if (answeringQuestion && !toolFailed && !postHooks.blocked) {
                   if (toolName === 'fauna_read_file') inspectionSucceeded ||= !!observed?.content?.trim();
                   if (toolName === 'fauna_grep' || toolName === 'fauna_workspace_search') inspectionSucceeded ||= observed?.count > 0;
@@ -4979,6 +5002,7 @@ export function registerChatRoute(app, {
                     ((['snapshot', 'extract'].includes(args.action) && (observed.matched > 0 || observed.text?.trim()))
                       || (args.action === 'verify' && recordVerified))) outcomeRead = true;
                   if (['navigate', 'switch_tab', 'close_tab', 'open_tab'].includes(args.action)) {
+                    navigationNeedsSnapshot = args.action === 'navigate' && !toolFailed && observed?.ok === true;
                     domObserved = false;
                     inconclusiveBrowserRead = false;
                   }
@@ -5000,6 +5024,7 @@ export function registerChatRoute(app, {
                       }
                     }
                   }
+                  if (['snapshot', 'extract', 'verify', 'inspect'].includes(args.action)) navigationNeedsSnapshot = false;
                   if (args.action === 'verify' && passedBrowserVerification(browserVerification)) inconclusiveBrowserRead = false;
                   if (!toolFailed && !postHooks.blocked && args.action === 'snapshot' && observed?.matched > 0) {
                     domObserved = true;
@@ -5325,7 +5350,7 @@ export function registerChatRoute(app, {
               args.command ||= 'npm test';
               args.cwd ||= verificationProjectRoot;
             }
-            if (toolName === 'fauna_shell_exec' && (httpDiagnosis || /\bssh\s/.test(args.command)
+            if (toolName === 'fauna_shell_exec' && (batchUpdate || httpDiagnosis || /\bssh\s/.test(args.command)
               || ((defect.incident || taskCoverage?.hasItems() || /^(?:sha256sum|shasum -a 256) /.test(args.command))
                 && _isValidationShellCommand(args.command)))) {
               args.structured = true;
@@ -5557,7 +5582,7 @@ export function registerChatRoute(app, {
           // Count only after all parallel results settle. Plans and substeps
           // alone cannot reset the guard or satisfy verification.
           silentBursts = preambleForCtx || roundAdvanced ? 0 : silentBursts + 1;
-          const recoveryTool = !requiresUserActionThisTurn && !defect.incident && _writeIntentTurn && !mutatingToolUsed
+          const recoveryTool = !batchUpdate && !requiresUserActionThisTurn && !defect.incident && _writeIntentTurn && !mutatingToolUsed
             && !taskCoverage?.hasItems()
             && (!requiresImplementation || managementToolUsed || (inspectionResults.size > 0 && !redirectedSearch))
             && !mutationRecoveryAttempted && llmSupports.tools
@@ -5774,6 +5799,13 @@ export function registerChatRoute(app, {
             scenarioCheckIssued = true;
             addCatalogTools(['fauna_shell_exec']);
             retry('SCENARIO_CHECK', 'Run a focused existing isolated test for the reported inputs if safe. Otherwise trace those values through the actual source and explain what prevents execution. ' + scenarioGuidance + phpGuidance());
+          } else if (navigationNeedsSnapshot && !browserAccessBlocked && !requiresUserActionThisTurn && !isOrchestratorTurn
+            && !_hasSharedBrowserTabContext && !toolsLockedForFinalResponse && params.tools?.length && catalogPolicyAllows('fauna_browser')
+            && /^BLOCKED:/im.test(visible) && /\b(?:DOM|controls|page state|page content)\b/i.test(visible)) {
+            navigationNeedsSnapshot = false;
+            pendingBrowserDiagnostic = 'dom';
+            forceToolChoice = 'fauna_browser';
+            retry('DOM_SNAPSHOT', 'Navigation does not return controls. Inspect the current tab with snapshot before judging DOM availability.');
           } else if (inconclusiveBrowserRead && domObserved && !browserBlocker && !browserAccessBlocked
             && !evaluationFallback && !requiresUserActionThisTurn && !isOrchestratorTurn && !_hasSharedBrowserTabContext
             && !toolsLockedForFinalResponse && params.tools?.length && catalogPolicyAllows('fauna_browser')
@@ -5912,8 +5944,10 @@ export function registerChatRoute(app, {
             send({ type: 'error', code: 'telegram_management_failed', error: 'Fauna only inspected management information; no requested change was completed. Try a more specific request.' });
             send({ type: 'done', finish_reason: 'management_incomplete' });
             continueLoop = false;
-          } else if (_writeIntentTurn && !existingBehavior && (!managementToolUsed || codeMutationUsed) && toolCallCount > 0 && !mutatingToolUsed && inspectionOnlyNudges < 2 && !/^\s*(?:BLOCKED|NEEDS-INPUT)\s*:/i.test(assistantText || '')) {
-            retry('NO_MUTATION', EDIT_ACTION);
+          } else if (_writeIntentTurn && !existingBehavior && !batchReceipt && (!managementToolUsed || codeMutationUsed) && toolCallCount > 0 && !mutatingToolUsed && inspectionOnlyNudges < 2 && !/^\s*(?:BLOCKED|NEEDS-INPUT)\s*:/i.test(assistantText || '')) {
+            retry('NO_MUTATION', batchUpdate
+              ? 'Inspect the current application state without repeating the update. Report any uncertainty. Do not make a file edit for a data operation.'
+              : EDIT_ACTION);
             // keep continueLoop = true
           } else if (completionRequested && (planRejection || pendingPlanItems.length)) {
             const items = taskPlan?.items || [];
@@ -6075,9 +6109,14 @@ export function registerChatRoute(app, {
                 : 'UI changes REQUIRE live ad-hoc fauna_browser verify: replay affected journey in-app after edits. Inspect snapshot first. Assert DOM, real theme/style or rect for layout; check console. If unavailable report BLOCKED.');
             }
           } else if (completionRequested && (autonomousMode || (requiresImplementation && !noTools) || (params.tools?.length && inspectionOnlyNudges > 0))
-            && _writeIntentTurn && !existingBehavior
+            && _writeIntentTurn && !existingBehavior && !batchReceipt
             && (!managementToolUsed || codeMutationUsed) && !mutatingToolUsed) {
-            if (inspectionOnlyNudges < 2) {
+            if (batchUpdate) {
+              const error = 'The application did not return a checked batch outcome. Inspect current state before retrying; the write may already have happened.';
+              send({ type: 'task_result', status: 'BLOCKED', content: error });
+              send({ type: 'done', finish_reason: 'verification_missing' });
+              continueLoop = false;
+            } else if (inspectionOnlyNudges < 2) {
               retry('NO_MUTATION', 'No successful mutation. Implement and validate or report BLOCKED: with cause.');
             } else {
               const error = 'Implementation blocked: no successful mutation was made for this request.';

@@ -24,7 +24,7 @@ export function featureIntent(messages, stored) {
   return delegated ? 'delegated' : 'implement';
 }
 const CONTINUATION = /^\s*(?:continue|proceed|go ahead|keep going|do it|fix|resolve|yes|ok|okay)[.! ]*$/i;
-const READ_ONLY_FOLLOWUP = /^(?:(?:please|can you|could you|would you)\s+)?(?:show|explain|describe|summarize|list|inspect|check|test|debug|compare|review|what|why|how)\b/i;
+const READ_ONLY_FOLLOWUP = /^(?:(?:please|can you|could you|would you)\s+)?(?:show|explain|describe|summarize|list|inspect|check|test|verify|debug|compare|review|what|why|how)\b/i;
 const TASK_START = /^(?:(?:please|can you|could you|would you)\s+)?(?:implement|fix|resolve|repair|build|create|write|rewrite|generate|refactor|migrate|install|remove|delete|add|update|change|modify|edit|extract|integrate|make)\b/i;
 const TASK_REFINEMENT = /^(?:please\s+)?(?:(?:attach|send|save|put|find|locate|redo|regenerate)\s+(?:it|them|that|those|this)(?:\s|[.!?]|$)|do\s+it\s+again\b|use\s+(?:(?:the|my|this|that)\s+)?(?:downloads?|documents|desktop|project)\s+folder\b|(?:fix|resolve|address|finish)\s+(?:the\s+)?remaining\b|(?:update|publish)\s+the\s+(?:pr|pull request|review)\b)/i;
 
@@ -157,10 +157,17 @@ export function explicitlyReadOnly(text) {
   return /(?:^|[.!?;,\n]\s*)(?:please )?(?:read.only|plan only|no (?:edits|changes)|(?:do not|don['’]t) (?:edit|modify|change|implement|write)(?: (?:anything|files|code|yet))?)(?=$|[.!?;,\n])|\bwithout (?:changes|editing)\s*[.!?]?$/i.test(text);
 }
 
+export function asksAboutPriorTurns(messages) {
+  const latest = messages.findLast(isUserRequest);
+  const request = textOf(latest);
+  return !!latest && messages.slice(0, messages.lastIndexOf(latest)).some(message => message.role === 'assistant')
+    && /^(?:why did (?:it|this|that|you|we)|what|how come (?:it|this|that|you|we)) (?:take|took|need|needed|require|required|waste|wasted|spend|spent) (?:so long|so much time|(?:so many|several|\w+) (?:turns?|attempts?|retries|rounds?|minutes?))(?: to (?:do|finish|complete)(?: (?:it|this|that))?)?[.!? ]*$/i.test(request);
+}
+
 export function isProjectChange(text) {
   if (explicitlyReadOnly(text)) return false;
   return /^(?:(?:please|can you|could you|would you)\s+)?(?:refactor|repair|rewrite|migrate|integrate|modify|patch|rebuild|scaffold)\s+\S/i.test(text)
-    || /^(?:(?:please|can you|could you|would you)\s+)?(?:check|inspect|investigate|review|debug)\b[^.!?\n]{0,160}\b(?:and|then)\s+(?:fix|repair|patch|implement|update)\b/i.test(text);
+    || /^(?:(?:please|can you|could you|would you)\s+)?(?:check|inspect|investigate|review|verify|debug)\b[^.!?\n]{0,160}\b(?:and|then)\s+(?:fix|repair|patch|implement|update)\b/i.test(text);
 }
 
 export function isImplementationIntent(text) {

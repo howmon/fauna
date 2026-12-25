@@ -793,6 +793,71 @@ describe('POST /api/chat lifecycle hooks', () => {
     expect(text).toContain('Only a redirect');
   });
 
+  it('answers questions about prior delays without triggering autonomous QA or demanding tools', async () => {
+    llm.supportsTools = true;
+    const answer = 'The first check used a missing input. The next attempt corrected the path.';
+    llm.create.mockImplementation(() => mockStopStream(answer));
+    const events = parseSse((await app.invoke('POST', '/api/chat', { body: {
+      autonomousMode: true, taskCwd: workspaceRoot, qa: { command: 'npm test' },
+      messages: [{ role: 'user', content: 'Inspect the update' },
+        { role: 'assistant', content: 'The first check had a missing input. The path was corrected.' },
+        { role: 'user', content: 'why did it take 3 turns to do?' }],
+    } })).chunks);
+    expect(llm.create.mock.calls[0][0].tools).toBeUndefined();
+    expect(events.filter(e => e.type === 'content').map(e => e.content).join('')).toBe(answer);
+    expect(events.some(e => e.type === 'tool_call' || e.status === 'BLOCKED')).toBe(false);
+  });
+
+  it('takes a current snapshot when navigation alone returned no DOM', async () => {
+    llm.supportsTools = true;
+    const actions = [];
+    const url = 'http://localhost:4000/';
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_browser', { action: 'navigate', url }, 'open'))
+      .mockResolvedValueOnce(mockStopStream('BLOCKED: The returned page state did not include DOM controls.'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_browser', { action: 'snapshot' }, 'dom'))
+      .mockImplementation(() => mockStopStream('The page shows a search field.'));
+    await app.invoke('POST', '/api/chat', {
+      body: { messages: [{ role: 'user', content: 'run it in the in app browser' }] },
+      onEvent(event) {
+        if (event.type !== 'client_tool_pending') return;
+        actions.push(event.args.action);
+        void app.invoke('POST', '/api/client-tool-result', { body: { callId: event.callId, result: { ok: true, url, matched: 1 } } });
+      },
+    });
+    expect(actions).toEqual(['navigate', 'snapshot']);
+    expect(llm.create.mock.calls[2][0].tool_choice.function.name).toBe('fauna_browser');
+  });
+
+  it('distinguishes checked batch results from file edits and uses a fresh readback on retry', async () => {
+    vi.stubEnv('FAUNA_SMART_AGENT_V2', '1');
+    onTestFinished(() => vi.unstubAllEnvs());
+    llm.supportsTools = true;
+    const runStore = createRunStore({ configDir: path.join(workspaceRoot, 'state') });
+    const project = path.join(workspaceRoot, 'app');
+    fs.mkdirSync(project);
+    registerChatRoute(app, { ...makeDeps(workspaceRoot), runStore });
+    const execute = vi.spyOn(shellRunner, 'runShell').mockImplementation(async ({ command }) => ({
+      ok: true, exitCode: 0, cwd: workspaceRoot, stderr: '',
+      stdout: (command.includes('->update(') ? '"updated" => 2\n' : '') + '"verified" => true\n"total" => 2\n',
+    }));
+    onTestFinished(() => execute.mockRestore());
+    const change = "php artisan tinker --execute='fixture()->update([]); fixture()->every();'";
+    const read = "php artisan tinker --execute='fixture()->every();'";
+    for (const [index, content] of ['Update all records to active', 'Retry record update'].entries()) {
+      llm.create.mockReset().mockResolvedValueOnce(mockToolCallStream('fauna_shell_exec', { command: change }, 'write'));
+      if (index) llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_shell_exec', { command: read }, 'read'));
+      llm.create.mockImplementation(() => mockStopStream('DONE: The application reports two active records.'));
+      const runId = 'batch-' + index;
+      const events = parseSse((await app.invoke('POST', '/api/chat', { body: {
+        runId, conversationId: 'batch', taskCwd: project, autonomousMode: true, messages: [{ role: 'user', content }],
+      } })).chunks);
+      expect(runStore.get(runId).batchReceipt?.source).toBe(index ? 'application-readback' : 'application-output');
+      const outcome = events.find(e => e.type === 'task_result');
+      expect(outcome?.status, outcome?.content).toBe('DONE');
+    }
+    expect(execute.mock.calls.map(([args]) => args.command)).toEqual([change, read]);
+  });
+
   it('reports a Tinker model lookup failure even when PHP exits successfully', async () => {
     llm.supportsTools = true;
     const execute = vi.spyOn(shellRunner, 'runShell').mockResolvedValue({

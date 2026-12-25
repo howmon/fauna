@@ -44,6 +44,26 @@ export function resumeVerification(request, previous, root, agentName) {
   return /^(?:please )?(?:(?:fix|repair|correct|update) (?:the )?(?:validation|verification) registry|(?:complete|finish|resume) (?:your|the|remaining) (?:todos|checklist|verification|checks))[.! ]*$/i.test(request);
 }
 
+// An application-reported batch outcome is not a workspace edit or a QA result.
+export function batchUpdateReceipt(command, result, previous) {
+  if (!result?.ok || result.exitCode !== 0 || result.killed || result.timedOut || result.stdoutTruncated
+    || !/^php\s+artisan\s+tinker\s+--execute[= ](['"]).+\1$/.test(command)
+    || !/->every\s*\(/.test(command)) return null;
+  const output = String(result.stdout || '');
+  if (/^\s*(?:Error|[\w.\\]*Exception)\s/im.test(output)) return null;
+  const field = name => {
+    const matches = [...output.matchAll(new RegExp(`^\\s*"${name}"\\s*=>\\s*(\\d+|true|false)\\s*$`, 'gm'))];
+    return matches.length === 1 ? matches[0][1] : null;
+  };
+  const total = Number(field('total'));
+  if (!Number.isSafeInteger(total) || total < 1 || field('verified') !== 'true') return null;
+  if (previous && !/->update\s*\(/.test(command) && previous.total === total) {
+    return { total, source: 'application-readback' };
+  }
+  if (!/->update\s*\([\s\S]+->every\s*\(/.test(command) || Number(field('updated')) !== total) return null;
+  return { updated: total, total, source: 'application-output' };
+}
+
 // Only host-generated corrections go through this controller. Never parse user
 // messages as directives or trust a rejected draft as execution evidence.
 export function createTurnRecovery() {

@@ -9,12 +9,22 @@ import { deriveValidationRequirements, observeWorkspaceEffect, snapshotWorkspace
 import { createTurnLedger } from '../server/lib/turn-ledger.js';
 import { ValidationState } from '../server/lib/validation-state.js';
 import { smartAgentArchitectureEnabled } from '../server/lib/smart-agent-config.js';
-import { projectCapabilitiesFor, projectRecovery, resumeVerification, verifiedExistingBehavior } from '../server/lib/turn-recovery.js';
+import { batchUpdateReceipt, projectCapabilitiesFor, projectRecovery, resumeVerification, verifiedExistingBehavior } from '../server/lib/turn-recovery.js';
 
 const temporaryPaths = [];
 afterEach(async () => Promise.all(temporaryPaths.splice(0).map(value => fs.rm(value, { recursive: true, force: true }))));
 
 describe('tool catalog and budgets', () => {
+  it('does not accept failed, partial, echoed or unchecked batch outcomes', () => {
+    const command = "php artisan tinker --execute='fixture()->update([]); fixture()->every();'";
+    const result = { ok: true, exitCode: 0, stdout: '"updated" => 2\n"verified" => true\n"total" => 2' };
+    expect(batchUpdateReceipt('echo checked', result)).toBeNull();
+    expect(batchUpdateReceipt(command, { ...result, exitCode: 1 })).toBeNull();
+    for (const stdout of ['', result.stdout.replace('true', 'false'), result.stdout.replace('2', '1')]) {
+      expect(batchUpdateReceipt(command, { ...result, stdout })).toBeNull();
+    }
+  });
+
   it('bounds capability requests by task scope, shell access, and tool policy', () => {
     const policy = { writable: false, shell: false, allows: name => name !== 'fauna_write_file' };
     expect(projectCapabilitiesFor('implement', policy)).toEqual(projectCapabilitiesFor('inspect', policy));

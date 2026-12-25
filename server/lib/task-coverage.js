@@ -33,6 +33,8 @@ export function createTaskCoverage({ root, previous = null, currentRequest = '',
   const checks = new Map();
   const pendingFiles = new Set();
   const boundFiles = new Map();
+  const provisional = new Set();
+  const inspected = new Map();
   const request = requestText(currentRequest);
   const mentionedFiles = new Set((request.match(/[\w./\\-]+/g) || []).map(word =>
     path.relative(root, path.resolve(root, word.replace(/\.$/, '')))));
@@ -106,6 +108,7 @@ export function createTaskCoverage({ root, previous = null, currentRequest = '',
     return relative;
   };
   if (previous?.root === root && Array.isArray(previous.items)) {
+    for (const file of previous.provisional || []) provisional.add(normalizeFile(file));
     for (const item of previous.items) {
       for (const file of item.files) {
         if (!item.userDeferral && (previous.pendingFiles?.includes(file)
@@ -127,8 +130,21 @@ export function createTaskCoverage({ root, previous = null, currentRequest = '',
   const deferred = item => item.userDeferral && item.files.length > 0
     && item.files.every(file => ENVIRONMENT_FILES.includes(file) || item.userDeferral.files.includes(file));
   const missingFiles = item => item.files.filter(file => !fs.existsSync(path.join(root, file)));
+  function observeFile(file) {
+    if (!provisional.size || !within(file) || !fs.existsSync(file) || !within(fs.realpathSync(file))
+      || fs.statSync(file).size > 8 * 1024 * 1024) return;
+    const name = path.relative(root, file);
+    provisional.delete(name);
+    inspected.set(name, fingerprint(name));
+  }
+  function refreshProvisional() {
+    for (const file of provisional) {
+      if (fs.existsSync(path.join(root, file)) || boundFiles.has(file)) provisional.delete(file);
+    }
+  }
   function capture() {
     bindGeneratedFiles();
+    refreshProvisional();
     if (!items.size) return {};
     const files = new Set([...items.values()].flatMap(item => item.files));
     for (const file of [...files]) {
@@ -231,6 +247,7 @@ export function createTaskCoverage({ root, previous = null, currentRequest = '',
   function update(updates) {
     try {
       bindGeneratedFiles();
+      refreshProvisional();
       if (!Array.isArray(updates) || updates.length > 256) throw new Error('workItems must be an array of at most 256 items.');
       const next = new Map(items);
       const seen = new Set();
@@ -262,9 +279,19 @@ export function createTaskCoverage({ root, previous = null, currentRequest = '',
         if (old && (old.kind !== item.kind || old.verification !== item.verification || old.title !== item.title)) {
           throw new Error('Do not replace a registered requirement or weaken its verification target: ' + item.id);
         }
-        if (old && !old.files.every(file => item.files.includes(file))) {
-          throw new Error('Do not remove registered work-item dependencies: ' + item.id +
-            '. Omit files to keep existing dependencies, or include: ' + old.files.join(', '));
+        const removed = old?.files.filter(file => !item.files.includes(file)) || [];
+        if (removed.length) {
+          const replacements = new Set(item.files.filter(file => !old.files.includes(file)
+            && inspected.has(file) && inspected.get(file) === fingerprint(file)));
+          for (const file of removed) {
+            const replacement = [...replacements].find(name => path.extname(name) === path.extname(file));
+            if (!replacement || !provisional.has(file) || old.userDeferral || mentionedFiles.has(file) || pendingFiles.has(file)) {
+              throw new Error('Do not remove registered work-item dependencies: ' + item.id +
+                '. Omit files to keep existing dependencies, or include: ' + old.files.join(', ') +
+                '. For a guessed path that never existed, read the actual source first and include its path instead.');
+            }
+            replacements.delete(replacement);
+          }
         }
         if ((['deferred', 'blocked'].includes(item.status) || item.kind !== 'required') && !item.reason) {
           throw new Error('A reason is required for deferred, blocked, duplicate, resolved, or suggestion items.');
@@ -282,7 +309,9 @@ export function createTaskCoverage({ root, previous = null, currentRequest = '',
         if (item.status === 'verified' && !eligible.length) {
           const missing = missingFiles(item);
           throw new Error('No current host-observed ' + item.verification + ' check covers ' + item.id +
-            (missing.length ? '. Missing registered verification inputs: ' + missing.join(', ') +
+            (missing.some(file => provisional.has(file) && !pendingFiles.has(file))
+              ? '. Missing provisional inputs: ' + missing.join(', ') + '. Read the actual source and replace each guessed path in files before rerunning tests'
+              : missing.length ? '. Missing registered verification inputs: ' + missing.join(', ') +
               `. Paths are relative to ${root}. Check the task root and package directory first. Inspect recent cleanup/removal commands and restore required source/test fixtures before rerunning; ` +
               'do not keep retrying a runner against an absent test file' : '') +
             '. Register its files before checking, run the relevant check after the last edit, then reference its evidence ID. ' +
@@ -302,6 +331,7 @@ export function createTaskCoverage({ root, previous = null, currentRequest = '',
         const item = next.get(id);
         const prior = items.get(id);
         for (const file of item.files) {
+          if (!prior?.files.includes(file) && !mentionedFiles.has(file) && !fs.existsSync(path.join(root, file))) provisional.add(file);
           if (!item.userDeferral && !prior?.files.includes(file)
             && (generatedInput(file) || item.generatedFiles?.some(name => normalizeFile(name) === file))
             && !fs.existsSync(path.join(root, file))) pendingFiles.add(file);
@@ -317,12 +347,15 @@ export function createTaskCoverage({ root, previous = null, currentRequest = '',
         .map(({ id, title, verification, files }) => ({ id, title, verification, files,
           eligibleIds: [...checks.values()].filter(check => current(check, items.get(id))).map(check => check.id) }));
       return { ok: false, error: error.message, ...(repair.length ? { root, registered: repair,
-        guidance: 'Keep the registered files and target. Submit only id, status and relevant eligible evidenceIds. If none qualify, run the direct check first.' } : {}) };
+        guidance: repair.some(item => item.files.some(file => provisional.has(file) && !pendingFiles.has(file)))
+          ? 'Read the actual source. Replace only never-seen guessed paths with newly inspected files of the same type. Update files before rerunning the check.'
+          : 'Keep the registered files and target. Submit only id, status and relevant eligible evidenceIds. If none qualify, run the direct check first.' } : {}) };
     }
   }
   function invalidate() {
     revision++;
     bindGeneratedFiles();
+    refreshProvisional();
   }
   function recordCheck({ id, command = '', cwd = root, result, browser = false, allowDisplay = false, files }) {
     const unwrap = value => value.trim().replace(/^env\s+/, '')
@@ -384,6 +417,6 @@ export function createTaskCoverage({ root, previous = null, currentRequest = '',
     }
     return { id, revision, kind, ok, ...(check.reason ? { reason: check.reason } : {}) };
   }
-  return { update, capture, invalidate, recordCheck, report,
-    snapshot: () => ({ root, items: report().items, pendingFiles: [...pendingFiles] }), hasItems: () => items.size > 0 };
+  return { update, capture, invalidate, observeFile, recordCheck, report,
+    snapshot: () => ({ root, items: report().items, pendingFiles: [...pendingFiles], provisional: [...provisional] }), hasItems: () => items.size > 0 };
 }
