@@ -1424,7 +1424,28 @@ describe('POST /api/chat lifecycle hooks', () => {
     expect(fs.readFileSync(path.join(workspaceRoot, 'value.cjs'), 'utf8')).toBe('module.exports = 42;');
   });
 
-  it('activates a policy-filtered capability group without needing keyword matches', async () => {
+  it.each(['0', '1'])('exposes project tools before classification-dependent discovery (smart agent %s)', async flag => {
+    vi.stubEnv('FAUNA_SMART_AGENT_V2', flag);
+    onTestFinished(() => vi.unstubAllEnvs());
+    llm.supportsTools = true;
+    const target = path.join(workspaceRoot, 'value.cjs');
+    write(target, 'module.exports = 1;\n');
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_apply_patch', {
+      patch: `*** Begin Patch\n*** Update File: ${target}\n@@\n-module.exports = 1;\n+module.exports = 2;\n*** End Patch`,
+    }, 'edit'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_shell_exec', { command: 'node --check value.cjs', cwd: workspaceRoot }, 'check'))
+      .mockImplementation(() => mockStopStream('The value is now two.'));
+    const events = parseSse((await app.invoke('POST', '/api/chat', { body: {
+      taskCwd: workspaceRoot, messages: [{ role: 'user', content: 'Two instead of one please.' }],
+    } })).chunks);
+    expect(llm.create.mock.calls[0][0].tools.map(t => t.function.name)).toEqual(expect.arrayContaining([
+      'fauna_read_file', 'fauna_apply_patch', 'fauna_write_file', 'fauna_shell_exec', 'fauna_test_results',
+    ]));
+    expect(fs.readFileSync(target, 'utf8')).toBe('module.exports = 2;\n');
+    expect(events.find(e => e.type === 'tool_activity_result' && e.callId === 'check')?.status).toBe('completed');
+  });
+
+  it('keeps the project baseline within the allowed tool policy without keyword matches', async () => {
     vi.stubEnv('FAUNA_SMART_AGENT_V2', '1');
     onTestFinished(() => vi.unstubAllEnvs());
     llm.supportsTools = true;
@@ -1435,8 +1456,24 @@ describe('POST /api/chat lifecycle hooks', () => {
       toolPolicy: { source: 'user', tools: ['fauna_tool_search', 'fauna_read_file', 'fauna_grep'] },
     } });
     const schemas = llm.create.mock.calls.map(([params]) => params.tools.map(t => t.function.name));
-    expect(schemas[0]).not.toContain('fauna_read_file');
-    expect(schemas[1].sort()).toEqual(['fauna_grep', 'fauna_read_file', 'fauna_tool_search']);
+    for (const names of schemas) expect(names.sort()).toEqual(['fauna_grep', 'fauna_read_file', 'fauna_tool_search']);
+  });
+
+  it('keeps inferred conversation intent from downgrading project discovery while respecting disabled shell access', async () => {
+    vi.stubEnv('FAUNA_SMART_AGENT_V2', '1');
+    onTestFinished(() => vi.unstubAllEnvs());
+    llm.supportsTools = true;
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_tool_search', { query: 'available actions', projectIntent: 'implement' }, 'discover'))
+      .mockImplementation(() => mockStopStream('The available options are listed.'));
+    await app.invoke('POST', '/api/chat', { body: { taskCwd: workspaceRoot, shellEnabled: false,
+      messages: [{ role: 'user', content: 'What are my options?' }],
+    } });
+    const [first, second] = llm.create.mock.calls;
+    const receipt = JSON.parse(second[0].messages.find(m => m.tool_call_id === 'discover').content);
+    for (const tools of [first[0].tools.map(t => t.function), receipt.tools]) {
+      expect(tools.map(t => t.name)).toContain('fauna_apply_patch');
+      expect(tools.map(t => t.name)).not.toContain('fauna_shell_exec');
+    }
   });
 
   it('repairs a migration registry across turns and completes todos with fresh tests and no artificial edits', async () => {
@@ -3312,6 +3349,54 @@ describe('POST /api/chat lifecycle hooks', () => {
     expect(events.find(e => e.type === 'task_result')?.status).toBe('DONE');
   });
 
+  it('recovers a conversational theme edit after a false shell/write blocker and checks the UI', async () => {
+    vi.stubEnv('FAUNA_SMART_AGENT_V2', '1');
+    onTestFinished(() => vi.unstubAllEnvs());
+    llm.supportsTools = true;
+    const target = path.join(workspaceRoot, 'theme.css');
+    write(target, '.menu { background: black; }\n');
+    const blocked = 'The host has exposed only read/search tools—no file-writing or shell execution capability.';
+    write(path.join(workspaceRoot, 'theme.test.cjs'), `const css = require('node:fs').readFileSync('theme.css', 'utf8');
+      require('node:assert').match(css, /background: var\\(--surface\\)/);`);
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_read_file', { path: target }, 'read'))
+      .mockResolvedValueOnce(mockStopStream(blocked))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_apply_patch', {
+        patch: `*** Begin Patch\n*** Update File: ${target}\n@@\n-.menu { background: black; }\n+.menu { background: var(--surface); }\n*** End Patch`,
+      }, 'edit'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_shell_exec', { command: 'node --test theme.test.cjs', cwd: workspaceRoot }, 'check'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_browser', browserArgs, 'verify'))
+      .mockImplementation(() => mockStopStream('The menu uses the shared theme.'));
+    const res = await app.invoke('POST', '/api/chat', {
+      body: { taskCwd: workspaceRoot, messages: [{ role: 'user', content: 'I hate mixture of dark and light, make it either or switchable' }] },
+      onEvent(event) {
+        if (event.type === 'client_tool_pending') void app.invoke('POST', '/api/client-tool-result', {
+          body: { callId: event.callId, result: browserEvidence },
+        });
+      },
+    });
+    expect(llm.create.mock.calls[0][0].tools.map(t => t.function.name)).toEqual(expect.arrayContaining(['fauna_apply_patch', 'fauna_shell_exec']));
+    expect(fs.readFileSync(target, 'utf8')).toContain('var(--surface)');
+    const events = parseSse(res.chunks);
+    expect(events.filter(e => e.type === 'content').map(e => e.content)).not.toContain(blocked);
+    const outcome = events.find(e => e.type === 'task_result');
+    expect(outcome?.status, outcome?.content).toBe('DONE');
+  });
+
+  it('checks the current source on verify instead of repeating a past theme blocker', async () => {
+    llm.supportsTools = true;
+    const target = path.join(workspaceRoot, 'theme.css');
+    write(target, '.menu { background: black; }\n');
+    llm.create.mockResolvedValueOnce(mockStopStream('I cannot verify because the patch was not made.'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_read_file', { path: target }, 'read'))
+      .mockImplementation(() => mockStopStream('The menu still hardcodes black in the stylesheet.'));
+    const events = parseSse((await app.invoke('POST', '/api/chat', { body: { taskCwd: workspaceRoot, messages: [
+      { role: 'user', content: 'The menu is dark, make it switchable' },
+      { role: 'assistant', content: 'I had no editing tools.' }, { role: 'user', content: 'verify' },
+    ] } })).chunks);
+    expect(events.filter(e => e.type === 'content').map(e => e.content)).toEqual(['The menu still hardcodes black in the stylesheet.']);
+    expect(events.find(e => e.type === 'tool_activity_result' && e.callId === 'read')?.status).toBe('completed');
+  });
+
   it('continues implementation requests after inspection-only tool use', async () => {
     llm.supportsTools = true;
     write(path.join(workspaceRoot, 'target.js'), 'export const value = 1;\n');
@@ -3535,6 +3620,33 @@ describe('POST /api/chat lifecycle hooks', () => {
       message.role === 'user' && /Make the smallest safe edit NOW/.test(message.content)
     )).toBe(true);
     expect(parseSse(res.chunks).some(event => event.type === 'content' && /BLOCKED:/.test(event.content))).toBe(true);
+  });
+
+  it('recovers a tool availability report without making its findings into decisions', async () => {
+    llm.supportsTools = true;
+    const report = 'NEEDS-INPUT: The available toolset can inspect files but cannot edit them.\n\n- Problem confirmed: excessive rows.\n- Exact change identified: paginate.';
+    llm.create.mockResolvedValueOnce(mockStopStream(report))
+      .mockImplementation(() => mockStopStream('The list needs pagination.'));
+    const events = parseSse((await app.invoke('POST', '/api/chat', { body: { taskCwd: workspaceRoot,
+      messages: [{ role: 'user', content: 'This list is not scalable' }],
+    } })).chunks);
+    expect(llm.create).toHaveBeenCalledTimes(2);
+    expect(JSON.stringify(llm.create.mock.calls[1][0].messages.at(-1))).toContain('fauna_apply_patch');
+    expect(events.some(e => e.type === 'requires_user_action')).toBe(false);
+    expect(events.filter(e => e.type === 'content').map(e => e.content)).toEqual(['The list needs pagination.']);
+  });
+
+  it('does not pause for a repeated tool report but preserves a genuine follow-up question', async () => {
+    llm.supportsTools = true;
+    const report = 'NEEDS-INPUT:\nThe requested file-edit and shell tools are not exposed in this session.';
+    for (const question of ['', '\nWhich workspace should I use?']) {
+      llm.create.mockReset().mockImplementation(() => mockStopStream(report + question));
+      const events = parseSse((await app.invoke('POST', '/api/chat', { body: {
+        taskCwd: workspaceRoot, messages: [{ role: 'user', content: 'This list is too long.' }],
+      } })).chunks);
+      expect(events.some(e => e.type === 'requires_user_action')).toBe(Boolean(question));
+      if (!question) expect(events.find(e => e.type === 'task_result')?.status).toBe('BLOCKED');
+    }
   });
 
   it('routes explicit model input requests through the Decision Prompt', async () => {

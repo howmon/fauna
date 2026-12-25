@@ -4,7 +4,8 @@ export const EDIT_ACTION = 'Make the smallest safe edit NOW if needed, then vali
 
 const projectTools = {
   inspect: ['fauna_workspace_search', 'fauna_grep', 'fauna_read_file', 'fauna_file_search'],
-  implement: ['fauna_read_file', 'fauna_grep', 'fauna_apply_patch', 'fauna_write_file', 'fauna_plan', 'fauna_test_results', 'fauna_shell_exec'],
+  implement: ['fauna_read_file', 'fauna_grep', 'fauna_file_search', 'fauna_workspace_search', 'fauna_apply_patch',
+    'fauna_write_file', 'fauna_write_files', 'fauna_replace_string', 'fauna_plan', 'fauna_test_results', 'fauna_shell_exec'],
   verify: ['fauna_read_file', 'fauna_plan', 'fauna_test_results', 'fauna_shell_exec'],
 };
 

@@ -184,7 +184,9 @@ During implementation discovery, repeating cached reads or alternating skill loo
 
 `fauna_plan.workItems` tracks concrete requirements independently of checklist steps: pending, implemented, verified, deferred, or blocked. Register source/test/provider dependencies before checking, then reference host evidence IDs from test or native browser results. Behavioral items reject syntax-only smoke checks; native-browser items still require a real native journey. Mutation revisions, dependency/environment fingerprints, failed retries, and fresh-run boundaries prevent old evidence from satisfying current completion. Required deferred/blocked items remain unresolved; duplicates reference a required item, and suggestions/already-resolved feedback need a reason. Smart Agent V2 also requires current proof for already-resolved items and rejects mixed valid and unsupported citations. The final run result includes the [per-item assessment](docs/engineering/noca-analysis.md#implementation-status). Requirement registration/classification and semantic test-to-requirement mapping remain assistant assessments, not independently proven completeness or authorization.
 
-The desktop decision prompt preserves structured choices. For plain-text input requests, it also recognizes numbered questions with explicit alternatives and simple option lists. Select or write an answer for each question and submit once. Open-ended questions show an answer field directly.
+The desktop decision prompt preserves structured choices. For plain-text input requests, it recognizes numbered questions with explicit alternatives and lists introduced as choices. Findings and verification notes are not selectable answers. Select or write an answer for each question and submit once. Open-ended questions show an answer field directly.
+
+Project chat exposes permitted implementation tools from the first turn, regardless of whether the request classifier recognizes an engineering instruction. Tool availability does not turn a question into a request to edit. Explicit restrictions and project policies still apply. An immediate “verify” after a UI change request checks current evidence without requesting another edit.
 
 For a guessed source path that never existed, read its actual replacement of the same file type, update the dependency list, then rerun the check. This does not release deleted dependencies, user-specified paths or pending generated inputs.
 
@@ -552,7 +554,7 @@ Slash commands: `/store`, `/store install <slug>`, `/projects`, `/board`, `/skil
 - [x] Project Git UI (commit / push / pull / rebase / stash)
 - [ ] Linux builds (AppImage / Snap)
 - [x] Agent analytics — durable run traces, usage totals, status, and OTLP export
-- [x] Conversation branching
+- [x] Conversation branching — **Branch conversation** waits for pending saves, then opens an independent copy through the latest saved message in the same project.
 - [ ] MCP server marketplace
 
 ---

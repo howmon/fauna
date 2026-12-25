@@ -1,9 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
 
-vi.mock('../project-manager.js', () => ({ getProject: vi.fn(() => null) }));
+vi.mock('../project-manager.js', () => ({ getProject: vi.fn(() => null), linkConversation: vi.fn(() => true) }));
 vi.mock('../server/lib/sync-engine.js', () => ({ enqueueChange: vi.fn() }));
 
 const { registerConversationRoutes } = await import('../server/routes/conversations.js');
+const { linkConversation } = await import('../project-manager.js');
 
 function response() {
   return {
@@ -18,7 +19,8 @@ describe('conversation fork route', () => {
   it('creates a branch at the selected message', async () => {
     const records = new Map();
     records.set('root', {
-      id: 'root', title: 'Original', branchDepth: 0,
+      id: 'root', title: 'Original', branchDepth: 0, projectId: 'project',
+      lastRunId: 'parent-run', lastRequestSnapshot: { conversationId: 'root' },
       messages: [
         { id: 'm1', role: 'user', content: 'one' },
         { id: 'm2', role: 'assistant', content: 'two' },
@@ -51,6 +53,15 @@ describe('conversation fork route', () => {
       forkedFromMessageId: 'm2', forkedFromMessageIndex: 1, branchDepth: 1,
     });
     expect(res.body.conversation.messages.map(message => message.id)).toEqual(['m1', 'm2']);
+    const latest = response();
+    await routes.get('POST /api/conversations/:id/fork')({ params: { id: 'root' } }, latest);
+    expect(latest.statusCode).toBe(201);
+    const branch = latest.body.conversation;
+    expect(branch).toMatchObject({ projectId: 'project', forkedFromMessageIndex: 2, forkedFromMessageId: 'm3' });
+    expect(linkConversation).toHaveBeenCalledWith('project', branch.id);
+    expect(branch).not.toHaveProperty('lastRunId');
+    expect(branch).not.toHaveProperty('lastRequestSnapshot');
+    expect(records.get('root').lastRunId).toBe('parent-run');
   });
 });
 

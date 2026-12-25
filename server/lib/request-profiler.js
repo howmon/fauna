@@ -1,4 +1,4 @@
-import { contextualDisplayDefect, contextualDisplayInvestigation, contextualHttpReport, explicitlyReadOnly, featureIntent, isImplementationIntent, isProjectChange, submissionFailure } from './task-requirements.js';
+import { contextualDisplayDefect, contextualDisplayInvestigation, contextualHttpReport, explicitlyReadOnly, featureIntent, isImplementationIntent, isProjectChange, projectUiTask, submissionFailure } from './task-requirements.js';
 
 const STATUS_RE = /^(?:status|progress|where (?:are we|did we get to)|what(?:'s| is) (?:running|left|the status))\??$/i;
 const CANCEL_RE = /^(?:cancel|stop|abort|never mind|nevermind)(?:\s+(?:it|that|the task))?[.!]?$/i;
@@ -53,7 +53,8 @@ export function profileRequest({ messages = [], previousTask = null, noTools = f
   const httpReport = contextualHttpReport(messages, stored);
   const text = httpReport || latestUserText(messages);
   const feature = featureIntent(messages, stored);
-  const projectChange = isProjectChange(text) || (projectScoped && isImplementationIntent(text)
+  const uiTask = projectScoped && !noTools && !httpReport && !EXTERNAL_WRITE_RE.test(text) && projectUiTask(messages, stored);
+  const projectChange = uiTask === 'implement' || isProjectChange(text) || (projectScoped && isImplementationIntent(text)
     && !explicitlyReadOnly(text) && classifyTaskKind(text) === 'conversation'
     && !EXTERNAL_WRITE_RE.test(text) && MUTATION_RE.test(text));
   const displayDefect = !noTools && contextualDisplayDefect(messages, stored);
@@ -65,7 +66,7 @@ export function profileRequest({ messages = [], previousTask = null, noTools = f
     : investigation ? (investigation.prepareForm ? 'execute' : 'answer') : displayDefect || runExperiment || projectChange ? 'execute' : httpReport ? 'answer' : classifyTurnIntent(text, previousTask);
   const localOnly = /\b(?:offline|local only|no (?:web|internet|external|research)|without (?:the )?(?:web|internet|external)|do not search|don't search)\b/i.test(text);
   const literature = !noTools && !displayDefect && !httpReport && !investigation && LITERATURE_RE.test(text) && !localOnly;
-  const taskKind = feature || projectChange || displayDefect || httpReport || investigation || runExperiment || submissionFailure(text) ? 'engineering'
+  const taskKind = feature || uiTask || projectChange || displayDefect || httpReport || investigation || runExperiment || submissionFailure(text) ? 'engineering'
     : literature ? (turnIntent === 'execute' && ENGINEERING_RE.test(text) ? 'engineering' : 'research')
       : classifyTaskKind(text, previousTask, turnIntent);
   const mutating = turnIntent === 'execute';
@@ -75,7 +76,7 @@ export function profileRequest({ messages = [], previousTask = null, noTools = f
         : 'static';
   const surface = taskKind === 'research' ? 'web'
     : taskKind === 'browser' ? 'browser_ui'
-      : taskKind === 'engineering' && (displayDefect || investigation?.target || PRODUCT_UI_RE.test(text)) ? 'product_ui'
+      : taskKind === 'engineering' && (uiTask || displayDefect || investigation?.target || PRODUCT_UI_RE.test(text)) ? 'product_ui'
         : EXTERNAL_WRITE_RE.test(text) ? 'external_system'
           : taskKind === 'engineering' ? 'code'
             : 'none';
@@ -88,6 +89,7 @@ export function profileRequest({ messages = [], previousTask = null, noTools = f
 
   return Object.freeze({
     turnIntent,
+    ...(uiTask && !investigation && !displayDefect ? { uiTask } : {}),
     ...(feature ? { feature } : {}),
     ...(investigation?.prepareForm ? { prepareForm: true } : {}),
     ...(experiment ? { experiment: true } : {}),

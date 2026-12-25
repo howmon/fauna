@@ -1,6 +1,6 @@
 import { createConversationStore, PayloadTooLargeError, migrateLegacyToSplit } from '../lib/conversation-store.js';
 import { extractFacts as extractMemoryFacts } from '../lib/memory-extractor.js';
-import { getProject } from '../../project-manager.js';
+import { getProject, linkConversation } from '../../project-manager.js';
 import { generateMini, tryMini, isModelCached as isMiniCached, warmupMini, getMiniModelId, isLocalMiniEnabled } from '../llm/local-mini.js';
 import { applyModelRequestCompatibility, resolveModelCapabilities } from '../llm/model-capabilities.js';
 import * as syncEngine from '../lib/sync-engine.js';
@@ -233,8 +233,9 @@ export function registerConversationRoutes(app, deps) {
       if (!/^[a-zA-Z0-9_.-]+$/.test(forkId)) return res.status(400).json({ error: 'Invalid conversation id' });
       if (await store.get(forkId)) return res.status(409).json({ error: 'Conversation already exists' });
       const selectedMessage = messages[messageIndex] || null;
+      const { lastRunId, lastRequestSnapshot, ...history } = source;
       const fork = await store.put(forkId, {
-        ...source,
+        ...history,
         id: forkId,
         title: String(req.body?.title || `${source.title || 'Conversation'} (branch)`).slice(0, 500),
         messages: JSON.parse(JSON.stringify(messages.slice(0, messageIndex + 1))),
@@ -245,6 +246,7 @@ export function registerConversationRoutes(app, deps) {
         createdAt: now,
         updatedAt: now,
       });
+      if (fork.projectId) linkConversation(fork.projectId, fork.id);
       if (!store.subscribe) sendConversationEvent('upsert', { conversation: fork });
       try { syncEngine.enqueueChange('conversation', fork.id, 'upsert', { projectId: fork.projectId }); } catch (_) {}
       res.status(201).json({ ok: true, conversation: fork });

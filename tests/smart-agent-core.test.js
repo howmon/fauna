@@ -29,7 +29,8 @@ describe('tool catalog and budgets', () => {
     const policy = { writable: false, shell: false, allows: name => name !== 'fauna_write_file' };
     expect(projectCapabilitiesFor('implement', policy)).toEqual(projectCapabilitiesFor('inspect', policy));
     expect(projectCapabilitiesFor('implement', { ...policy, writable: true })).toEqual([
-      'fauna_read_file', 'fauna_grep', 'fauna_apply_patch', 'fauna_plan',
+      'fauna_read_file', 'fauna_grep', 'fauna_file_search', 'fauna_workspace_search', 'fauna_apply_patch',
+      'fauna_write_files', 'fauna_replace_string', 'fauna_plan',
     ]);
     expect(projectCapabilitiesFor('verify', { ...policy, allows: () => false })).toEqual([]);
     expect(projectCapabilitiesFor('constructor', policy)).toEqual([]);

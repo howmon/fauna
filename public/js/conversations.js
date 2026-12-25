@@ -318,6 +318,7 @@ var _syncTimers = {};
 // otherwise the network log fills up with /api/conversations/:id traffic
 // and each PUT bounces back as an SSE upsert that re-triggers hydrate.
 var _lastSyncHash = {};
+var _pendingConvWrites = new Map();
 
 // FNV-1a 32-bit — fast, no allocations, good enough to spot identical bodies.
 function _hashString(s) {
@@ -338,28 +339,42 @@ function _syncConvToServer(id) {
 }
 
 function _flushConvToServer(id) {
+  clearTimeout(_syncTimers[id]);
+  delete _syncTimers[id];
   var conv = getConv(id);
   if (!conv) return;
   var c = _serializeConversationForServer(conv);
   var body = JSON.stringify(c);
   var hash = _hashString(body);
-  if (_lastSyncHash[id] === hash) return; // identical to the last successful PUT — skip
-  _lastSyncHash[id] = hash;
-  fetch('/api/conversations/' + id, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: body })
-    .catch(function() {
-      // Network error — forget the hash so the next save retries instead of
-      // silently swallowing a real update.
+  var previous = _pendingConvWrites.get(id);
+  if (previous && previous.hash === hash) return previous.promise;
+  if (!previous && _lastSyncHash[id] === hash) return;
+  async function save() {
+    if (previous) await previous.promise;
+    try {
+      var response = await fetch('/api/conversations/' + encodeURIComponent(id), {
+        method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: body,
+      });
+      if (!response.ok) throw new Error('Could not save conversation (HTTP ' + response.status + ')');
+      _lastSyncHash[id] = hash;
+      delete conv._syncFailed;
+    } catch (error) {
       delete _lastSyncHash[id];
-    });
+      conv._syncFailed = true;
+      console.warn('[conversations] sync failed:', error.message);
+      return error;
+    }
+  }
+  var promise = save().finally(function() {
+    if (_pendingConvWrites.get(id)?.promise === promise) _pendingConvWrites.delete(id);
+  });
+  _pendingConvWrites.set(id, { hash, promise });
+  return promise;
 }
 
 // Flush pending syncs immediately (called on beforeunload)
 function _flushAllPendingSyncs() {
-  Object.keys(_syncTimers).forEach(function(id) {
-    clearTimeout(_syncTimers[id]);
-    delete _syncTimers[id];
-    _flushConvToServer(id);
-  });
+  Object.keys(_syncTimers).forEach(_flushConvToServer);
   // Also sync current conversation directly
   if (state.currentId) _flushConvToServer(state.currentId);
 }
@@ -368,13 +383,7 @@ window.addEventListener('beforeunload', _flushAllPendingSyncs);
 // Sync ALL conversations to server (used on init/migration)
 function _syncAllConvsToServer() {
   state.conversations.forEach(function(conv) {
-    var c = _serializeConversationForServer(conv);
-    var body = JSON.stringify(c);
-    var hash = _hashString(body);
-    if (_lastSyncHash[conv.id] === hash) return;
-    _lastSyncHash[conv.id] = hash;
-    fetch('/api/conversations/' + conv.id, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: body })
-      .catch(function() { delete _lastSyncHash[conv.id]; });
+    _flushConvToServer(conv.id);
   });
 }
 
@@ -727,22 +736,30 @@ function newConversation(opts) {
 async function forkConversation(convId, event) {
   if (event) event.stopPropagation();
   var source = getConv(convId);
-  if (!source) return;
+  if (!source) return showToast('Conversation not found');
+  if (source._branching) return;
+  source._branching = true;
   try {
+    // A cached sidebar entry can contain fewer messages than the server copy.
+    var saveError = await (_syncTimers[convId] || source._syncFailed
+      ? _flushConvToServer(convId) : _pendingConvWrites.get(convId)?.promise);
+    if (saveError) throw saveError;
     var response = await fetch('/api/conversations/' + encodeURIComponent(convId) + '/fork', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ messageIndex: Math.max(-1, (source.messages || []).length - 1) }),
     });
     var result = await response.json();
     if (!response.ok) throw new Error(result.error || 'Could not branch conversation');
+    _lastSyncHash[result.conversation.id] = _hashString(JSON.stringify(_serializeConversationForServer(result.conversation)));
     state.conversations = state.conversations.filter(function(conv) { return conv.id !== result.conversation.id; });
     state.conversations.unshift(result.conversation);
     loadConversation(result.conversation.id);
+    saveConversations();
     renderConvList();
     showToast('Conversation branched');
   } catch (error) {
     showToast(error.message || 'Could not branch conversation');
+  } finally {
+    delete source._branching;
   }
 }
 

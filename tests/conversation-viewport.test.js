@@ -96,6 +96,62 @@ describe('conversation viewport lifecycle', () => {
   });
   afterAll(async () => { if (browser) await browser.close(); });
 
+  it('branches from the latest saved message even when the sidebar is stale or a save is in flight', async () => {
+    const { page, errors } = await fixture({ count: 4 });
+    try {
+      await page.evaluate(() => {
+        window.requests = [];
+        window.notices = [];
+        window.showToast = text => notices.push(text);
+        window.saveConversations = () => {};
+        const source = getConv('one');
+        document.body.insertAdjacentHTML('afterbegin', _convRowHtml(source));
+        let saved = structuredClone(source);
+        window.fetch = async (url, opts) => {
+          requests.push(opts.method);
+          if (opts.method === 'PUT') {
+            await new Promise(resolve => { window.finishSave = resolve; });
+            saved = JSON.parse(opts.body);
+            return Response.json({ ok: true });
+          }
+          const index = JSON.parse(opts.body || '{}').messageIndex;
+          const messages = saved.messages.slice(0, index == null ? undefined : index + 1);
+          return Response.json({ conversation: { ...saved, id: 'branch', messages } });
+        };
+        _syncConvToServer('one');
+      });
+      const button = page.getByTitle('Branch conversation');
+      await page.locator('.conv-item').hover({ timeout: 1200 });
+      await button.click({ timeout: 1200 });
+      expect(await page.evaluate(() => requests)).toEqual(['PUT']);
+      await page.evaluate(() => finishSave());
+      await page.waitForFunction(() => notices.length > 0, null, { timeout: 1200 });
+      expect(await page.evaluate(() => notices)).toEqual(['Conversation branched']);
+      expect(await page.evaluate(() => getConv('branch').messages.length)).toBe(4);
+      await page.evaluate(() => {
+        getConv('one').messages = [];
+        loadConversation('two');
+      });
+      await button.click({ timeout: 1200 });
+      await page.waitForFunction(() => state.currentId === 'branch', null, { timeout: 1200 });
+      expect(await page.evaluate(() => getConv('branch').messages.length)).toBe(4);
+      expect(await page.evaluate(() => requests)).toEqual(['PUT', 'POST', 'POST']);
+      await page.evaluate(async () => {
+        window.fetch = async (url, opts) => {
+          requests.push(opts.method);
+          return new Response(null, { status: 413 });
+        };
+        _syncConvToServer('two');
+        await forkConversation('two');
+      });
+      expect(await page.evaluate(() => notices.at(-1))).toContain('413');
+      expect(await page.evaluate(() => requests)).toEqual(['PUT', 'POST', 'POST', 'PUT']);
+      expect(errors).toEqual([]);
+    } finally {
+      await page.close();
+    }
+  });
+
   it('excludes ten minutes asleep from the watchdog without disabling detection of actual stalls', async () => {
     const page = await browser.newPage();
     try {

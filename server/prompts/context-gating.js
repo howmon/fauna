@@ -275,7 +275,7 @@ export function computeToolFlags({ messages, systemPrompt, isDelegation, isCLI, 
  * Unknown tools (non-fauna_*, e.g. Figma MCP, agent tools) are always kept —
  * those are user-installed and the orchestrator/agent depends on them.
  */
-export function filterToolSchemas(tools, flags) {
+export function filterToolSchemas(tools, flags, baselineTools = null) {
   if (!Array.isArray(tools) || !tools.length) return tools;
   if (!flags || typeof flags !== 'object') return tools;
   // Build a name → cluster map once per call.
@@ -285,7 +285,7 @@ export function filterToolSchemas(tools, flags) {
   }
   return tools.filter(t => {
     const name = t?.function?.name || t?.name;
-    if (!name) return true;
+    if (!name || baselineTools?.has(name)) return true;
     const cluster = nameToCluster.get(name);
     if (!cluster) return !String(name).startsWith('fauna_'); // preserve foreign MCP tools only
     // Engineering work needs the checklist/evidence tools without exposing

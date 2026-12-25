@@ -1,21 +1,34 @@
 // Also recover choices from older saved pauses that only offered "Provide details".
 function _decisionQuestions(prompt) {
   var text = prompt.replace(/\*\*([^*]+)\*\*/g, '$1').trim();
-  var parts = text.split(/(?:^|\s+)\d+[.)]\s+|\n\s*[-*]\s+/);
-  if (parts.length > 2 && parts[0].trim() && parts.slice(1).every(part => !part.includes('?'))) {
-    return { context: '', groups: [{ question: parts[0].trim(), choices: parts.slice(1).map(part => part.trim()) }] };
+  var parts = text.split(/(?:^|\s+)\d+[.)]\s+|\n[ \t]*[-*]\s+/);
+  if (parts.length > 1 && parts.slice(1).every(part => !part.includes('?'))) {
+    var lead = parts[0].trim();
+    if (parts.length < 3 || !/(?:\b(?:choose|choosing|pick|select|which|prefer)\b[^.!?]*[?:]|\b(?:options|alternatives)\s*:)$/i.test(lead)) {
+      return { context: '', groups: [{ question: text, choices: [] }] };
+    }
+    var last = parts.pop().split(/\n\s*\n/);
+    parts.push(last.shift());
+    return { context: last.join('\n\n'), groups: [{ question: lead, choices: parts.slice(1).map(part => part.trim()) }] };
   }
   var context = parts.length > 1 ? parts.shift().trim() : '';
   var groups = parts.map(function(part) {
     var end = part.indexOf('?');
     if (end >= 0 && part.lastIndexOf('?') !== end) return { question: part.trim(), choices: [] };
     var question = end < 0 ? part.trim() : part.slice(0, end + 1).trim();
-    if (end >= 0 && part.slice(end + 1).trim()) context += ' ' + part.slice(end + 1).trim();
-    var choices = question.replace(/\?$/, '').split(/,?\s+or\s+/i);
-    if (choices.length < 2 || !question.endsWith('?')) return { question, choices: [] };
-    choices[0] = choices[0].replace(/^.*?:\s+/, '')
-      .replace(/^should\s+.+?\s+(?:be able to|be limited to|include|use|choose|allow|support)\s+/i, '')
+    var tail = end >= 0 ? part.slice(end + 1).trim() : '';
+    if (/^yes or no[.!]?$/i.test(tail)) return { question, choices: ['Yes', 'No'] };
+    if (tail) context += ' ' + tail;
+    var stem = question.replace(/[?.]$/, '');
+    var alternatives = stem.replace(/^.*(?:[:—]\s+|—)/s, '')
+      .replace(/^should\s+.+?\s+(?:be able to|be limited to|include|use|choose|allow|support|have)\s+/i, '')
       .replace(/^(?:should (?:i|we)|do you (?:want|prefer)|would you (?:like|prefer))\s+/i, '');
+    if (alternatives === stem && /^(?:who|what|which|where|why|how|should|could|can|do|is|are)\b/i.test(stem)) {
+      return { question, choices: [] };
+    }
+    var choices = alternatives.split(/,?\s+or\s+/i);
+    if (choices.length < 2 || (!question.endsWith('?') && !/\b(?:choose|pick|select|tell me|prefer)\b/i.test(stem))
+      || choices.some(choice => !choice.trim() || choice.includes('\n'))) return { question, choices: [] };
     return { question, choices };
   });
   return { context: context.trim(), groups };

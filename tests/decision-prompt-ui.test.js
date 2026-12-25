@@ -16,6 +16,17 @@ const browserExecutablePath = [
 ].find(file => fs.existsSync(file));
 
 describe('decision prompt composer replacement', () => {
+  it('distinguishes actual choices from status lists and returns answer text rather than question fragments', () => {
+    const parse = vm.runInNewContext(componentSource + '\n_decisionQuestions');
+    const report = 'The toolset cannot edit files.\n\n- Problem confirmed: too many rows.\n- Exact change identified: paginate.\n- Verification remains: check the UI.';
+    expect(parse(report).groups).toEqual([{ question: report, choices: [] }]);
+    expect(parse('Choose a priority:\n- Pagination\n- Search\n\nPick one.').groups[0].choices).toEqual(['Pagination', 'Search']);
+    expect(parse('1. Should admins have **full permissions** during troubleshooting, or a **read-only mode**?\n2. Proceed? **Yes** or **No**.').groups.map(g => g.choices))
+      .toEqual([['full permissions during troubleshooting', 'a read-only mode'], ['Yes', 'No']]);
+    expect(parse('What would you like me to do next—**audit** the feature, or **complete** it?').groups[0].choices)
+      .toEqual(['audit the feature', 'complete it']);
+  });
+
   it('restores numbered choices, requires independent answers and submits one reply', async context => {
     if (!browserExecutablePath) { context.skip('No installed browser.'); return; }
     const browser = await chromium.launch({ executablePath: browserExecutablePath, headless: true });

@@ -6,6 +6,24 @@ const featureRequest = /^(?:(?:please|can you|could you|would you)\s+)?make (?:t
 const featurePlan = /^(?:please )?(?:do|make|create|write|draft) (?:a )?plan to (?:support|allow|implement|add|enable)\b/i;
 const delegatedChoice = /^(?:please )?(?:do what['’]?s best|do what is best|use your (?:best )?judg[e]?ment|you decide)[.! ]*$/i;
 
+const uiSubject = /\b(?:ui|theme|layout|sidebar|toolbar|header|footer|menu|navbar|dashboard|button|modal|typography|spacing|alignment|(?:dark|light)[ /-]+(?:mode|theme|(?:and |or )?(?:light|dark))|colou?rs?|contrast|stylesheet|css)\b/i;
+const uiDirective = /(?:^|[,;.!:\n]\s*|\s+(?:so|but|then)\s+)(?:(?:please|can you|could you|would you)\s+)?(?:make|align|restyle|redesign|unify|adjust|switch|fix|change|update|add|build|replace|remove)\s+\S/i;
+
+export function projectUiTask(messages, stored) {
+  const latest = textOf(messages.findLast(isUserRequest));
+  const verify = /^(?:please )?(?:verify|check|test)(?: (?:it|this|that|the change))?[.! ]*$/i.test(latest);
+  let request = latest;
+  if (verify) {
+    const history = [...(Array.isArray(stored?.messages) ? stored.messages : []), ...messages];
+    request = textOf(history.findLast(message => isUserRequest(message) && textOf(message) !== latest));
+  }
+  if (!request || explicitlyReadOnly(request) || READ_ONLY_FOLLOWUP.test(request) || featurePlan.test(request)
+    || !uiSubject.test(request) || /\b(?:plan|suggestions?|advice|mockup|image only|no code)\b/i.test(request)) return null;
+  const alignmentReport = /^(?:there (?:is|are) |i see )?(?:an? )?(?:visual )?(?:layout|spacing|alignment)\s+(?:issue|problem|bug)\b/i.test(request);
+  if (!uiDirective.test(request) && !alignmentReport) return null;
+  return verify ? 'verify' : 'implement';
+}
+
 export function featureIntent(messages, stored) {
   const latest = textOf(messages?.findLast(isUserRequest));
   if (featurePlan.test(latest)) return 'plan';

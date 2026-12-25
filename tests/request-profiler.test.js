@@ -3,6 +3,19 @@ import { latestUserText, profileRequest } from '../server/lib/request-profiler.j
 import { computeToolFlags, filterToolSchemas } from '../server/prompts/context-gating.js';
 
 describe('request profiler', () => {
+  it('routes conversational UI imperatives and keeps adjacent verification nonmutating', () => {
+    const profile = (...requests) => profileRequest({ projectScoped: true, messages: requests.map(content => ({ role: 'user', content })) });
+    for (const request of ['I hate mixture of dark and light, make it either or switchable',
+      'The sidebar looks wrong. Please align it with the header.',
+      'there is a visual alignment issue here, you have access to shell/write']) {
+      expect(profile(request)).toMatchObject({ taskKind: 'engineering', surface: 'product_ui', mode: 'mutating', uiTask: 'implement' });
+      expect(profile(request, 'verify')).toMatchObject({ taskKind: 'engineering', mode: 'read_only', uiTask: 'verify' });
+    }
+    expect(profile('How can I make the theme switchable?')).not.toHaveProperty('uiTask');
+    expect(profile('Make the menu consistent, no edits')).not.toHaveProperty('uiTask');
+    expect(profile('Restyle the menu', 'What is the weather?', 'verify')).not.toHaveProperty('uiTask');
+  });
+
   it('keeps implementation tools for novel work and respects offline or ordinary tasks', () => {
     const flags = content => {
       const messages = [{ role: 'user', content }];
