@@ -192,6 +192,8 @@ For a guessed source path that never existed, read its actual replacement of the
 
 For supported Laravel batch operations, matching updated and total counts with a successful application check are application-reported evidence, not independent database verification, a code edit or a test result. A matching immediate retry should read back current state rather than repeat a write. Questions about time spent on prior turns use conversation history without starting new work.
 
+For Laravel seed requests, Fauna distinguishes a completed `db:seed` from a failed Tinker query, including SQL errors reported with exit code zero. It retries verification in the same working directory rather than repeating the seed. Matching expected record counts do not establish that pre-existing records were unchanged; that requires a before-and-after comparison.
+
 `fauna_tool_search` accepts `projectIntent` (`inspect`, `implement`, or `verify`) alongside the query. The model can select a group by intended outcome instead of matching tool names. This only exposes registered, policy-allowed tools; it does not authorize writes. The initial request classifier still uses heuristics. A failed probe can redirect the agent to a source read, an implementation step or a fresh check, within the existing retry budget.
 
 `workItems[].generatedFiles` lists planned paths from `files` that will receive numeric, timestamp or Flyway-style version prefixes. For example, `generated/model.go` can bind to `generated/000042-model.go`. Migration directories (`migrate`, `migration` or `migrations`) opt in automatically. Only missing inputs with one matching regular file in the same directory can bind. Once bound, the exact file must pass freshness checks. Ambiguous matches stay unresolved.

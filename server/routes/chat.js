@@ -112,7 +112,7 @@ import { createDefectEvidence } from '../lib/defect-evidence.js';
 import { freshGradleReport, isFocusedTestCommand, phpTestPreflight, testIdentity, scenarioHints } from '../lib/scenario-tests.js';
 import { getWorkspaceIndexAsync } from '../../lib/workspace-index.js';
 import { testOutcome } from '../../lib/test-results.js';
-import { batchUpdateReceipt, coverageContext, createTurnRecovery, EDIT_ACTION, projectCapabilitiesFor, projectRecovery, resumeVerification, verifiedExistingBehavior } from '../lib/turn-recovery.js';
+import { batchUpdateReceipt, coverageContext, createTurnRecovery, EDIT_ACTION, laravelSeedRun, projectCapabilitiesFor, projectRecovery, resumeVerification, seedReadback, verifiedExistingBehavior } from '../lib/turn-recovery.js';
 import { executionRecoveryHint } from '../lib/execution-recovery.js';
 import { isUiChange, passedBrowserVerification as validBrowserEvidence } from '../../lib/browser-verification.js';
 import { browserWebEvidence } from '../../lib/web-evidence.js';
@@ -1708,6 +1708,13 @@ export function registerChatRoute(app, {
       const batchUpdate = !investigation && !taskRequirements.readOnly && !isDelegation
         && /^(?:please )?(?:update all (?:users?|accounts?|records?|rows?|entries)\b|retry (?:\w+ ){1,3}update[.! ]*$)/i.test(taskRequirements.intent);
       let batchReceipt = null;
+      const seedRequest = !taskRequirements.readOnly && !investigation && !isDelegation
+        && /\b(?:seed|seeding|populate|populating)\b/i.test(taskRequirements.intent);
+      let pendingSeed = null;
+      let seedChecked = false;
+      const seedGuidance = () => 'The seeder already exited successfully. Do not rerun it or edit source to fix a verification query. Inspect the seeder and actual schema, then check the expected records in the same directory. '
+        + 'Use one direct php artisan tinker --execute=\'echo DB::table("target")->whereIn("name", ["expected"])->count().PHP_EOL; echo DB::table("other")->count().PHP_EOL;\' with actual columns and expected non-sensitive values. Use whereIn for the first table. Include one count per table: '
+        + (pendingSeed.tables.join(', ') || 'the seeded table and relevant protected tables') + '. Compare protected records against prior evidence. Counts alone cannot establish no overwrites. Report any unverified constraints.';
       const priorBatch = batchUpdate && /^retry\b/i.test(taskRequirements.state.currentRequest)
         && previousRun?.agentName === (agentName || null)
         && previousRun?.taskScope?.root === verificationProjectRoot && previousRun.batchReceipt;
@@ -2018,6 +2025,7 @@ export function registerChatRoute(app, {
         (isDelegation || (isolateContext && noTools)) ? '' : FAUNA_CORE_GUIDELINES,
         retrospective ? 'Explain the delay from the conversation history. Distinguish observed facts from inference. Do not repeat the task, disclose secrets or claim new verification.' : '',
         batchUpdate ? 'This is an application data operation, not a source edit. Check current state before repeating any prior write. If the requested state already holds, report it without rewriting records. Verify the actual data, not an unrelated test suite. Return only aggregate counts; never print credentials or hashes.' : '',
+        seedRequest ? 'Inspect the seeder and actual schema first. Establish a baseline for records the user wants preserved. Run additive seeding separately from verification. If verification fails, correct only the check and do not repeat the write. Never infer preservation from a successful exit or counts alone.' : '',
         priorBatch ? 'The previous command reported a checked update. On this retry, inspect current state first. Do not replay the change to produce evidence.' : '',
         requestProfile.feature === 'plan' ? 'Deliver the requested plan now. Recommend a default for unresolved design choices, explain assumptions and alternatives, and keep implementation separate.'
           : requestProfile.feature === 'delegated' ? 'The user delegated implementation choices. Choose a sensible approach within the requested scope, implement it and verify it. Do not stop at a recap of previous work.' : '',
@@ -2882,6 +2890,14 @@ export function registerChatRoute(app, {
           }
           if (/\bphp\s+artisan\s+tinker\b/.test(command)) {
             const output = `${result.stdout}\n${result.stderr}`;
+            if (/\bSQLSTATE\[[A-Z0-9]{5}\]|\bQueryException\b/i.test(output)) {
+              const column = output.match(/unknown column ['"`]([\w.]+)['"`]/i)?.[1];
+              const seed = seedRequest && laravelSeedRun(command, result);
+              return JSON.stringify({ ok: false, code: 'TINKER_QUERY_FAILED', seed,
+                error: (column ? `Unknown column: ${column}. ` : 'Database query failed. ')
+                  + (seed ? 'The seeder exited successfully. Retry only the check. ' : '')
+                  + 'Inspect the schema and correct the query, not the database.' });
+            }
             if (/^\s*(?:Error|[A-Za-z.\\]+Exception)\s+Class ["'][^\r\n]+["'] not found\b/im.test(output)) {
               return JSON.stringify({ ok: false, code: 'TINKER_CLASS_NOT_FOUND',
                 error: 'Tinker failed to resolve the model despite its exit code. Check the controller imports before querying it.' });
@@ -3839,7 +3855,7 @@ export function registerChatRoute(app, {
       let inspectionSucceeded = false;
       const answeringQuestion = requestProfile.turnIntent === 'answer' && !requiresImplementation && !approval;
       const hasDoneEvidence = () => qaRan || deployResultSummary?.ok || validationToolUsed
-        || (!!batchReceipt && !codeMutationUsed && !browserVerificationRequired)
+        || ((!!batchReceipt || seedChecked) && !codeMutationUsed && !browserVerificationRequired)
         || (answeringQuestion && inspectionSucceeded && !codeMutationUsed && !browserVerificationRequired)
         || passedBrowserVerification(browserVerification) || (toolCallCount > 0 && !toolFailureObserved)
         || (taskCoverage?.hasItems() && taskCoverage.report().complete);
@@ -4574,6 +4590,8 @@ export function registerChatRoute(app, {
               let preflight = null;
               if (toolName === 'fauna_ask_user_decision') {
                 preflight = defect.handoff([args.title, args.prompt].join(' '), diagnosticOptions(params.tools));
+              } else if (pendingSeed && runsCommand && /(?:\b(?:db:seed|migrate:(?:fresh|refresh|reset)|db:wipe)\b|--seed\b)/.test(args.command)) {
+                preflight = seedGuidance();
               } else if ((batchReceipt || priorBatch) && runsCommand && /->update\s*\(/.test(args.command)) {
                 preflight = 'The application already reported an update. Inspect the current state without repeating the write.';
               } else if (investigation && toolName === 'fauna_plan' && args.workItems?.length && !taskCoverage?.hasItems()) {
@@ -4973,6 +4991,22 @@ export function registerChatRoute(app, {
                 let observed;
                 try { observed = JSON.parse(originalToolContent); }
                 catch { observed = { ok: false, error: 'No structured execution result.' }; }
+                if (toolName === 'fauna_shell_exec' && !postHooks.blocked && seedRequest) {
+                  const seeded = observed.code === 'TINKER_QUERY_FAILED' ? observed.seed
+                    : !toolFailed && laravelSeedRun(args.command, observed);
+                  if (seeded) {
+                    pendingSeed = seeded;
+                    actionResultCache.invalidate(actionCacheScope, toolName);
+                    toolContent += '\n[Host] ' + seedGuidance();
+                  } else if (pendingSeed && /\bartisan\s+tinker\b/.test(args.command)) {
+                    if (toolFailed || /->whereIn\(/.test(args.command)) seedChecked = false;
+                    if (!toolFailed && seedReadback(pendingSeed, args.command, observed)) {
+                      seedChecked = true;
+                      mutatingToolUsed = true;
+                      toolContent += '\n[Host] Expected record counts observed. Report these separately from preservation checks; do not claim unchanged data without a baseline.';
+                    }
+                  }
+                }
                 if (batchUpdate && toolName === 'fauna_shell_exec' && !toolFailed && !postHooks.blocked && !batchReceipt) {
                   batchReceipt = batchUpdateReceipt(args.command, observed, priorBatch);
                   if (batchReceipt) {
@@ -5352,7 +5386,8 @@ export function registerChatRoute(app, {
               args.command ||= 'npm test';
               args.cwd ||= verificationProjectRoot;
             }
-            if (toolName === 'fauna_shell_exec' && (batchUpdate || httpDiagnosis || /\bssh\s/.test(args.command)
+            if (toolName === 'fauna_shell_exec' && (pendingSeed || (seedRequest && /\bdb:seed\b/.test(args.command))
+              || batchUpdate || httpDiagnosis || /\bssh\s/.test(args.command)
               || ((defect.incident || taskCoverage?.hasItems() || /^(?:sha256sum|shasum -a 256) /.test(args.command))
                 && _isValidationShellCommand(args.command)))) {
               args.structured = true;
@@ -5369,7 +5404,7 @@ export function registerChatRoute(app, {
               browserVerification = null;
               persistBrowserVerification();
             }
-            if (toolCallsSeen.has(callKey) && toolName !== 'fauna_workitem_verify'
+            if (toolCallsSeen.has(callKey) && !(pendingSeed && toolName === 'fauna_shell_exec' && /^php\s+artisan\s+tinker\b/.test(args.command)) && toolName !== 'fauna_workitem_verify'
               && toolName !== 'fauna_experiment'
               && toolName !== 'fauna_browser'
               && toolName !== 'fauna_plan'
@@ -5584,7 +5619,7 @@ export function registerChatRoute(app, {
           // Count only after all parallel results settle. Plans and substeps
           // alone cannot reset the guard or satisfy verification.
           silentBursts = preambleForCtx || roundAdvanced ? 0 : silentBursts + 1;
-          const recoveryTool = !batchUpdate && !requiresUserActionThisTurn && !defect.incident && _writeIntentTurn && !mutatingToolUsed
+          const recoveryTool = !pendingSeed && !batchUpdate && !requiresUserActionThisTurn && !defect.incident && _writeIntentTurn && !mutatingToolUsed
             && !taskCoverage?.hasItems()
             && (!requiresImplementation || managementToolUsed || (inspectionResults.size > 0 && !redirectedSearch))
             && !mutationRecoveryAttempted && llmSupports.tools
@@ -5902,6 +5937,15 @@ export function registerChatRoute(app, {
             missingToolRetryUsed = true;
             forceToolChoice = 'fauna_read_file';
             retry('TOOLS', 'Inspect the current UI implementation now. Earlier narration is not verification. Report what exists and what remains unverified.');
+          } else if (pendingSeed && !seedChecked && !requiresUserActionThisTurn && !toolsLockedForFinalResponse
+            && !isOrchestratorTurn && !noTools && catalogPolicyAllows('fauna_shell_exec') && recovery.count('SEED_CHECK') < 2) {
+            activateProjectTools('verify');
+            retry('SEED_CHECK', seedGuidance());
+          } else if (pendingSeed && !seedChecked && completionRequested && !requiresUserActionThisTurn) {
+            const error = 'The seeder ran, but I could not verify the requested records. I did not repeat the seed.';
+            send({ type: 'task_result', status: 'BLOCKED', content: error });
+            send({ type: 'done', finish_reason: 'verification_missing' });
+            continueLoop = false;
           } else if (toolReport && projectToolsAvailable && !requiresImplementation && !isOrchestratorTurn
             && !missingToolRetryUsed && !toolFailureObserved && !requiresUserActionThisTurn && !toolsLockedForFinalResponse
             && params.tools?.some(t => t.function?.name === 'fauna_apply_patch') && catalogPolicyAllows('fauna_apply_patch')) {
@@ -6089,7 +6133,7 @@ export function registerChatRoute(app, {
               }
             }
           } else if (completionRequested && (failedValidation || (!validationToolUsed
-            && (needsValidation || (_writeIntentTurn && !managementMutationUsed && mutatingToolUsed))))
+            && (needsValidation || (_writeIntentTurn && !managementMutationUsed && mutatingToolUsed && !seedChecked))))
             && recovery.count('VALIDATE') < 2) {
             retry('VALIDATE', failedValidation
               ? 'The check failed: ' + failedValidation + '. Fix and rerun or report BLOCKED: with cause.'

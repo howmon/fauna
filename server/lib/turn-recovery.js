@@ -61,8 +61,48 @@ export function batchUpdateReceipt(command, result, previous) {
   if (previous && !/->update\s*\(/.test(command) && previous.total === total) {
     return { total, source: 'application-readback' };
   }
+
   if (!/->update\s*\([\s\S]+->every\s*\(/.test(command) || Number(field('updated')) !== total) return null;
   return { updated: total, total, source: 'application-output' };
+}
+
+// In an && chain, reaching Tinker means the seeder already exited successfully.
+export function laravelSeedRun(command, result) {
+  if (!result?.cwd || !result.ok || result.killed || result.timedOut || result.exitCode !== 0 || !/\bSeeding database\b/i.test(result.stdout)) return null;
+  const match = /^php\s+artisan\s+db:seed\b[^;&|\n]*?(?:\s*&&\s*php\s+artisan\s+tinker\s+--execute[= ](['"])(.+)\1)?$/.exec(command.trim());
+  if (!match) return null;
+  const tables = [...(match[2] || '').matchAll(/\bDB::table\(\s*['"](\w+)['"]\s*\)/g)].map(m => m[1]);
+  return { cwd: result.cwd, tables: [...new Set(tables)] };
+}
+
+export function seedReadback(seed, command, result) {
+  if (!seed || !result?.ok || result.cwd !== seed.cwd || result.exitCode !== 0 || result.timedOut
+    || result.killed || result.stdoutTruncated || result.stderrTruncated || !result.stdout?.trim()
+    || /SQLSTATE\[|(?:Error|Exception)\b/i.test(`${result.stdout}\n${result.stderr}`)) return false;
+  const query = /^php\s+artisan\s+tinker\s+--execute[= ]'([^']+)'$/.exec(command.trim())?.[1];
+  if (!query) return false;
+  const counts = result.stdout.trim().split(/\r?\n/).map(line => line.replace(/\s+\/\/ .+:\d+$/, ''));
+  if (!counts.every(count => /^\s*\d+\s*$/.test(count))) return false;
+  const tables = new Set();
+  let checkedTarget = false;
+  for (const statement of query.split(';')) {
+    if (!statement.trim()) continue;
+    const expression = statement.trim().match(/^(?:echo\s+(.+?)\s*\.\s*PHP_EOL|dump\((.+)\))$/);
+    if (!expression) return false;
+    const read = /^DB::table\("(\w+)"\)(?:->whereIn\("\w+",\s*(\[[^\]]+\])\))?->count\(\)$/.exec(expression[1] || expression[2]);
+    if (!read || tables.has(read[1])) return false;
+    if (read[2]) {
+      let values;
+      try { values = JSON.parse(read[2]); }
+      catch { return false; }
+      if (!values.length || new Set(values).size !== values.length ||
+        !values.every(value => typeof value === 'string' || Number.isSafeInteger(value))) return false;
+      if (Number(counts[tables.size]) !== values.length) return false;
+      if (!seed.tables.length || read[1] === seed.tables[0]) checkedTarget = true;
+    }
+    tables.add(read[1]);
+  }
+  return checkedTarget && seed.tables.every(table => tables.has(table)) && counts.length === tables.size;
 }
 
 // Only host-generated corrections go through this controller. Never parse user

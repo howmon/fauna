@@ -858,6 +858,33 @@ describe('POST /api/chat lifecycle hooks', () => {
     expect(execute.mock.calls.map(([args]) => args.command)).toEqual([change, read]);
   });
 
+  it('repairs a failed seed readback without replaying the seed or demanding a file edit', async () => {
+    vi.stubEnv('FAUNA_SMART_AGENT_V2', '1');
+    onTestFinished(() => vi.unstubAllEnvs());
+    llm.supportsTools = true;
+    const seed = 'php artisan db:seed --class=GroupSeeder';
+    const combined = seed + ` && php artisan tinker --execute='dump(DB::table("groups")->get(["slug"])); dump(DB::table("roles")->get());'`;
+    const check = `php artisan tinker --execute='echo DB::table("groups")->whereIn("name", ["North","South"])->count().PHP_EOL; echo DB::table("roles")->count().PHP_EOL;'`;
+    const execute = vi.spyOn(shellRunner, 'runShell').mockImplementation(async ({ command }) => ({
+      ok: true, exitCode: 0, cwd: workspaceRoot, stderr: '',
+      stdout: command === combined ? "INFO Seeding database.\nIlluminate\\Database\\QueryException SQLSTATE[42S22]: Unknown column 'slug'" : '2\n4\n',
+    }));
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_shell_exec', { command: combined }, 'seed'))
+      .mockResolvedValueOnce(mockStopStream('BLOCKED: The verification failed because there is no slug column.'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_shell_exec', { command: seed }, 'duplicate'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_shell_exec', { command: check }, 'readback'))
+      .mockImplementation(() => mockStopStream('DONE: Both groups exist. Four roles are present; preservation was not independently verified.'));
+    const events = parseSse((await app.invoke('POST', '/api/chat', { body: {
+      autonomousMode: true, taskCwd: workspaceRoot, messages: [{ role: 'user', content: 'seed new groups without overwriting existing demo users or roles' }],
+    } })).chunks);
+    expect(execute.mock.calls.map(([args]) => args.command)).toEqual([combined, check]);
+    expect(events.find(e => e.callId === 'seed' && e.type === 'tool_activity_result')).toMatchObject({
+      status: 'failed', summary: expect.stringContaining('Unknown column'),
+    });
+    expect(events.find(e => e.type === 'task_result')).toMatchObject({ status: 'DONE' });
+    expect(events.filter(e => e.type === 'content').map(e => e.content).join('')).not.toContain('BLOCKED');
+  });
+
   it('reports a Tinker model lookup failure even when PHP exits successfully', async () => {
     llm.supportsTools = true;
     const execute = vi.spyOn(shellRunner, 'runShell').mockResolvedValue({

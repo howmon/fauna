@@ -9,12 +9,24 @@ import { deriveValidationRequirements, observeWorkspaceEffect, snapshotWorkspace
 import { createTurnLedger } from '../server/lib/turn-ledger.js';
 import { ValidationState } from '../server/lib/validation-state.js';
 import { smartAgentArchitectureEnabled } from '../server/lib/smart-agent-config.js';
-import { batchUpdateReceipt, projectCapabilitiesFor, projectRecovery, resumeVerification, verifiedExistingBehavior } from '../server/lib/turn-recovery.js';
+import { batchUpdateReceipt, laravelSeedRun, projectCapabilitiesFor, projectRecovery, resumeVerification, seedReadback, verifiedExistingBehavior } from '../server/lib/turn-recovery.js';
 
 const temporaryPaths = [];
 afterEach(async () => Promise.all(temporaryPaths.splice(0).map(value => fs.rm(value, { recursive: true, force: true }))));
 
 describe('tool catalog and budgets', () => {
+  it('rejects mismatched, stale-scope and unsuccessful seed checks', () => {
+    const result = { ok: true, exitCode: 0, cwd: '/fixture', stdout: 'INFO Seeding database.' };
+    const command = 'php artisan db:seed --class=GroupSeeder';
+    const check = `php artisan tinker --execute='echo DB::table("groups")->whereIn("name", ["North","South"])->count().PHP_EOL;'`;
+    const seed = laravelSeedRun(command, result);
+    expect(laravelSeedRun(command, { ...result, exitCode: 1 })).toBeNull();
+    expect(seedReadback(seed, check, { ...result, stdout: '2' })).toBe(true);
+    expect(seedReadback(seed, check, { ...result, stdout: '1' })).toBe(false);
+    expect(seedReadback(seed, check, { ...result, stdout: '2', cwd: '/other' })).toBe(false);
+    expect(seedReadback(seed, 'echo 2', { ...result, stdout: '2' })).toBe(false);
+  });
+
   it('does not accept failed, partial, echoed or unchecked batch outcomes', () => {
     const command = "php artisan tinker --execute='fixture()->update([]); fixture()->every();'";
     const result = { ok: true, exitCode: 0, stdout: '"updated" => 2\n"verified" => true\n"total" => 2' };
