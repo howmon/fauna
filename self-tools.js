@@ -1401,11 +1401,12 @@ export const SELF_TOOL_DEFS = [
     type: 'function',
     function: {
       name: 'fauna_tool_search',
-      description: 'Find policy-allowed deferred tools for the current task. Returns concise tool references and activates their full schemas for the next model round.',
+      description: 'Find policy-allowed tools. For project work, infer the intended outcome from the user request and set projectIntent to activate a complete tool group, even when the wording does not name tools. This does not grant permissions. Otherwise use keyword search.',
       parameters: {
         type: 'object',
         properties: {
           query: { type: 'string', description: 'Capability needed.' },
+          projectIntent: { type: 'string', enum: ['inspect', 'implement', 'verify'], description: 'Inspect to answer or plan, implement an authorized change, or verify existing behavior.' },
           limit: { type: 'number', description: 'Maximum matches, default 5.' },
         },
         required: ['query'],
@@ -2074,6 +2075,7 @@ export const SELF_TOOL_DEFS = [
         type: 'object',
         properties: {
           title: { type: 'string', description: 'Short modal title, e.g. "Create a new Figma page?"' },
+          reason: { type: 'string', enum: ['missing_information', 'ambiguous_target', 'conflicting_requirements', 'consequential_action', 'explicit_approval', 'routine_confirmation'], description: 'Why user input is indispensable. Routine confirmation is redirected to execution.' },
           prompt: { type: 'string', description: 'One or two sentences explaining what you are about to do and why the user should choose.' },
           options: {
             type: 'array',
@@ -3097,6 +3099,7 @@ export const SELF_TOOL_DEFS = [
               headRef: { type: 'string', description: 'Resolved head commit id, not a moving branch name.' },
               mergeBase: { type: 'string', description: 'Resolved merge-base commit id for the three-dot diff.' },
               files: { type: 'array', items: { type: 'string' } },
+              generatedFiles: { type: 'array', items: { type: 'string' }, description: 'Subset of files expected to acquire a generated timestamp or version prefix. Register before generation. Only a unique same-directory match can bind.' },
             },
             required: ['baseRef', 'headRef', 'mergeBase', 'files'],
           },
@@ -4030,7 +4033,7 @@ export async function executeSelfTool(toolName, args, context = {}) {
   switch (toolName) {
     case 'fauna_tool_search':
       if (!context.searchTools) return { status: 'unavailable', reason: 'Tool discovery is unavailable' };
-      return context.searchTools(args.query, args.limit);
+      return context.searchTools(args.query, args.limit, args.projectIntent);
     case 'fauna_web_search':
       if (context.requestProfile?.localResearchOnly) return { status: 'unavailable', reason: 'Local research only', sources: [] };
       if (!context.researchService) return { status: 'unavailable', reason: 'Research service is unavailable', sources: [] };

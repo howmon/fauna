@@ -109,6 +109,67 @@ describe('host-observed requirement coverage', () => {
       .toMatchObject({ ok: true, kind: 'behavior' });
   });
 
+  it.each([
+    ['db/migrate', '20261224190000_', 'add_members.rb'],
+    ['app/migrations', '0004_', 'membership.py'],
+    ['sql/migration', 'V2.1__', 'members.sql'],
+    ['generated', '000042-', 'model.go'],
+  ])('binds unique generated inputs in %s without accepting pre-generation evidence', (dir, prefix, name) => {
+    fs.mkdirSync(path.join(root, dir), { recursive: true });
+    const planned = `${dir}/${name}`;
+    const actual = `${dir}/${prefix}${name}`;
+    const item = { ...requirement, files: ['library.mjs', planned], generatedFiles: [planned] };
+    expect(coverage.update([item]).ok).toBe(true);
+    const before = coverage.capture();
+    fs.writeFileSync(path.join(root, actual), 'generated');
+    coverage.recordCheck({ id: 'before', command: 'node --test', result: passed, files: before });
+    expect(coverage.update([{ id: item.id, status: 'verified', evidenceIds: ['before'] }]).ok).toBe(false);
+    observe(coverage);
+    expect(coverage.update([{ id: item.id, status: 'verified', evidenceIds: ['test'] }]).coverage.items[0].files)
+      .toEqual(['library.mjs', actual]);
+    fs.appendFileSync(path.join(root, actual), 'changed');
+    expect(coverage.report().complete).toBe(false);
+  });
+
+  it('binds a planned migration to its generated filename before testing and pins that exact file', () => {
+    const file = 'database/migrations/create_organisations_and_memberships.php';
+    const actual = file.replace('/create_', '/2026_12_24_190000_create_');
+    fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+    const files = ['library.mjs', file];
+    expect(coverage.update([{ ...requirement, files }]).ok).toBe(true);
+    observe(coverage, 'before');
+    fs.writeFileSync(path.join(root, actual), '<?php');
+    coverage.invalidate();
+    expect(coverage.update([{ id: requirement.id, files: ['library.mjs', actual] }]).ok).toBe(true);
+    const verified = evidenceIds => coverage.update([{ id: requirement.id, status: 'verified', files, evidenceIds }]);
+    expect(verified(['before']).ok).toBe(false);
+    observe(coverage, 'focused', 'php artisan test --filter=OrganisationMembershipTest', { ...passed, stdout: 'Tests: 2 passed' });
+    expect(verified(['focused']).coverage.complete).toBe(true);
+    expect(coverage.snapshot().items[0].files).toEqual(['library.mjs', actual]);
+    fs.renameSync(path.join(root, actual), path.join(root, actual.replace('190000', '200000')));
+    coverage.invalidate();
+    expect(coverage.report().items[0].missingFiles).toEqual([actual]);
+    expect(coverage.update([{ id: requirement.id, files: ['library.mjs'] }]).ok).toBe(false);
+  });
+
+  it('does not guess between migrations or substitute for a previously existing file', () => {
+    const dir = 'database/migrations';
+    fs.mkdirSync(path.join(root, dir), { recursive: true });
+    const existing = `${dir}/existing.php`;
+    const missing = `${dir}/missing.php`;
+    fs.writeFileSync(path.join(root, existing), 'original');
+    const files = ['library.mjs', existing, missing];
+    expect(coverage.update([{ ...requirement, files }]).ok).toBe(true);
+    fs.unlinkSync(path.join(root, existing));
+    for (const name of ['190000_missing.php', '200000_missing.php', '190000_existing.php']) {
+      fs.writeFileSync(path.join(root, dir, '2026_12_24_' + name), '<?php');
+    }
+    coverage.invalidate();
+    expect(coverage.update([{ ...requirement, files }]).coverage.items[0].missingFiles).toEqual([existing, missing]);
+    const resumed = createTaskCoverage({ root, previous: coverage.snapshot() });
+    expect(resumed.report().items[0].missingFiles).toEqual([existing, missing]);
+  });
+
   it('accepts direct Laravel tests but not empty, compound or failed runs', () => {
     const command = 'php artisan test tests/Feature/InvoiceServiceChargeTest.php';
     expect(observe(coverage, 'empty', command, { ...passed, stdout: 'INFO No tests found.' }).ok).toBe(false);

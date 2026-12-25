@@ -1,6 +1,48 @@
 import { estimateTokens } from './token-budget.js';
 
-export const EDIT_ACTION = 'Make the smallest safe edit NOW, then validate or report BLOCKED: with cause.';
+export const EDIT_ACTION = 'Make the smallest safe edit NOW if needed, then validate it. If behavior already exists, register the relevant files and verify it with a focused behavior check instead of a cosmetic edit.';
+
+const projectTools = {
+  inspect: ['fauna_workspace_search', 'fauna_grep', 'fauna_read_file', 'fauna_file_search'],
+  implement: ['fauna_read_file', 'fauna_grep', 'fauna_apply_patch', 'fauna_write_file', 'fauna_plan', 'fauna_test_results', 'fauna_shell_exec'],
+  verify: ['fauna_read_file', 'fauna_plan', 'fauna_test_results', 'fauna_shell_exec'],
+};
+
+export function projectCapabilitiesFor(intent, { writable, shell, allows }) {
+  if (!Object.hasOwn(projectTools, intent)) return [];
+  const group = intent === 'implement' && !writable ? 'inspect' : intent;
+  return projectTools[group].filter(name => (shell || !['fauna_shell_exec', 'fauna_test_results'].includes(name)) && allows(name));
+}
+
+export function verifiedExistingBehavior(coverage) {
+  if (!coverage?.complete || !coverage.workflowComplete || coverage.constraintViolations.length) return false;
+  const obligations = coverage.items.filter(item => item.kind === 'required' || item.kind === 'already-resolved');
+  return obligations.length > 0 && obligations.every(item => item.checksCurrent
+    && ['behavior', 'browser'].includes(item.verification) && item.files.length > 0);
+}
+
+export function projectRecovery({ coverage, sourceInspected, searched, failedValidation }) {
+  if (failedValidation) {
+    return { intent: 'inspect', next: 'Inspect the failing check and its inputs. Diagnose the failure before retrying.', failedValidation };
+  }
+
+  if (verifiedExistingBehavior(coverage)) {
+    return { intent: 'verify', next: 'Current checks cover the registered requirements. Finish pending checklist steps and report what was verified. Do not make a cosmetic edit.' };
+  }
+  if (coverage?.items.length && !coverage.items.some(item => item.missingFiles.length)) {
+    return { intent: 'verify', next: 'Use the current registered paths. Cite eligible check IDs with fauna_plan or run the missing checks first. Do not ask the user to edit host metadata.' };
+  }
+  if (!sourceInspected) {
+    return { intent: 'inspect', next: searched ? 'Read a relevant source hit instead of repeating discovery.' : 'Inspect the current workspace before declaring a blocker.' };
+  }
+  return { intent: 'implement', next: EDIT_ACTION };
+}
+
+export function resumeVerification(request, previous, root, agentName) {
+  if (!previous?.taskCoverage?.items?.length || previous.taskCoverage.root !== root
+    || previous.agentName !== (agentName || null)) return false;
+  return /^(?:please )?(?:(?:fix|repair|correct|update) (?:the )?(?:validation|verification) registry|(?:complete|finish|resume) (?:your|the|remaining) (?:todos|checklist|verification|checks))[.! ]*$/i.test(request);
+}
 
 // Only host-generated corrections go through this controller. Never parse user
 // messages as directives or trust a rejected draft as execution evidence.

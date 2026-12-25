@@ -21,11 +21,18 @@ export function hasUserFileDeferral(text) {
   return Boolean(requestText(text).match(EXCLUSION_PATTERN));
 }
 
+function generatedName(name) {
+  // Laravel/Rails timestamps, numbered migrations and Flyway version prefixes.
+  return name.match(/^(?:\d{4}_\d{2}_\d{2}_\d{6}_|\d{3,14}[_-]|V\d+(?:[._]\d+)*__)(.+)$/)?.[1];
+}
+
 export function createTaskCoverage({ root, previous = null, currentRequest = '', enforceAssessment = false }) {
   root = fs.realpathSync(root);
   let revision = 0;
   const items = new Map();
   const checks = new Map();
+  const pendingFiles = new Set();
+  const boundFiles = new Map();
   const request = requestText(currentRequest);
   const mentionedFiles = new Set((request.match(/[\w./\\-]+/g) || []).map(word =>
     path.relative(root, path.resolve(root, word.replace(/\.$/, '')))));
@@ -56,9 +63,41 @@ export function createTaskCoverage({ root, previous = null, currentRequest = '',
     if (!stat.isFile() || stat.size > 8 * 1024 * 1024) throw new Error('Cannot fingerprint work-item dependency: ' + file);
     return crypto.createHash('sha256').update(fs.readFileSync(absolute)).digest('hex');
   };
-  // Resolve aliases only at registration, never when rechecking a deleted file.
+  // Never reinterpret an existing file that was later deleted.
+  const generatedInput = file => /^(?:migrations?|migrate)$/i.test(path.basename(path.dirname(file))) && !generatedName(path.basename(file));
+  function bindGeneratedFiles() {
+    const directories = new Map();
+    for (const file of pendingFiles) {
+      const absolute = path.join(root, file);
+      if (fs.existsSync(absolute)) {
+        pendingFiles.delete(file);
+        continue;
+      }
+      const dir = path.dirname(absolute);
+      if (!fs.existsSync(dir) || !within(fs.realpathSync(dir)) || !fs.statSync(dir).isDirectory()) continue;
+      if (!directories.has(dir)) {
+        const names = new Map();
+        for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+          const name = generatedName(entry.name);
+          if (name) names.set(name, names.has(name) || !entry.isFile() ? null : entry.name);
+        }
+        directories.set(dir, names);
+      }
+      const match = directories.get(dir).get(path.basename(file));
+      if (!match) continue;
+      const actual = normalizeFile(path.join(dir, match));
+      for (const item of items.values()) {
+        if (item.files.includes(file) && !item.userDeferral) {
+          item.files = [...new Set(item.files.map(name => name === file ? actual : name))];
+        }
+      }
+      boundFiles.set(file, actual);
+      pendingFiles.delete(file);
+    }
+  }
   const registeredFile = file => {
     const relative = normalizeFile(file);
+    if (boundFiles.has(relative) && !fs.existsSync(path.join(root, relative))) return boundFiles.get(relative);
     const prefix = path.basename(root) + path.sep;
     if (!path.isAbsolute(file) && relative.startsWith(prefix) && !fs.existsSync(path.join(root, relative))) {
       const candidate = relative.slice(prefix.length);
@@ -68,10 +107,17 @@ export function createTaskCoverage({ root, previous = null, currentRequest = '',
   };
   if (previous?.root === root && Array.isArray(previous.items)) {
     for (const item of previous.items) {
+      for (const file of item.files) {
+        if (!item.userDeferral && (previous.pendingFiles?.includes(file)
+          || (!previous.pendingFiles && generatedInput(file) && (previous.pendingMigrations || item.missingFiles || []).includes(file)))) {
+          pendingFiles.add(normalizeFile(file));
+        }
+      }
       items.set(item.id, { ...item, status: item.status === 'verified' ? 'implemented' : item.status,
         evidenceIds: [], ...(activates(item) ? { userDeferral: undefined } : {}),
         evidenceNote: 'Prior-run checks are historical; recheck in this run.' });
     }
+    bindGeneratedFiles();
   }
   const exclusions = new Map();
   for (const match of request.matchAll(EXCLUSION_PATTERN)) {
@@ -82,6 +128,7 @@ export function createTaskCoverage({ root, previous = null, currentRequest = '',
     && item.files.every(file => ENVIRONMENT_FILES.includes(file) || item.userDeferral.files.includes(file));
   const missingFiles = item => item.files.filter(file => !fs.existsSync(path.join(root, file)));
   function capture() {
+    bindGeneratedFiles();
     if (!items.size) return {};
     const files = new Set([...items.values()].flatMap(item => item.files));
     for (const file of [...files]) {
@@ -183,6 +230,7 @@ export function createTaskCoverage({ root, previous = null, currentRequest = '',
   }
   function update(updates) {
     try {
+      bindGeneratedFiles();
       if (!Array.isArray(updates) || updates.length > 256) throw new Error('workItems must be an array of at most 256 items.');
       const next = new Map(items);
       const seen = new Set();
@@ -193,6 +241,10 @@ export function createTaskCoverage({ root, previous = null, currentRequest = '',
         }
         seen.add(update.id);
         const old = items.get(update.id);
+        if (update.generatedFiles != null && (!Array.isArray(update.generatedFiles) || !Array.isArray(update.files)
+          || !update.generatedFiles.every(file => typeof file === 'string' && update.files.includes(file)))) {
+          throw new Error('generatedFiles must be a subset of files at registration.');
+        }
         if (!old && !Array.isArray(update.files)) throw new Error('New work items require a files array relative to ' + root);
         const item = { ...old, ...update, id: update.id,
           title: String(update.title ?? old?.title ?? '').trim(),
@@ -246,8 +298,18 @@ export function createTaskCoverage({ root, previous = null, currentRequest = '',
           throw new Error('A duplicate must reference a registered required item.');
         }
       }
+      for (const id of seen) {
+        const item = next.get(id);
+        const prior = items.get(id);
+        for (const file of item.files) {
+          if (!item.userDeferral && !prior?.files.includes(file)
+            && (generatedInput(file) || item.generatedFiles?.some(name => normalizeFile(name) === file))
+            && !fs.existsSync(path.join(root, file))) pendingFiles.add(file);
+        }
+      }
       items.clear();
       for (const [id, item] of next) items.set(id, item);
+      bindGeneratedFiles();
       return { ok: true, coverage: report() };
     } catch (error) {
       console.warn('[task-coverage] update rejected:', error.message);
@@ -260,6 +322,7 @@ export function createTaskCoverage({ root, previous = null, currentRequest = '',
   }
   function invalidate() {
     revision++;
+    bindGeneratedFiles();
   }
   function recordCheck({ id, command = '', cwd = root, result, browser = false, allowDisplay = false, files }) {
     const unwrap = value => value.trim().replace(/^env\s+/, '')
@@ -322,5 +385,5 @@ export function createTaskCoverage({ root, previous = null, currentRequest = '',
     return { id, revision, kind, ok, ...(check.reason ? { reason: check.reason } : {}) };
   }
   return { update, capture, invalidate, recordCheck, report,
-    snapshot: () => ({ root, items: report().items }), hasItems: () => items.size > 0 };
+    snapshot: () => ({ root, items: report().items, pendingFiles: [...pendingFiles] }), hasItems: () => items.size > 0 };
 }

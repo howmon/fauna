@@ -3,6 +3,17 @@ import { buildTaskRequirements, isImplementationIntent } from '../server/lib/tas
 import { profileRequest } from '../server/lib/request-profiler.js';
 
 describe('task requirements', () => {
+  it.each([
+    ['Implement role selection', 'Use your best judgment'],
+    ['Refactor the checkout flow', 'You decide'],
+    ['Make our service accept regional calendars', 'Do what’s best'],
+  ])('retains the authorized goal across a design handoff: %s', (goal, answer) => {
+    const messages = [{ role: 'user', content: goal }, { role: 'assistant', content: 'Which approach?' }, { role: 'user', content: answer }];
+    expect(profileRequest({ messages })).toMatchObject({ mode: 'mutating', taskKind: 'engineering' });
+    expect(buildTaskRequirements(messages).state.goal).toBe(goal);
+    messages.splice(2, 0, { role: 'user', content: 'Explain the existing approach. No edits.' });
+    expect(profileRequest({ messages }).mode).toBe('read_only');
+  });
   it('distinguishes investigation with a requested repair from inspection alone', () => {
     for (const content of ['Refactor the parser', 'Repair the import', 'Check the handler and fix the bug']) {
       const messages = [{ role: 'user', content }];

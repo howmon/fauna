@@ -1,4 +1,4 @@
-import { contextualDisplayDefect, contextualDisplayInvestigation, contextualHttpReport, featureIntent, isProjectChange, submissionFailure } from './task-requirements.js';
+import { contextualDisplayDefect, contextualDisplayInvestigation, contextualHttpReport, explicitlyReadOnly, featureIntent, isImplementationIntent, isProjectChange, submissionFailure } from './task-requirements.js';
 
 const STATUS_RE = /^(?:status|progress|where (?:are we|did we get to)|what(?:'s| is) (?:running|left|the status))\??$/i;
 const CANCEL_RE = /^(?:cancel|stop|abort|never mind|nevermind)(?:\s+(?:it|that|the task))?[.!]?$/i;
@@ -49,17 +49,19 @@ function classifyTaskKind(text, previousTask, turnIntent) {
   return 'conversation';
 }
 
-export function profileRequest({ messages = [], previousTask = null, noTools = false, stored = null } = {}) {
+export function profileRequest({ messages = [], previousTask = null, noTools = false, stored = null, projectScoped = false } = {}) {
   const httpReport = contextualHttpReport(messages, stored);
   const text = httpReport || latestUserText(messages);
   const feature = featureIntent(messages, stored);
-  const projectChange = isProjectChange(text);
+  const projectChange = isProjectChange(text) || (projectScoped && isImplementationIntent(text)
+    && !explicitlyReadOnly(text) && classifyTaskKind(text) === 'conversation'
+    && !EXTERNAL_WRITE_RE.test(text) && MUTATION_RE.test(text));
   const displayDefect = !noTools && contextualDisplayDefect(messages, stored);
   const investigation = !noTools && contextualDisplayInvestigation(messages, stored);
   const experiment = !noTools && !investigation && !displayDefect && !httpReport &&
     /\b(?:experiments?|benchmark(?:s|ing)?)\b/i.test(text);
   const runExperiment = experiment && /^(?:please\s+)?(?:run|perform|conduct|benchmark)\b/i.test(text);
-  const turnIntent = feature ? (feature === 'plan' ? 'answer' : 'execute')
+  const turnIntent = explicitlyReadOnly(text) ? 'answer' : feature ? (feature === 'plan' ? 'answer' : 'execute')
     : investigation ? (investigation.prepareForm ? 'execute' : 'answer') : displayDefect || runExperiment || projectChange ? 'execute' : httpReport ? 'answer' : classifyTurnIntent(text, previousTask);
   const localOnly = /\b(?:offline|local only|no (?:web|internet|external|research)|without (?:the )?(?:web|internet|external)|do not search|don't search)\b/i.test(text);
   const literature = !noTools && !displayDefect && !httpReport && !investigation && LITERATURE_RE.test(text) && !localOnly;

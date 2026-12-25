@@ -9,11 +9,35 @@ import { deriveValidationRequirements, observeWorkspaceEffect, snapshotWorkspace
 import { createTurnLedger } from '../server/lib/turn-ledger.js';
 import { ValidationState } from '../server/lib/validation-state.js';
 import { smartAgentArchitectureEnabled } from '../server/lib/smart-agent-config.js';
+import { projectCapabilitiesFor, projectRecovery, resumeVerification, verifiedExistingBehavior } from '../server/lib/turn-recovery.js';
 
 const temporaryPaths = [];
 afterEach(async () => Promise.all(temporaryPaths.splice(0).map(value => fs.rm(value, { recursive: true, force: true }))));
 
 describe('tool catalog and budgets', () => {
+  it('bounds capability requests by task scope, shell access, and tool policy', () => {
+    const policy = { writable: false, shell: false, allows: name => name !== 'fauna_write_file' };
+    expect(projectCapabilitiesFor('implement', policy)).toEqual(projectCapabilitiesFor('inspect', policy));
+    expect(projectCapabilitiesFor('implement', { ...policy, writable: true })).toEqual([
+      'fauna_read_file', 'fauna_grep', 'fauna_apply_patch', 'fauna_plan',
+    ]);
+    expect(projectCapabilitiesFor('verify', { ...policy, allows: () => false })).toEqual([]);
+    expect(projectCapabilitiesFor('constructor', policy)).toEqual([]);
+  });
+
+  it('chooses the next evidence source and never accepts static checks as existing behavior', () => {
+    const item = { kind: 'required', files: ['main.go'], missingFiles: [], verification: 'static', checksCurrent: true };
+    const coverage = { complete: true, workflowComplete: true, items: [item], constraintViolations: [] };
+    expect(verifiedExistingBehavior(coverage)).toBe(false);
+    expect(projectRecovery({ searched: true }).next).toMatch(/read a relevant source/i);
+    expect(projectRecovery({ sourceInspected: true }).intent).toBe('implement');
+    expect(projectRecovery({ coverage, sourceInspected: true }).intent).toBe('verify');
+    expect(projectRecovery({ coverage, failedValidation: 'go test' }).intent).toBe('inspect');
+    const previous = { agentName: 'author', taskCoverage: { ...coverage, root: '/app' } };
+    expect(resumeVerification('Finish remaining checks', previous, '/app', 'author')).toBe(true);
+    expect(resumeVerification('Finish remaining checks', previous, '/other', 'author')).toBe(false);
+    expect(resumeVerification('Finish remaining checks', previous, '/app', 'other')).toBe(false);
+  });
   const definitions = [
     { type: 'function', function: { name: 'fauna_tool_search', description: 'Find tools', parameters: { type: 'object' } } },
     { type: 'function', function: { name: 'fauna_fetch_web', description: 'Fetch and rank web pages', parameters: { type: 'object' } } },

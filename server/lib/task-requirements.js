@@ -18,7 +18,9 @@ export function featureIntent(messages, stored) {
     if (prior.at(-1) === latest) prior.pop();
     request = prior.at(-1) || '';
   }
-  if (!featureRequest.test(request) || /\b(?:plan only|read.only|without (?:changes|editing)|do not|don['’]t|no (?:edits|changes))\b/i.test(request)) return null;
+  if (featurePlan.test(request) || explicitlyReadOnly(request)) return null;
+  if (!featureRequest.test(request) && !(delegated && (isProjectChange(request)
+    || /^(?:please )?(?:implement|fix|refactor|patch)\s+\S/i.test(request)))) return null;
   return delegated ? 'delegated' : 'implement';
 }
 const CONTINUATION = /^\s*(?:continue|proceed|go ahead|keep going|do it|fix|resolve|yes|ok|okay)[.! ]*$/i;
@@ -151,8 +153,12 @@ export function reportedPageIssue(intent) {
   return null;
 }
 
+export function explicitlyReadOnly(text) {
+  return /(?:^|[.!?;,\n]\s*)(?:please )?(?:read.only|plan only|no (?:edits|changes)|(?:do not|don['’]t) (?:edit|modify|change|implement|write)(?: (?:anything|files|code|yet))?)(?=$|[.!?;,\n])|\bwithout (?:changes|editing)\s*[.!?]?$/i.test(text);
+}
+
 export function isProjectChange(text) {
-  if (/\b(?:plan only|read.only|without (?:changes|editing)|do not|don['’]t|no (?:edits|changes))\b/i.test(text)) return false;
+  if (explicitlyReadOnly(text)) return false;
   return /^(?:(?:please|can you|could you|would you)\s+)?(?:refactor|repair|rewrite|migrate|integrate|modify|patch|rebuild|scaffold)\s+\S/i.test(text)
     || /^(?:(?:please|can you|could you|would you)\s+)?(?:check|inspect|investigate|review|debug)\b[^.!?\n]{0,160}\b(?:and|then)\s+(?:fix|repair|patch|implement|update)\b/i.test(text);
 }
@@ -284,7 +290,8 @@ export function buildTaskRequirements(messages = [], stored = null, pendingTask 
   return {
     intent,
     investigation,
-    readOnly: feature === 'plan' || !!investigation || historyOnly || (READ_ONLY_FOLLOWUP.test(intent) && !isProjectChange(intent)),
+    readOnly: feature === 'plan' || !!investigation || historyOnly || explicitlyReadOnly(currentReport)
+      || (READ_ONLY_FOLLOWUP.test(intent) && !isProjectChange(intent)),
     state: {
       schemaVersion: 1,
       source: 'user-messages',

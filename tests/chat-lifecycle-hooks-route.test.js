@@ -1336,6 +1336,79 @@ describe('POST /api/chat lifecycle hooks', () => {
     expect(results.find(message => message.tool_call_id === 'validation-2').content).toContain('validation output');
   });
 
+  it('accepts freshly verified existing behavior without forcing an unrelated edit', async () => {
+    vi.stubEnv('FAUNA_SMART_AGENT_V2', '1');
+    onTestFinished(() => vi.unstubAllEnvs());
+    llm.supportsTools = true;
+    write(path.join(workspaceRoot, 'value.cjs'), 'module.exports = 42;');
+    write(path.join(workspaceRoot, 'value.test.cjs'), "require('node:assert').equal(require('./value.cjs'), 42);");
+    const items = [{ id: 1, title: 'Verify value', status: 'completed' }];
+    const item = { id: 'answer', kind: 'already-resolved', reason: 'Existing export', title: 'Returns 42',
+      files: ['value.cjs', 'value.test.cjs'], status: 'pending' };
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_plan', { items, workItems: [item] }, 'register'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_test_results', { command: 'node --test value.test.cjs' }, 'proof'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_plan', { items, workItems: [
+        { id: item.id, status: 'verified', evidenceIds: ['proof'] },
+      ] }, 'verify'))
+      .mockImplementation(() => mockStopStream('DONE: Existing behavior verified. No change needed.'));
+    const events = parseSse((await app.invoke('POST', '/api/chat', { body: {
+      autonomousMode: true, taskCwd: workspaceRoot, messages: [{ role: 'user', content: 'Implement the value 42 export in value.cjs' }],
+    } })).chunks);
+    expect(events.find(e => e.type === 'task_result')).toMatchObject({ status: 'DONE', checkStatus: 'coverage' });
+    expect(JSON.stringify(llm.create.mock.calls)).not.toContain('"retry":"NO_MUTATION"');
+    expect(fs.readFileSync(path.join(workspaceRoot, 'value.cjs'), 'utf8')).toBe('module.exports = 42;');
+  });
+
+  it('activates a policy-filtered capability group without needing keyword matches', async () => {
+    vi.stubEnv('FAUNA_SMART_AGENT_V2', '1');
+    onTestFinished(() => vi.unstubAllEnvs());
+    llm.supportsTools = true;
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_tool_search', { query: 'situational awareness', projectIntent: 'inspect' }, 'discover'))
+      .mockImplementation(() => mockStopStream('Inspection available.'));
+    await app.invoke('POST', '/api/chat', { body: { taskCwd: workspaceRoot,
+      messages: [{ role: 'user', content: 'Where is the amount calculated?' }],
+      toolPolicy: { source: 'user', tools: ['fauna_tool_search', 'fauna_read_file', 'fauna_grep'] },
+    } });
+    const schemas = llm.create.mock.calls.map(([params]) => params.tools.map(t => t.function.name));
+    expect(schemas[0]).not.toContain('fauna_read_file');
+    expect(schemas[1].sort()).toEqual(['fauna_grep', 'fauna_read_file', 'fauna_tool_search']);
+  });
+
+  it('repairs a migration registry across turns and completes todos with fresh tests and no artificial edits', async () => {
+    vi.stubEnv('FAUNA_SMART_AGENT_V2', '1');
+    onTestFinished(() => vi.unstubAllEnvs());
+    llm.supportsTools = true;
+    const runStore = createRunStore({ configDir: path.join(workspaceRoot, 'state') });
+    registerChatRoute(app, { ...makeDeps(workspaceRoot), runStore });
+    const placeholder = 'database/migrations/create_memberships.php';
+    const actual = 'database/migrations/2026_12_24_190000_create_memberships.php';
+    const test = 'membership.test.cjs';
+    write(path.join(workspaceRoot, test), `require('node:assert').equal(require('node:fs').readFileSync('${actual}', 'utf8'), '<?php');`);
+    const run = async (runId, content) => parseSse((await app.invoke('POST', '/api/chat', { body: {
+      runId, taskCwd: workspaceRoot, conversationId: 'membership', autonomousMode: true, messages: [{ role: 'user', content }],
+    } })).chunks);
+    const items = [{ id: 1, title: 'Verify membership', status: 'completed' }];
+    const id = 'membership-model';
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_plan', { items, workItems: [
+      { id, title: 'Membership migration', status: 'pending', files: [placeholder, test] },
+    ] }, 'register')).mockImplementation(() => mockStopStream('BLOCKED: The migration file is missing from the application.'));
+    await run('initial', 'Implement organisation membership model');
+    write(path.join(workspaceRoot, actual), '<?php');
+    for (const [index, request] of ['Fix the validation registry', 'complete your todos'].entries()) {
+      const check = `check-${index}`;
+      llm.create.mockReset().mockResolvedValueOnce(mockStopStream('NEEDS-INPUT: The validation registry is host-managed.'))
+        .mockResolvedValueOnce(mockToolCallStream('fauna_test_results', { command: `node --test ${test}` }, check))
+        .mockResolvedValueOnce(mockToolCallStream('fauna_plan', { items, workItems: [
+          { id, status: 'verified', evidenceIds: [check] },
+        ] }, 'verify'))
+        .mockImplementation(() => mockStopStream('DONE: Membership migration verified.'));
+      const events = await run(`resume-${index}`, request);
+      expect(events.find(e => e.type === 'task_result')).toMatchObject({ status: 'DONE', checkStatus: 'coverage' });
+      expect(runStore.get(`resume-${index}`).taskCoverage.items[0]).toMatchObject({ files: [actual, test], evidenceIds: [check] });
+      expect(events.some(e => e.type === 'requires_user_action')).toBe(false);
+    }
+  });
+
   it.each([['0', 'required', 'fauna_shell_exec'], ['1', 'required', 'fauna_shell_exec'],
     ['1', 'already-resolved', 'fauna_shell_exec'], ['1', 'required', 'fauna_test_results']])('links real tests without reviving prior-run proof (smart agent %s, %s, %s)', async (flag, kind, runner) => {
     vi.stubEnv('FAUNA_SMART_AGENT_V2', flag);
@@ -3690,7 +3763,7 @@ describe('POST /api/chat lifecycle hooks', () => {
     }
   });
 
-  it.each(['tool', 'text'])('continues routine local work without a %s confirmation', async kind => {
+  it.each(['tool', 'text', 'structured'])('continues routine local work without a %s confirmation', async kind => {
     vi.stubEnv('FAUNA_SMART_AGENT_V2', '1');
     onTestFinished(() => vi.unstubAllEnvs());
     llm.supportsTools = true;
@@ -3699,7 +3772,8 @@ describe('POST /api/chat lifecycle hooks', () => {
     const prompt = 'Should I edit the file and run the local tests?';
     llm.create.mockResolvedValueOnce(kind === 'text' ? mockStopStream('NEEDS-INPUT: ' + prompt)
       : mockToolCallStream('fauna_ask_user_decision', {
-        title: 'Confirm implementation', prompt, options: [
+        title: 'Confirm implementation', prompt, ...(kind === 'structured'
+          ? { reason: 'routine_confirmation', prompt: 'Ready to validate locally?' } : {}), options: [
           { id: 'yes', label: 'Yes', response: 'Continue' }, { id: 'no', label: 'No', response: 'Stop' },
         ],
       }, 'courtesy'))
