@@ -2146,6 +2146,33 @@ describe('POST /api/chat lifecycle hooks', () => {
     expect(events).toContainEqual(expect.objectContaining({ type: 'done', finish_reason: 'implementation_incomplete' }));
   });
 
+  it.each(['search', 'query', 'failed only'])('keeps independent inspection evidence after a failed probe: %s', async strategy => {
+    llm.supportsTools = true;
+    write(path.join(workspaceRoot, 'Invoice.php'), '<?php // organization_id');
+    const execute = vi.spyOn(shellRunner, 'runShell').mockResolvedValueOnce({
+      ok: true, exitCode: 0, stdout: '   Error  Call to undefined method SchemaBuilder::getTables().', stderr: '', cwd: workspaceRoot,
+    });
+    onTestFinished(() => execute.mockRestore());
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_shell_exec', {
+      command: 'php artisan tinker --execute="dump(1)"',
+    }, 'unsupported'));
+    if (strategy === 'search') {
+      llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_grep', { query: 'organization_id', include: '*.php' }, 'search'));
+    } else if (strategy === 'query') {
+      execute.mockResolvedValueOnce({ ok: true, exitCode: 0, stdout: 'organization_id', stderr: '', cwd: workspaceRoot });
+      llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_shell_exec', { command: 'php artisan tinker --execute="dump(2)"' }, 'schema'));
+    }
+    const answer = 'DONE: I found organization_id, but that alone does not establish isolation.';
+    llm.create.mockImplementation(() => mockStopStream(answer));
+    const events = parseSse((await app.invoke('POST', '/api/chat', { body: {
+      autonomousMode: true, taskCwd: workspaceRoot,
+      messages: [{ role: 'user', content: 'Does the app currently support multiple organisations?' }],
+    } })).chunks);
+    expect(events.find(e => e.type === 'tool_activity_result' && e.callId === 'unsupported')).toMatchObject({ status: 'failed' });
+    expect(events.find(e => e.type === 'task_result')?.status).toBe(strategy === 'failed only' ? 'BLOCKED' : 'DONE');
+    if (strategy !== 'failed only') expect(events.filter(e => e.type === 'content').map(e => e.content).join('')).toContain('organization_id');
+  });
+
   it('does not accept evidence invented in an autonomous DONE marker', async () => {
     llm.supportsTools = true;
     llm.create.mockImplementation(() => mockStopStream('DONE: I ran the tests, all checks passed.'));

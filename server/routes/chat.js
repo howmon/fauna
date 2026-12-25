@@ -2850,10 +2850,16 @@ export function registerChatRoute(app, {
               }
             } catch (_) { /* non-fatal */ }
           }
-          if (/\bphp\s+artisan\s+tinker\b/.test(command)
-            && /^\s*(?:Error|[A-Za-z.\\]+Exception)\s+Class ["'][^\r\n]+["'] not found\b/im.test(`${result.stdout}\n${result.stderr}`)) {
-            return JSON.stringify({ ok: false, code: 'TINKER_CLASS_NOT_FOUND',
-              error: 'Tinker failed to resolve the model despite its exit code. Check the controller imports before querying it.' });
+          if (/\bphp\s+artisan\s+tinker\b/.test(command)) {
+            const output = `${result.stdout}\n${result.stderr}`;
+            if (/^\s*(?:Error|[A-Za-z.\\]+Exception)\s+Class ["'][^\r\n]+["'] not found\b/im.test(output)) {
+              return JSON.stringify({ ok: false, code: 'TINKER_CLASS_NOT_FOUND',
+                error: 'Tinker failed to resolve the model despite its exit code. Check the controller imports before querying it.' });
+            }
+            if (/^\s*(?:Error|[A-Za-z.\\]+Exception)\s+Call to undefined method\b/im.test(output)) {
+              return JSON.stringify({ ok: false, code: 'TINKER_UNDEFINED_METHOD',
+                error: 'Tinker called an undefined method. Check the installed framework API or use a supported query.' });
+            }
           }
           if (/\bphp\s+artisan\s+route:list\b[^;&|\n]*--columns\b/.test(command)
             && /--columns["']? option does not exist/i.test(`${result.stdout}\n${result.stderr}`)) {
@@ -3783,7 +3789,11 @@ export function registerChatRoute(app, {
           ],
         };
       };
+      // A failed probe does not invalidate independent findings for an informational answer.
+      let inspectionSucceeded = false;
+      const answeringQuestion = requestProfile.turnIntent === 'answer' && !requiresImplementation && !approval;
       const hasDoneEvidence = () => qaRan || deployResultSummary?.ok || validationToolUsed
+        || (answeringQuestion && inspectionSucceeded && !codeMutationUsed && !browserVerificationRequired)
         || passedBrowserVerification(browserVerification) || (toolCallCount > 0 && !toolFailureObserved)
         || (taskCoverage?.hasItems() && taskCoverage.report().complete);
       const hasBlockedEvidence = (text) => {
@@ -4908,10 +4918,18 @@ export function registerChatRoute(app, {
                 }
               }
               if ((investigateSource || scenario) && toolName === 'fauna_grep' && !postHooks.blocked) projectSearchAttempted = true;
-              if (coverageFiles || runsCommand || toolName === 'fauna_browser' || toolName === 'fauna_read_file') {
+              if (coverageFiles || runsCommand || toolName === 'fauna_browser' || toolName === 'fauna_read_file'
+                || (answeringQuestion && ['fauna_grep', 'fauna_workspace_search'].includes(toolName))) {
                 let observed;
                 try { observed = JSON.parse(originalToolContent); }
                 catch { observed = { ok: false, error: 'No structured execution result.' }; }
+                if (answeringQuestion && !toolFailed && !postHooks.blocked) {
+                  if (toolName === 'fauna_read_file') inspectionSucceeded ||= !!observed?.content?.trim();
+                  if (toolName === 'fauna_grep' || toolName === 'fauna_workspace_search') inspectionSucceeded ||= observed?.count > 0;
+                  if (toolName === 'fauna_shell_exec') inspectionSucceeded ||= (observed?.exitCode === 0
+                    && !observed.killed && !observed.timedOut && !!observed.stdout?.trim())
+                    || /^exit=0(?: stdout_truncated| stderr_truncated)*\n--- stdout ---\n\s*\S/.test(originalToolContent);
+                }
                 if (runsCommand && observed?.code === 'USE_INDEXED_SEARCH') {
                   const search = /\bfind\s/.test(args.command) ? 'fauna_file_search' : 'fauna_grep';
                   if (!noTools && !isCLI && !isOrchestratorTurn && !isProjectSearch) addCatalogTools([search]);
