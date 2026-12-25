@@ -3,6 +3,32 @@ import { buildTaskRequirements, isImplementationIntent } from '../server/lib/tas
 import { profileRequest } from '../server/lib/request-profiler.js';
 
 describe('task requirements', () => {
+  it('distinguishes investigation with a requested repair from inspection alone', () => {
+    for (const content of ['Refactor the parser', 'Repair the import', 'Check the handler and fix the bug']) {
+      const messages = [{ role: 'user', content }];
+      expect(profileRequest({ messages })).toMatchObject({ taskKind: 'engineering', mode: 'mutating' });
+      expect(buildTaskRequirements(messages).readOnly).toBe(false);
+    }
+    for (const content of ['Check the handler', 'Review the code and do not edit it', 'Inspect and fix the parser, plan only']) {
+      expect(buildTaskRequirements([{ role: 'user', content }]).readOnly).toBe(true);
+    }
+  });
+  it('keeps a feature plan separate from implementation and scopes delegated choices to the adjacent request', () => {
+    const user = content => ({ role: 'user', content });
+    const plan = user('Do a plan to support multiple organisations and allow users to choose a default at login');
+    const implement = user('make this app support multiple organisations');
+    const choice = user('do whats best');
+    expect(profileRequest({ messages: [plan] })).toMatchObject({ taskKind: 'engineering', mode: 'read_only' });
+    const stored = { messages: [user('Show manager permissions'), plan, implement, { role: 'assistant', content: 'NEEDS-INPUT: Pick a model.' }] };
+    const task = buildTaskRequirements([choice], stored);
+    expect(task.intent).toContain(implement.content);
+    expect(task.message.content).toContain('choose a default');
+    expect(task.message.content).not.toContain('Show manager permissions');
+    expect(profileRequest({ messages: [choice], stored })).toMatchObject({ turnIntent: 'execute', mode: 'mutating' });
+    for (const messages of [[choice], [plan, choice], [implement, user('Stop'), choice], [implement, user('Show permissions'), choice]]) {
+      expect(profileRequest({ messages }).mode).toBe('read_only');
+    }
+  });
   it('restores explicit recreation across a navigation question and sign-in, not a task change', () => {
     const user = content => ({ role: 'user', content });
     const report = user('Created an invoice of 150k but it shows 0 in the amount http://localhost:4000/invoice. Deleted the invoice, recreate it and verify the errors');

@@ -2069,7 +2069,7 @@ export const SELF_TOOL_DEFS = [
     type: 'function',
     function: {
       name: 'fauna_ask_user_decision',
-      description: 'Ask the user to pick between concrete options before continuing. Use whenever you would otherwise silently make a non-trivial decision on the user\'s behalf — creating a new file/page/branch, choosing between destructive alternatives, picking a framework, overwriting existing work, running a slow/expensive operation, or committing to an irreversible action. Renders the Decision Prompt UI, pauses the agent, and resumes on the next user turn with their answer. Do NOT use for trivial UI questions the user can inspect visually; do NOT use to fish for missing context you can look up yourself.',
+      description: 'Pause only for a material decision the user must make, such as an ambiguous target, conflicting requirements, or an irreversible action outside the request. Inspect available context first. Do not ask permission for routine in-scope work: reading files, creating or editing project files, choosing a reversible implementation, running local checks, or continuing an already requested task. Follow project conventions and verify the result. Respect explicit approval requirements.',
       parameters: {
         type: 'object',
         properties: {

@@ -2,6 +2,25 @@ import { isUserRequest } from './message-provenance.js';
 
 const MAX_REQUESTS = 8;
 const MAX_REQUEST_CHARS = 1000;
+const featureRequest = /^(?:(?:please|can you|could you|would you)\s+)?make (?:this|the|our|my) (?:app(?:lication)?|site|website|system|service|platform|project|api) (?:support|allow|handle|accept|work with|compatible with)\s+\S/i;
+const featurePlan = /^(?:please )?(?:do|make|create|write|draft) (?:a )?plan to (?:support|allow|implement|add|enable)\b/i;
+const delegatedChoice = /^(?:please )?(?:do what['’]?s best|do what is best|use your (?:best )?judg[e]?ment|you decide)[.! ]*$/i;
+
+export function featureIntent(messages, stored) {
+  const latest = textOf(messages?.findLast(isUserRequest));
+  if (featurePlan.test(latest)) return 'plan';
+  const delegated = delegatedChoice.test(latest);
+  let request = latest;
+  if (delegated) {
+    const history = [...(Array.isArray(stored?.messages) ? stored.messages : []), ...messages];
+    const prior = history.filter(isUserRequest).map(textOf);
+    prior.pop();
+    if (prior.at(-1) === latest) prior.pop();
+    request = prior.at(-1) || '';
+  }
+  if (!featureRequest.test(request) || /\b(?:plan only|read.only|without (?:changes|editing)|do not|don['’]t|no (?:edits|changes))\b/i.test(request)) return null;
+  return delegated ? 'delegated' : 'implement';
+}
 const CONTINUATION = /^\s*(?:continue|proceed|go ahead|keep going|do it|fix|resolve|yes|ok|okay)[.! ]*$/i;
 const READ_ONLY_FOLLOWUP = /^(?:(?:please|can you|could you|would you)\s+)?(?:show|explain|describe|summarize|list|inspect|check|test|debug|compare|review|what|why|how)\b/i;
 const TASK_START = /^(?:(?:please|can you|could you|would you)\s+)?(?:implement|fix|resolve|repair|build|create|write|rewrite|generate|refactor|migrate|install|remove|delete|add|update|change|modify|edit|extract|integrate|make)\b/i;
@@ -132,7 +151,14 @@ export function reportedPageIssue(intent) {
   return null;
 }
 
+export function isProjectChange(text) {
+  if (/\b(?:plan only|read.only|without (?:changes|editing)|do not|don['’]t|no (?:edits|changes))\b/i.test(text)) return false;
+  return /^(?:(?:please|can you|could you|would you)\s+)?(?:refactor|repair|rewrite|migrate|integrate|modify|patch|rebuild|scaffold)\s+\S/i.test(text)
+    || /^(?:(?:please|can you|could you|would you)\s+)?(?:check|inspect|investigate|review|debug)\b[^.!?\n]{0,160}\b(?:and|then)\s+(?:fix|repair|patch|implement|update)\b/i.test(text);
+}
+
 export function isImplementationIntent(text) {
+  if (isProjectChange(text)) return true;
   return (TASK_START.test(String(text || '')) && !READ_ONLY_FOLLOWUP.test(String(text || ''))) || isLocalDisplayDefect(text);
 }
 
@@ -235,16 +261,19 @@ export function buildTaskRequirements(messages = [], stored = null, pendingTask 
     if (!TASK_REFINEMENT.test(request) && (isImplementationIntent(request) || READ_ONLY_FOLLOWUP.test(request)
       || displayMismatch(request) || submissionFailure(request) || (localPage(request) && /\b404\b/.test(request)))) taskStart = index;
   }
+  const feature = featureIntent(messages, stored);
+  if (feature === 'plan') taskStart = retained.length - 1;
   const activeRequests = scenarioFollowUp ? [previous, currentReport] : retained.slice(investigation ? -1 : taskStart);
   const activeBounded = activeRequests.length <= MAX_REQUESTS ? activeRequests
     : [activeRequests[0], ...activeRequests.slice(-(MAX_REQUESTS - 1))];
   const target = (retry && pendingTask?.displayTarget) || displayTarget(activeBounded[0] || '', retained.slice(0, taskStart));
-  const bounded = !investigation && !target && !submissionFailure(activeBounded[0] || '') && retained.length <= MAX_REQUESTS ? retained
+  const bounded = feature ? retained.slice(taskStart > 0 && featurePlan.test(retained[taskStart - 1]) ? taskStart - 1 : taskStart)
+    : !investigation && !target && !submissionFailure(activeBounded[0] || '') && retained.length <= MAX_REQUESTS ? retained
     : activeBounded;
   const continuation = !!approval || retry || !latest || CONTINUATION.test(latest);
   const pageClarification = PAGE_CLARIFICATION.test(latest) && activeBounded.length === 2
     && READ_ONLY_FOLLOWUP.test(activeBounded[0]) && /\b404\b/.test(activeBounded[0]);
-  const refinement = TASK_REFINEMENT.test(latest) || pageClarification || !!scenarioFollowUp;
+  const refinement = feature === 'delegated' || TASK_REFINEMENT.test(latest) || pageClarification || !!scenarioFollowUp;
   const current = (approval || resumeSignIn) && pendingTask?.intent ? pendingTask.intent
     : continuation || refinement ? activeBounded.join('\n') : latest;
   const intent = target && !/https?:\/\//i.test(current) && displayMismatch(current) ? `${current}\n${target}` : current;
@@ -255,7 +284,7 @@ export function buildTaskRequirements(messages = [], stored = null, pendingTask 
   return {
     intent,
     investigation,
-    readOnly: !!investigation || historyOnly || READ_ONLY_FOLLOWUP.test(intent),
+    readOnly: feature === 'plan' || !!investigation || historyOnly || (READ_ONLY_FOLLOWUP.test(intent) && !isProjectChange(intent)),
     state: {
       schemaVersion: 1,
       source: 'user-messages',

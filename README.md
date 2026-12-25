@@ -124,7 +124,7 @@ Diagnostic shell output discarded to `/dev/null` or forwarded between file descr
 
 **Task fidelity** — Chat retains a bounded, verbatim set of recent user requests from active and archived history, separately from AI summaries and assistant plans. Continuations recover the original implementation intent; a new read-only request does not inherit it. Newer explicit user instructions can change the approach, but existing code, assistant proposals, and passing tests are not approval to replace a requested architecture or introduce an excluded dependency.
 
-Continuations use the most recent explicit task or read-only topic and its subsequent decisions, rather than reviving every older task. The active goal stays pinned when the request limit is reached; shortened or omitted requirements are flagged for retrieval instead of silently treated as complete. A request to explain a fix does not itself require a file edit. Durable runs record this user-sourced task context separately from summaries.
+Continuations use the most recent explicit task or read-only topic and its subsequent decisions, rather than reviving every older task. A feature plan is separate from an instruction to make the app support that feature. “Do what’s best” delegates design choices for an immediately preceding implementation request, not permission to implement a plan on its own. The active goal stays pinned when the request limit is reached; shortened or omitted requirements are flagged for retrieval instead of silently treated as complete. A request to explain a fix does not itself require a file edit. Durable runs record this user-sourced task context separately from summaries.
 
 Reports of a display mismatch on a local app URL, such as “I entered 150000 but it shows 0,” start a repair task. Fauna requires a failing browser check and a matching successful replay after the edit. Skill lookups and searches aren't proof of a fix. Repeated searches prompt a change of approach, then stop with a blocker if they continue without progress. Only explicit continuations carry pending checklist text into a new user message.
 
@@ -137,6 +137,8 @@ Controller-only requests that explicitly exclude UI work do not require in-app U
 Successful code edits invalidate cached file observations and shell output as well as verification evidence. Repeated implementation-completion claims without a successful mutation are blocked; syntax-only QA cannot make those claims authoritative.
 
 Autonomous tasks accept completion from the host's final `task_result`, not a streamed `DONE:` claim. Configured QA requires matching successful host evidence; failures and abnormal terminal events cannot become success. Host verification is retained in the task result. The final result is emitted before the SSE terminal event, so consumers can finish without waiting for a socket close. The task deadline also applies while waiting on a chat stream; this bounds a run but does not guarantee that every task can finish within its configured timeout.
+
+Requests to inspect and fix a problem include implementation. Routine local edits and checks do not need another confirmation. Explicit approval requirements, ambiguous targets, and project permissions still apply.
 
 For informational questions, a failed probe does not erase independent findings from successful file reads, source searches, or commands with output. Those findings can support an answer but do not replace required implementation, QA, or browser checks.
 

@@ -1997,6 +1997,8 @@ export function registerChatRoute(app, {
         // Baked into every conversation (skipped for delegation sub-agents to save tokens —
         // the orchestrator already enforces these and re-stating them in delegates wastes context).
         (isDelegation || (isolateContext && noTools)) ? '' : FAUNA_CORE_GUIDELINES,
+        requestProfile.feature === 'plan' ? 'Deliver the requested plan now. Recommend a default for unresolved design choices, explain assumptions and alternatives, and keep implementation separate.'
+          : requestProfile.feature === 'delegated' ? 'The user delegated implementation choices. Choose a sensible approach within the requested scope, implement it and verify it. Do not stop at a recap of previous work.' : '',
         smartAgentV2 && !noTools && !requestProfile.literature && (requestProfile.experiment || requestProfile.localResearchOnly)
           ? FAUNA_EXPERIMENT_GUIDELINES : '',
         (!smartAgentV2 || noTools || requestProfile.localResearchOnly) ? '' : requestProfile.literature ? FAUNA_EXPLORATION_GUIDELINES
@@ -2065,6 +2067,7 @@ export function registerChatRoute(app, {
       // threshold. Body messages must fit inside `bodyTokenLimit`.
       const systemTokens   = estimateTokens(fullSystem) + (taskRequirementsMessage ? estimateTokens(taskRequirementsMessage) : 0);
       const _budgetToolFlags = computeToolFlags({ messages: intentMessages, systemPrompt, isDelegation, isCLI, noTools, requestProfile: smartAgentV2 ? requestProfile : null });
+      if (requestProfile.feature && !noTools) _budgetToolFlags.code = true;
       if ((inspectNetwork || checkCurrentTab) && !isCLI && !noTools) _budgetToolFlags.browser = true;
       if (!browserEnabled || projectBrowserDenied) _budgetToolFlags.browser = false;
       if (enableDynamicWidgets) _budgetToolFlags.widget = true;
@@ -3760,6 +3763,13 @@ export function registerChatRoute(app, {
         const m = String(text || '').match(MARKER_RE);
         return m ? m[1].toUpperCase() : null;
       };
+      let confirmationRedirected = false;
+      const routineConfirmation = text => !confirmationRedirected && requiresImplementation && taskScope.writable && !noTools && !isCLI
+        && !requiresUserActionThisTurn && !toolFailureObserved
+        && !/\b(?:ask|confirm|approval|permission|wait)\b/i.test(taskRequirements.intent)
+        && !/\b(?:delete|overwrite|replace|reset|production|remote|deploy|publish|push|install|credentials?|payment|database|which|choose|select|or)\b/i.test(text)
+        && /\b(?:shall i|should i|may i|can i|would you like me to|do you want me to|permission to|approve)\s+(?:(?:proceed|continue)(?: with (?:the )?implementation)?[?!. ]*$|start implementing|implement (?:this|the plan)|(?:read|inspect|edit|create|add|update)\b.{0,60}\b(?:files?|tests?|components?|modules?)\b|run (?:the )?(?:local )?(?:tests?|checks?|build|lint|typecheck)\b)/i.test(text);
+      const routineGuidance = 'Continue the requested work without a courtesy confirmation. Use available project tools and local checks. If a real decision remains, identify the specific unresolved choice.';
       const requiredInputActionFromText = (text) => {
         const scopedClarification = taskRequirements.state.ambiguousFollowUp
           && !mutatingToolUsed && /\?/.test(String(text || ''));
@@ -5337,6 +5347,11 @@ export function registerChatRoute(app, {
               }
             }
 
+            if (toolName === 'fauna_ask_user_decision' && routineConfirmation([args.title, args.prompt].join(' '))) {
+              confirmationRedirected = true;
+              allMessages.push({ role: 'tool', tool_call_id: tc.id, content: routineGuidance });
+              continue;
+            }
             if (!ACTION_BUDGET_EXEMPT_TOOLS.has(toolName)) {
               const admission = sessionActionLimiter.reserve(actionSessionId);
               if (!admission.admitted) {
@@ -5805,6 +5820,19 @@ export function registerChatRoute(app, {
             send({ type: 'error', code: 'telegram_management_failed', error: managementFailureMessage || 'A Fauna management action failed. Check resource permissions and desktop sign-in.' });
             send({ type: 'done', finish_reason: 'management_failed' });
             continueLoop = false;
+          } else if (!toolsLockedForFinalResponse && params.tools?.length && !recovery.count('NO_MUTATION')
+            && finalStatusFromText(visible) === 'NEEDS-INPUT' && routineConfirmation(visible)) {
+            confirmationRedirected = true;
+            retry('NO_MUTATION', routineGuidance);
+          } else if (requiresImplementation && requestProfile.feature && !codeMutationUsed && !missingToolRetryUsed
+            && !noTools && !isCLI && !isProjectSearch && !toolFailureObserved && !requiresUserActionThisTurn
+            && !toolsLockedForFinalResponse && params.tools?.length && taskScope.writable
+            && catalogPolicyAllows('fauna_apply_patch') && catalogPolicyAllows('fauna_read_file')
+            && (/did not provide|not (?:available|exposed)|unavailable/i.test(visible) && /\b(?:edit|shell|tools?)\b/i.test(visible)
+              || (!taskActionSucceeded && requestProfile.feature === 'delegated' && /^BLOCKED:/im.test(visible)))) {
+            missingToolRetryUsed = true;
+            addCatalogTools(['fauna_read_file', 'fauna_apply_patch', 'fauna_shell_exec']);
+            retry('TOOLS', 'Use the available project tools now. Read the relevant source, implement the requested change and verify it. A previous incomplete attempt is not a blocker.');
           } else if (!missingToolRetryUsed && !noTools && !isCLI && !isProjectSearch && !isOrchestratorTurn
             && mcpTools?.length && !statusOnlyTurn && !toolFailureObserved && !requiresUserActionThisTurn && !toolsLockedForFinalResponse
             && finalStatusFromText(assistantText) === 'BLOCKED'

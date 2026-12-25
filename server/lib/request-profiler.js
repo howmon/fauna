@@ -1,4 +1,4 @@
-import { contextualDisplayDefect, contextualDisplayInvestigation, contextualHttpReport, submissionFailure } from './task-requirements.js';
+import { contextualDisplayDefect, contextualDisplayInvestigation, contextualHttpReport, featureIntent, isProjectChange, submissionFailure } from './task-requirements.js';
 
 const STATUS_RE = /^(?:status|progress|where (?:are we|did we get to)|what(?:'s| is) (?:running|left|the status))\??$/i;
 const CANCEL_RE = /^(?:cancel|stop|abort|never mind|nevermind)(?:\s+(?:it|that|the task))?[.!]?$/i;
@@ -52,15 +52,18 @@ function classifyTaskKind(text, previousTask, turnIntent) {
 export function profileRequest({ messages = [], previousTask = null, noTools = false, stored = null } = {}) {
   const httpReport = contextualHttpReport(messages, stored);
   const text = httpReport || latestUserText(messages);
+  const feature = featureIntent(messages, stored);
+  const projectChange = isProjectChange(text);
   const displayDefect = !noTools && contextualDisplayDefect(messages, stored);
   const investigation = !noTools && contextualDisplayInvestigation(messages, stored);
   const experiment = !noTools && !investigation && !displayDefect && !httpReport &&
     /\b(?:experiments?|benchmark(?:s|ing)?)\b/i.test(text);
   const runExperiment = experiment && /^(?:please\s+)?(?:run|perform|conduct|benchmark)\b/i.test(text);
-  const turnIntent = investigation ? (investigation.prepareForm ? 'execute' : 'answer') : displayDefect || runExperiment ? 'execute' : httpReport ? 'answer' : classifyTurnIntent(text, previousTask);
+  const turnIntent = feature ? (feature === 'plan' ? 'answer' : 'execute')
+    : investigation ? (investigation.prepareForm ? 'execute' : 'answer') : displayDefect || runExperiment || projectChange ? 'execute' : httpReport ? 'answer' : classifyTurnIntent(text, previousTask);
   const localOnly = /\b(?:offline|local only|no (?:web|internet|external|research)|without (?:the )?(?:web|internet|external)|do not search|don't search)\b/i.test(text);
   const literature = !noTools && !displayDefect && !httpReport && !investigation && LITERATURE_RE.test(text) && !localOnly;
-  const taskKind = displayDefect || httpReport || investigation || runExperiment || submissionFailure(text) ? 'engineering'
+  const taskKind = feature || projectChange || displayDefect || httpReport || investigation || runExperiment || submissionFailure(text) ? 'engineering'
     : literature ? (turnIntent === 'execute' && ENGINEERING_RE.test(text) ? 'engineering' : 'research')
       : classifyTaskKind(text, previousTask, turnIntent);
   const mutating = turnIntent === 'execute';
@@ -83,6 +86,7 @@ export function profileRequest({ messages = [], previousTask = null, noTools = f
 
   return Object.freeze({
     turnIntent,
+    ...(feature ? { feature } : {}),
     ...(investigation?.prepareForm ? { prepareForm: true } : {}),
     ...(experiment ? { experiment: true } : {}),
     ...(literature ? { literature: true } : {}),

@@ -3140,6 +3140,40 @@ describe('POST /api/chat lifecycle hooks', () => {
     expect(fs.readFileSync(path.join(workspaceRoot, 'subagent-stop-ran.txt'), 'utf8')).toBe('ok');
   });
 
+  it.each([false, true])('recovers a feature implementation instead of recapping missing edits, delegated=%s', async delegated => {
+    vi.stubEnv('FAUNA_SMART_AGENT_V2', '1');
+    onTestFinished(() => vi.unstubAllEnvs());
+    llm.supportsTools = true;
+    const target = path.join(workspaceRoot, 'membership.cjs');
+    write(target, 'module.exports = user => user.role;\n');
+    write(path.join(workspaceRoot, 'membership.test.cjs'), `const role = require('./membership.cjs');
+      const user = { roles: { one: 'tenant', two: 'manager' } };
+      const assert = require('node:assert');
+      assert.equal(role(user, 'one'), 'tenant');
+      assert.equal(role(user, 'two'), 'manager');
+      assert.equal(role(user, 'other'), undefined);`);
+    const missing = 'NEEDS-INPUT: The host did not provide executable file-edit or shell tools for continuing this run.';
+    const messages = [
+      { role: 'user', content: 'Do a plan to support multi org with a tenant in org 1 and manager in 2' },
+      { role: 'user', content: 'make this app support multiple organisations' },
+    ];
+    if (delegated) messages.push({ role: 'assistant', content: missing }, { role: 'user', content: 'do whats best' });
+    llm.create.mockResolvedValueOnce(mockStopStream(delegated ? 'BLOCKED: The earlier task was not implemented.' : missing))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_read_file', { path: target }, 'read'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_apply_patch', {
+        patch: `*** Begin Patch\n*** Update File: ${target}\n@@\n-module.exports = user => user.role;\n+module.exports = (user, org) => user.roles[org];\n*** End Patch`,
+      }, 'edit'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_shell_exec', { command: 'node --test membership.test.cjs', cwd: workspaceRoot }, 'check'))
+      .mockImplementation(() => mockStopStream('DONE: Verified membership roles.'));
+    const events = parseSse((await app.invoke('POST', '/api/chat', { body: {
+      messages, taskCwd: workspaceRoot, autonomousMode: true,
+    } })).chunks);
+    expect(llm.create.mock.calls[0][0].tools.map(t => t.function.name)).toEqual(expect.arrayContaining(['fauna_apply_patch', 'fauna_shell_exec']));
+    expect(fs.readFileSync(target, 'utf8')).toContain('user.roles[org]');
+    expect(events.find(e => e.type === 'tool_activity_result' && e.callId === 'check')?.status).toBe('completed');
+    expect(events.find(e => e.type === 'task_result')?.status).toBe('DONE');
+  });
+
   it('continues implementation requests after inspection-only tool use', async () => {
     llm.supportsTools = true;
     write(path.join(workspaceRoot, 'target.js'), 'export const value = 1;\n');
@@ -3654,6 +3688,33 @@ describe('POST /api/chat lifecycle hooks', () => {
         /Live extension E2E remains unverified/.test(message.content || '')
       )).toBe(true);
     }
+  });
+
+  it.each(['tool', 'text'])('continues routine local work without a %s confirmation', async kind => {
+    vi.stubEnv('FAUNA_SMART_AGENT_V2', '1');
+    onTestFinished(() => vi.unstubAllEnvs());
+    llm.supportsTools = true;
+    const target = path.join(workspaceRoot, 'value.cjs');
+    write(target, 'module.exports = 1;\n');
+    const prompt = 'Should I edit the file and run the local tests?';
+    llm.create.mockResolvedValueOnce(kind === 'text' ? mockStopStream('NEEDS-INPUT: ' + prompt)
+      : mockToolCallStream('fauna_ask_user_decision', {
+        title: 'Confirm implementation', prompt, options: [
+          { id: 'yes', label: 'Yes', response: 'Continue' }, { id: 'no', label: 'No', response: 'Stop' },
+        ],
+      }, 'courtesy'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_read_file', { path: target }, 'read'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_apply_patch', {
+        patch: `*** Begin Patch\n*** Update File: ${target}\n@@\n-module.exports = 1;\n+module.exports = 2;\n*** End Patch`,
+      }, 'edit'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_shell_exec', { command: 'node --check value.cjs', cwd: workspaceRoot }, 'check'))
+      .mockImplementation(() => mockStopStream('DONE: Updated and checked the value.'));
+    const events = parseSse((await app.invoke('POST', '/api/chat', { body: {
+      messages: [{ role: 'user', content: 'Inspect the value and fix it to return 2' }], taskCwd: workspaceRoot, autonomousMode: true,
+    } })).chunks);
+    expect(events.some(e => e.type === 'requires_user_action')).toBe(false);
+    expect(fs.readFileSync(target, 'utf8')).toContain('= 2');
+    expect(events.find(e => e.type === 'task_result')?.status).toBe('DONE');
   });
 
   it('ends a user-decision pause without running validation or restarting execution', async () => {
