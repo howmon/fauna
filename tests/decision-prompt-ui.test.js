@@ -16,6 +16,43 @@ const browserExecutablePath = [
 ].find(file => fs.existsSync(file));
 
 describe('decision prompt composer replacement', () => {
+  it('restores numbered choices, requires independent answers and submits one reply', async context => {
+    if (!browserExecutablePath) { context.skip('No installed browser.'); return; }
+    const browser = await chromium.launch({ executablePath: browserExecutablePath, headless: true });
+    try {
+      const page = await browser.newPage({ viewport: { width: 390, height: 550 } });
+      await page.setContent('<div id="decision-prompt-host"></div><div id="input-wrap"><textarea id="msg-input"></textarea></div>');
+      await page.addStyleTag({ content: cssSource });
+      await page.addScriptTag({ content: componentSource });
+      await page.evaluate(() => {
+        window.replies = [];
+        window.sendMessage = () => replies.push(document.querySelector('#msg-input').value);
+        renderDecisionPrompt({
+          kind: 'model-input', options: [{ id: 'provide-details' }, { id: 'cancel' }],
+          prompt: 'Choose scope: 1. Should a manager be able to view **every project**, or only selected projects? 2. Should access be limited to **read-only**, or allow edits? 3. Should reports include only totals, or also show members? This affects visibility.',
+        }, {});
+      });
+      expect(await page.getByRole('radio').count()).toBe(9);
+      expect(await page.getByRole('radio', { checked: true }).count()).toBe(0);
+      expect(await page.locator('form').innerText()).not.toMatch(/Provide details|Cancel task|\*\*/);
+      await page.getByRole('radio', { name: 'only selected projects' }).check();
+      await page.getByRole('radio', { name: 'read-only' }).check();
+      await page.getByText('Submit').click();
+      expect(await page.evaluate(() => replies)).toEqual([]);
+      await page.getByRole('radio', { name: 'Something else' }).last().check();
+      await page.getByRole('textbox').fill('Omit reports');
+      await page.getByText('Submit').click();
+      expect(await page.evaluate(() => replies)).toEqual(['1. only selected projects\n2. read-only\n3. Omit reports']);
+      await page.evaluate(() => renderDecisionPrompt({ kind: 'model-input', prompt: 'Which project?' }, {}));
+      expect(await page.getByRole('radio').count()).toBe(0);
+      await page.getByRole('textbox').fill('North');
+      await page.getByText('Submit').click();
+      expect(await page.evaluate(() => replies.at(-1))).toBe('North');
+    } finally {
+      await browser.close();
+    }
+  });
+
   it('scrolls long choices inside a capped list while keeping heading and actions visible', async context => {
     const executablePath = browserExecutablePath;
     if (!executablePath) { context.skip('No installed Chrome/Edge for layout verification.'); return; }

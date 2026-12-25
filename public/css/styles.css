@@ -2655,6 +2655,15 @@ body.todo-bar-open .plan-panel { display: none; }
   padding: 0;
   border: 0;
 }
+.decision-question {
+  min-width: 0;
+  border: 0;
+  margin: 0;
+  padding: 0;
+}
+.decision-question legend { padding: 0; }
+.decision-question > * + * { margin-top: 6px; }
+.decision-question + .decision-question { margin-top: 8px; }
 .decision-prompt-option {
   display: flex;
   align-items: flex-start;

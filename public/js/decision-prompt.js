@@ -1,6 +1,32 @@
+// Also recover choices from older saved pauses that only offered "Provide details".
+function _decisionQuestions(prompt) {
+  var text = prompt.replace(/\*\*([^*]+)\*\*/g, '$1').trim();
+  var parts = text.split(/(?:^|\s+)\d+[.)]\s+|\n\s*[-*]\s+/);
+  if (parts.length > 2 && parts[0].trim() && parts.slice(1).every(part => !part.includes('?'))) {
+    return { context: '', groups: [{ question: parts[0].trim(), choices: parts.slice(1).map(part => part.trim()) }] };
+  }
+  var context = parts.length > 1 ? parts.shift().trim() : '';
+  var groups = parts.map(function(part) {
+    var end = part.indexOf('?');
+    if (end >= 0 && part.lastIndexOf('?') !== end) return { question: part.trim(), choices: [] };
+    var question = end < 0 ? part.trim() : part.slice(0, end + 1).trim();
+    if (end >= 0 && part.slice(end + 1).trim()) context += ' ' + part.slice(end + 1).trim();
+    var choices = question.replace(/\?$/, '').split(/,?\s+or\s+/i);
+    if (choices.length < 2 || !question.endsWith('?')) return { question, choices: [] };
+    choices[0] = choices[0].replace(/^.*?:\s+/, '')
+      .replace(/^should\s+.+?\s+(?:be able to|be limited to|include|use|choose|allow|support)\s+/i, '')
+      .replace(/^(?:should (?:i|we)|do you (?:want|prefer)|would you (?:like|prefer))\s+/i, '');
+    return { question, choices };
+  });
+  return { context: context.trim(), groups };
+}
+
 function _decisionPromptModel(action) {
   action = action || {};
-  var options = Array.isArray(action.options) && action.options.length
+  var questions = action.kind === 'model-input' && (!action.options?.length ||
+    (action.options.length === 2 && action.options[0]?.id === 'provide-details' && action.options[1]?.id === 'cancel'))
+    ? _decisionQuestions(action.prompt || 'Your answer') : null;
+  var options = questions ? [] : Array.isArray(action.options) && action.options.length
     ? action.options.slice()
     : [
         {
@@ -23,7 +49,8 @@ function _decisionPromptModel(action) {
     title: action.title || 'Your input is required',
     prompt: action.prompt || 'Fauna is waiting for you before it can continue.',
     options: options,
-    allowCustom: action.allowCustom !== false,
+    questions,
+    allowCustom: !questions && action.allowCustom !== false,
     customLabel: action.customLabel || 'Something else',
     customPlaceholder: action.customPlaceholder || 'Tell Fauna what to do instead…',
   };
@@ -34,6 +61,39 @@ function _decisionPromptEl(tag, className, text) {
   if (className) element.className = className;
   if (text != null) element.textContent = text;
   return element;
+}
+
+function _decisionQuestionField(group, index, list) {
+  var field = _decisionPromptEl('fieldset', 'decision-question');
+  field.appendChild(_decisionPromptEl('legend', 'decision-prompt-option-label', group.question));
+  var input = _decisionPromptEl('textarea', 'decision-prompt-custom-input');
+  input.placeholder = 'Your answer';
+  input.setAttribute('aria-label', group.question);
+  input.hidden = group.choices.length > 0;
+  input.required = !input.hidden;
+  if (group.choices.length) group.choices.concat(['Something else']).forEach(function(choice, i) {
+    var label = _decisionPromptEl('label', 'decision-prompt-option');
+    var radio = document.createElement('input');
+    radio.type = 'radio';
+    radio.name = 'decision-question-' + index;
+    radio.required = true;
+    radio.value = choice;
+    radio.addEventListener('change', function() {
+      input.hidden = i !== group.choices.length;
+      input.required = !input.hidden;
+      if (!input.hidden) input.focus();
+    });
+    label.appendChild(radio);
+    label.appendChild(_decisionPromptEl('span', 'decision-prompt-option-label', choice));
+    field.appendChild(label);
+  });
+  field.appendChild(input);
+  list.appendChild(field);
+  return function() {
+    var answer = input.hidden ? field.querySelector('input:checked')?.value : input.value.trim();
+    if (!answer) { input.focus(); return ''; }
+    return answer;
+  };
 }
 
 function hideDecisionPrompt(opts) {
@@ -85,10 +145,16 @@ function renderDecisionPrompt(action, conv) {
   dismiss.innerHTML = '<i class="ti ti-x" aria-hidden="true"></i>';
   header.appendChild(dismiss);
   form.appendChild(header);
-  form.appendChild(_decisionPromptEl('p', 'decision-prompt-copy', decision.prompt));
+  form.appendChild(_decisionPromptEl('p', 'decision-prompt-copy', decision.questions
+    ? (decision.questions.groups.length > 1 ? 'Answer each question to continue.' : 'Answer to continue.') : decision.prompt));
 
   var options = _decisionPromptEl('fieldset', 'decision-prompt-options');
-  options.setAttribute('aria-label', decision.prompt || decision.title);
+  options.setAttribute('aria-label', decision.questions ? decision.title : decision.prompt || decision.title);
+  var answers = [];
+  if (decision.questions) {
+    if (decision.questions.context) options.appendChild(_decisionPromptEl('p', 'decision-prompt-copy', decision.questions.context));
+    answers = decision.questions.groups.map((group, index) => _decisionQuestionField(group, index, options));
+  }
   var recommended = decision.options.find(function(option) { return option && option.recommended; });
   var selectedId = recommended ? recommended.id : (decision.options[0] && decision.options[0].id);
   var selectedOption = decision.options.find(function(option) { return option && option.id === selectedId; });
@@ -187,10 +253,14 @@ function renderDecisionPrompt(action, conv) {
   form.addEventListener('submit', function(event) {
     event.preventDefault();
     var selected = form.querySelector('input[name="decision-option"]:checked');
-    if (!selected) return;
+    if (!selected && !answers.length) return;
     var response = '';
     var option = decision.options.find(function(item) { return item.id === selected.value; });
-    if (selected.value === '__custom__' || (option && option.custom)) {
+    if (answers.length) {
+      var replies = answers.map(read => read());
+      if (replies.some(reply => !reply)) return;
+      response = replies.length === 1 ? replies[0] : replies.map((answer, i) => (i + 1) + '. ' + answer).join('\n');
+    } else if (selected.value === '__custom__' || (option && option.custom)) {
       response = customInput ? customInput.value.trim() : '';
       if (!response) {
         if (customInput) customInput.focus();
@@ -216,7 +286,7 @@ function renderDecisionPrompt(action, conv) {
   host.replaceChildren(form);
   host.hidden = false;
   inputWrap.hidden = true;
-  var checked = form.querySelector('input[name="decision-option"]:checked');
+  var checked = form.querySelector(answers.length ? '.decision-question input, .decision-question textarea' : 'input[name="decision-option"]:checked');
   if (checked) checked.focus();
 }
 

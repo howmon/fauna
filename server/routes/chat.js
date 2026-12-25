@@ -2039,7 +2039,7 @@ export function registerChatRoute(app, {
         // acceptance criteria, and QA gate. Constant for the whole run, so it
         // belongs in the stable prefix (acceptance criteria are fixed up-front).
         autonomousMode
-          ? '\n## Autonomous Completion Contract\nThis conversation is running until done. Your FINAL message MUST start with exactly one of these markers on its own line: `DONE:` (work verified complete), `BLOCKED:` (cannot proceed without external action), or `NEEDS-INPUT:` (require user info). After the marker, list which acceptance criteria you verified and how.'
+          ? '\n## Autonomous Completion Contract\nThis conversation is running until done. Your FINAL message MUST start with exactly one of these markers on its own line: `DONE:` (work verified complete), `BLOCKED:` (cannot proceed without external action), or `NEEDS-INPUT:` (require user info). After the marker, list which acceptance criteria you verified and how. For a necessary choice use fauna_ask_user_decision with concrete alternatives when available. For multiple independent choices, use NEEDS-INPUT: with one numbered question per line and explicit alternatives separated by " or ".'
             + (effectiveAcceptance ? `\n\n## Acceptance Criteria\n${effectiveAcceptance}\n\nDo not emit DONE: until every criterion above is verifiably satisfied. Cite the verification (tool output, test run, file path) for each one in your final message.` : '')
             + (qaCommand ? `\n\n## QA Gate\nBefore you emit DONE:, fauna will automatically run \`${qaCommand}\` and feed the result back as a tool message. If it fails, you must address the failure and continue — do NOT emit DONE: on a failing QA run.` : '')
             + (deployCommand ? `\n\n## Deploy Gate\nThe user has APPROVED deploying this run. After QA passes (or after DONE: when no QA is configured), fauna will automatically run \`${deployCommand}\`. Treat the deploy output as part of the verification — if it fails, do NOT emit DONE: until the deploy succeeds or you escalate with BLOCKED:.` : '')
@@ -3816,21 +3816,7 @@ export function registerChatRoute(app, {
           kind: 'model-input',
           title: 'Fauna needs your input',
           prompt: prompt || 'Provide the missing information so Fauna can continue.',
-          options: [
-            {
-              id: 'provide-details',
-              label: 'Provide details',
-              description: 'Answer the question and continue the current task.',
-              response: '',
-              recommended: true,
-              custom: true,
-            },
-            {
-              id: 'cancel',
-              label: 'Cancel task',
-              response: 'Cancel this task and do not continue.',
-            },
-          ],
+          allowCustom: true,
         };
       };
       // A failed probe does not invalidate independent findings for an informational answer.

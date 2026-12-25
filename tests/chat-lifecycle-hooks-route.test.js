@@ -3549,10 +3549,9 @@ describe('POST /api/chat lifecycle hooks', () => {
       kind: 'model-input',
       title: 'Fauna needs your input',
       prompt: 'Which builder page should receive the inspector?',
-      options: expect.arrayContaining([
-        expect.objectContaining({ id: 'provide-details', recommended: true, custom: true }),
-      ]),
+      allowCustom: true,
     });
+    expect(event.action.options).toBeUndefined();
   });
 
   it.each([true, false])('recovers a hidden shell schema only when enabled, shellEnabled=%s', async shellEnabled => {
