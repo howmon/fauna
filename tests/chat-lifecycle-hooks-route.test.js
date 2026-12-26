@@ -562,6 +562,27 @@ describe('POST /api/chat lifecycle hooks', () => {
     expect(events.at(-1).finish_reason).toBe('browser_recheck_missing');
   });
 
+  it('recovers a failed evaluation with one snapshot instead of accepting a premature blocker', async () => {
+    llm.supportsTools = true;
+    const results = [{ ok: false, code: 'evaluation_exception', exception: 'TypeError', error: 'No element' },
+      { ok: true, matched: 1, elements: [{ selector: '#calendar', x: 100, y: 20 }] }];
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_browser', { action: 'evaluate', js: 'document.querySelector(".old").offsetLeft' }, 'eval'))
+      .mockResolvedValueOnce(mockStopStream('BLOCKED: Cannot measure the entry point.'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_browser', { action: 'snapshot' }, 'inspect'))
+      .mockImplementation(() => mockStopStream('The calendar starts at x=100.'));
+    const events = parseSse((await app.invoke('POST', '/api/chat', {
+      body: { taskCwd: workspaceRoot, messages: [{ role: 'user', content: 'Where is the calendar on this page?' }] },
+      onEvent(event) {
+        if (event.type === 'client_tool_pending') void app.invoke('POST', '/api/client-tool-result', {
+          body: { callId: event.callId, result: results.shift() },
+        });
+      },
+    })).chunks);
+    expect(llm.create.mock.calls[2][0].tool_choice.function.name).toBe('fauna_browser');
+    expect(events.filter(e => e.type === 'client_tool_pending')).toHaveLength(2);
+    expect(events.filter(e => e.type === 'content').map(e => e.content).join('')).toBe('The calendar starts at x=100.');
+  });
+
   it('checks network and project evidence before accepting a DOM blocker after an undefined evaluation', async () => {
     llm.supportsTools = true;
     const file = path.join(workspaceRoot, 'InvoiceController.php');
@@ -903,11 +924,32 @@ describe('POST /api/chat lifecycle hooks', () => {
     });
   });
 
+  it.each([['rg --files | head', 'fauna_file_search'], ['rg calendar app | head', 'fauna_grep']])(
+    'selects native search without launching a missing binary: %s', async (command, tool) => {
+      llm.supportsTools = true;
+      registerChatRoute(app, { ...makeDeps(workspaceRoot), augmentedPath: workspaceRoot, userHome: workspaceRoot });
+      const shell = vi.spyOn(shellRunner, 'runShell');
+      llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_shell_exec', { command }, 'search'))
+        .mockImplementation(() => mockStopStream('No search results yet.'));
+      await app.invoke('POST', '/api/chat', { body: { taskCwd: workspaceRoot,
+        messages: [{ role: 'user', content: 'Where is the calendar in this project?' }],
+      } });
+      expect(JSON.stringify(llm.create.mock.calls[0][0].messages)).toContain('rg is not on the managed PATH');
+      expect(shell).not.toHaveBeenCalled();
+      expect(llm.create.mock.calls[1][0].tool_choice.function.name).toBe(tool);
+    });
+
   it.each([
     ['rg 404 app.log | tail', 'rg missing app.log', 'zsh:1: command not found: rg', 'fauna_grep'],
     ['php artisan route:list --columns=uri', 'php artisan route:list --columns=name', 'The "--columns" option does not exist.', null],
   ])('does not repeat an unsupported command even when a pipeline masks the failure: %s', async (first, second, stderr, fallback) => {
     llm.supportsTools = true;
+    if (fallback) {
+      const bin = path.join(workspaceRoot, 'bin');
+      write(path.join(bin, 'rg'), '#!/bin/sh\nexit 1\n');
+      fs.chmodSync(path.join(bin, 'rg'), 0o755);
+      registerChatRoute(app, { ...makeDeps(workspaceRoot), augmentedPath: bin });
+    }
     const execute = vi.spyOn(shellRunner, 'runShell').mockResolvedValue({
       ok: true, exitCode: 0, stdout: '', stderr, cwd: workspaceRoot,
     });
@@ -2870,6 +2912,35 @@ describe('POST /api/chat lifecycle hooks', () => {
       { action: 'assert', selector: '#outcome', property: 'text', expected: 'After' }],
   };
 
+  it('switches repeated layout failures to inspection and still requires a passing journey', async () => {
+    llm.supportsTools = true;
+    const args = { ...browserArgs, steps: [browserArgs.steps[0],
+      { action: 'assert', selector: '#outcome', property: 'rect', name: 'left', expected: 395 }] };
+    const mismatch = { ...browserEvidence, ok: false, code: 'dom_mismatch',
+      checks: [{ ...args.steps[1], ok: false, matched: 1, visible: true, actual: 100 }] };
+    const results = [mismatch, mismatch, { ok: true, matched: 1, elements: [{ selector: '#outcome', x: 395 }] },
+      { ...browserEvidence, checks: [{ ...args.steps[1], ok: true, matched: 1, visible: true, actual: 395 }] }];
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_browser', args, 'first'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_browser', args, 'second'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_browser', { action: 'snapshot' }, 'compare'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_browser', args, 'fresh'))
+      .mockImplementation(() => mockStopStream('The rendered left edge now measures 395px.'));
+    const events = parseSse((await app.invoke('POST', '/api/chat', {
+      body: { taskCwd: workspaceRoot, messages: [{ role: 'user', content: 'Verify the calendar layout in the in-app browser.' }] },
+      onEvent(event) {
+        if (event.type === 'client_tool_pending') void app.invoke('POST', '/api/client-tool-result', {
+          body: { callId: event.callId, result: results.shift() },
+        });
+      },
+    })).chunks);
+    const inspection = llm.create.mock.calls[2][0];
+    expect(inspection.tool_choice.function.name).toBe('fauna_browser');
+    expect(inspection.tools.find(t => t.function.name === 'fauna_browser').function.parameters.properties.action.enum).toEqual(['snapshot']);
+    const outcome = events.find(e => e.type === 'task_result');
+    expect(outcome, outcome?.content)
+      .toMatchObject({ status: 'DONE', verification: { browser: { ok: true } } });
+  });
+
   it('requests a plan update after a verified approval continuation rather than publishing an unfinished answer', async () => {
     llm.supportsTools = true;
     const item = { id: 1, title: 'Verify create and index flow', status: 'in-progress' };
@@ -3885,6 +3956,7 @@ describe('POST /api/chat lifecycle hooks', () => {
       });
     } })).chunks);
     expect(shell).toHaveBeenCalledTimes(2);
+    expect(JSON.stringify(llm.create.mock.calls.at(-1)[0].messages)).toContain('The checklist is complete and current checks passed');
     expect(events).toContainEqual(expect.objectContaining({ type: 'task_result', status: 'DONE' }));
     expect(events.some(e => e.type === 'content' && e.content.includes('Both tests passed'))).toBe(true);
   });

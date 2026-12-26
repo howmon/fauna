@@ -109,11 +109,11 @@ import { projectCapabilities } from '../lib/capability-projection.js';
 import { correctedPreflight, deploymentObservation, detectAutoVerifyCommand, documentCheckFiles, endsWithPhpUnit, resolveBrowserExtensionRoot, resolveVerificationRoot, validationCommandKeys } from '../../lib/verification-command.js';
 import { ACTION_APPROVALS, asksAboutPriorTurns, browserFollowUp, buildTaskRequirements, explicitlyReadOnly, isImplementationIntent, isLocalDisplayDefect, orchestrationApproval, reportedPageIssue, submissionFailure, TASK_FIDELITY_RULES } from '../lib/task-requirements.js';
 import { createDefectEvidence } from '../lib/defect-evidence.js';
-import { freshGradleReport, isFocusedTestCommand, phpTestPreflight, testIdentity, scenarioHints } from '../lib/scenario-tests.js';
+import { executableOnPath, freshGradleReport, isFocusedTestCommand, phpTestPreflight, testIdentity, scenarioHints } from '../lib/scenario-tests.js';
 import { getWorkspaceIndexAsync } from '../../lib/workspace-index.js';
 import { testOutcome } from '../../lib/test-results.js';
 import { batchUpdateReceipt, coverageContext, createTurnRecovery, EDIT_ACTION, laravelSeedRun, projectCapabilitiesFor, projectRecovery, resumeVerification, seedReadback, verifiedExistingBehavior } from '../lib/turn-recovery.js';
-import { executionRecoveryHint } from '../lib/execution-recovery.js';
+import { browserFailureDetail, executionRecoveryHint } from '../lib/execution-recovery.js';
 import { isUiChange, passedBrowserVerification as validBrowserEvidence } from '../../lib/browser-verification.js';
 import { browserWebEvidence } from '../../lib/web-evidence.js';
 import { SessionActionLimiter, formatActionLimit } from '../lib/session-action-limiter.js';
@@ -525,9 +525,9 @@ export function buildToolActivityResult(toolName, args = {}, result) {
   if (typeof result === 'string') {
     try { parsed = JSON.parse(result); } catch (_) { parsed = null; }
   }
-  if (toolName === 'fauna_browser' && ['eval', 'evaluate'].includes(args.action) &&
-    /^(?:ERROR:|undefined$|\(undefined\)$)/.test(String(parsed?.result ?? ''))) {
-    return { status: 'failed', summary: 'No usable evaluation result. Inspect the page with snapshot or extract.' };
+  const detail = toolName === 'fauna_browser' && browserFailureDetail(args.action, parsed);
+  if (detail && args.action !== 'verify') {
+    return { status: 'failed', summary: detail.summary, browserResult: { code: detail.code } };
   }
   if (toolName === 'fauna_browser' && isBrowserRead(args.action) && parsed?.version === 1) {
     const entries = parsed.data?.events || parsed.data?.log?.entries || parsed.data?.candidates;
@@ -557,7 +557,7 @@ export function buildToolActivityResult(toolName, args = {}, result) {
       matched: Number.isInteger(parsed.matched) ? parsed.matched : undefined, truncated: parsed.truncated === true };
     const failure = parsed.error === 'Browser permission is disabled for this task'
       ? parsed.error : (code || 'Browser action failed').replace(/_/g, ' ');
-    const summary = failed ? failure
+    const summary = failed ? detail?.summary || failure
       : args.action === 'verify' ? `Checked ${checks.length} DOM assertions`
         : args.action === 'snapshot' && browserResult.matched != null ? `Found ${browserResult.matched} elements` : 'Completed';
     return { status: failed ? 'failed' : 'completed', summary, browserResult };
@@ -2019,6 +2019,8 @@ export function registerChatRoute(app, {
       //      then stay (sticky), so they extend the cacheable region.
       //   3. VOLATILE SUFFIX — project state, facts, summaries, plan: these
       //      change turn-to-turn, so they go last where a cache miss is cheap.
+      let missingRg = shellEnabled !== false && !noTools && !statusOnlyTurn
+        && !executableOnPath('rg', managedShellProfile.env.PATH);
       const fullSystem = [
         systemPrompt,
         TASK_FIDELITY_RULES,
@@ -2027,6 +2029,7 @@ export function registerChatRoute(app, {
         // Baked into every conversation (skipped for delegation sub-agents to save tokens —
         // the orchestrator already enforces these and re-stating them in delegates wastes context).
         (isDelegation || (isolateContext && noTools)) ? '' : FAUNA_CORE_GUIDELINES,
+        missingRg ? 'rg is not on the managed PATH. Use fauna_grep for text and fauna_file_search for filenames when available.' : '',
         retrospective ? 'Explain the delay from the conversation history. Distinguish observed facts from inference. Do not repeat the task, disclose secrets or claim new verification.' : '',
         batchUpdate ? 'This is an application data operation, not a source edit. Check current state before repeating any prior write. If the requested state already holds, report it without rewriting records. Verify the actual data, not an unrelated test suite. Return only aggregate counts; never print credentials or hashes.' : '',
         seedRequest ? 'Inspect the seeder and actual schema first. Establish a baseline for records the user wants preserved. Run additive seeding separately from verification. If verification fails, correct only the check and do not repeat the write. Never infer preservation from a successful exit or counts alone.' : '',
@@ -2719,9 +2722,9 @@ export function registerChatRoute(app, {
             return JSON.stringify({ ok: false, code: 'UNSUPPORTED_ROUTE_COLUMNS',
               error: 'This Laravel installation rejected --columns. Use php artisan route:list --help or inspect the route files.' });
           }
-          if (missingRg && /(?:^|[;&|]\s*)rg\s/.test(command)) {
+          if (missingRg && /^\s*rg\s/.test(command) && catalogPolicyAllows(/\brg\s+--files\b/.test(command) ? 'fauna_file_search' : 'fauna_grep')) {
             return JSON.stringify({ ok: false, code: 'USE_INDEXED_SEARCH',
-              error: 'rg was unavailable in this run. Use fauna_grep with a file pattern instead.' });
+              error: 'rg is unavailable. Use native text or file search instead.' });
           }
           if (isUnboundedRecursiveSearch(command)) {
             return JSON.stringify({
@@ -3261,6 +3264,7 @@ export function registerChatRoute(app, {
       let narrationNudgeFired = false; // only inject the coaching nudge once per request
       let toolsLockedForFinalResponse = false;
       let finalCorrectionUsed = false;
+      let readyRevision = null;
       let finalResponseStopReason = '';
       let mutationRecoveryAttempted = false;
       let imageWarningSent = false;
@@ -3319,7 +3323,6 @@ export function registerChatRoute(app, {
       // Stalled-DOCX-Rewrite-Attempts v2.0.9 transcript, where the declared-work
       // guard's nudge fired but the model still didn't write.
       let forceToolChoice = null;
-      let missingRg = false;
       let unsupportedRouteColumns = false;
       let failedMethod = failedSubmission && resumedWork?.failedMethod;
       let networkAttempted = !!failedMethod;
@@ -3341,6 +3344,8 @@ export function registerChatRoute(app, {
       let phpSetup = null;
       let projectHasSources = true;
       const failureStreaks = new Map();
+      let browserRepair = null;
+      let snapshotRecoveryUsed = false;
       let observedHttpFailure = !!failedMethod;
       let logAttempted = !!resumedWork?.logAttempted;
       let noOutputStreamRetries = 0;
@@ -3408,7 +3413,7 @@ export function registerChatRoute(app, {
       const preflightRetries = new Map();
       const planFailures = new Map();
       let lastRecoveryPlan = '';
-      const trackPlanCheck = (key, kind, callId, passed, args) => {
+      const trackPlanCheck = (key, kind, callId, passed, args, summary) => {
         if (passed) {
           planFailures.delete(key);
           return;
@@ -3416,8 +3421,11 @@ export function registerChatRoute(app, {
         if (!smartAgentV2 || !taskPlan?.items?.length) return;
         const prior = planFailures.get(key);
         const attempts = prior?.failedAt === verificationRevision ? prior.attempts + 1 : 1;
-        const check = args && { cwd: args.cwd || verificationProjectRoot,
-          command: args.command.length <= 1500 ? scrubSecrets(args.command).text : '[command too long; inspect the original invocation]' };
+        const check = {
+          ...(summary ? { summary: scrubSecrets(summary).text.slice(0, 240) } : {}),
+          ...(args ? { cwd: args.cwd || verificationProjectRoot,
+            command: args.command.length <= 1500 ? scrubSecrets(args.command).text : '[command too long; inspect the original invocation]' } : {}),
+        };
         planFailures.set(key, { kind, callId, failedAt: verificationRevision, attempts, check });
       };
       const validationKey = (command, cwd) => {
@@ -3641,6 +3649,7 @@ export function registerChatRoute(app, {
         'fauna_workspace_search', 'fauna_semantic_search', 'fauna_shell_exec',
       ]);
       const invalidateVerification = (files = []) => {
+        browserRepair = null;
         defect.edit(files);
         for (const key of toolCallsSeen.keys()) {
           if (FILE_OBSERVATION_TOOLS.has(key.split('|')[0])) toolCallsSeen.delete(key);
@@ -4473,6 +4482,7 @@ export function registerChatRoute(app, {
           const calls = pendingCalls.filter(tc => tc && tc.function?.name);
           const newInspections = new Set();
           let roundAdvanced = false;
+          let repeatedPass = false;
           if (!calls.length) { send({ type: 'done', finish_reason: finishReason }); continueLoop = false; break; }
           // Include the streamed preamble in the assistant turn so the model can
           // see its own previous narration next iteration. Without this, the
@@ -4566,6 +4576,7 @@ export function registerChatRoute(app, {
             _traceToolStarted(toolName, args);
             const toolStartedAt = Date.now();
             let toolFailed = false;
+            let failureSummary;
             const descriptor = selfToolCatalog.byName.get(toolName);
             const intendedEffect = toolName === 'fauna_browser' && isBrowserRead(args.action) ? 'read' : descriptor?.effect
               || (FILE_MUTATION_TOOLS.has(toolName) ? 'workspace_write' : MUTATING_TOOLS.has(toolName) ? 'external_write' : 'none');
@@ -4824,7 +4835,10 @@ export function registerChatRoute(app, {
               const originalToolContent = result;
               const originalAction = detectRequiredUserAction(toolName, args, originalToolContent);
               const originalActivity = buildToolActivityResult(toolName, args, originalToolContent);
-              if (originalActivity.status === 'failed') toolFailed = true;
+              if (originalActivity.status === 'failed') {
+                toolFailed = true;
+                failureSummary = originalActivity.summary;
+              }
               checkpointObservations.push({ callId: tc.id, tool: toolName,
                 status: originalActivity.status, summary: originalActivity.summary });
               if (checkpointObservations.length > 6) checkpointObservations.shift();
@@ -5043,7 +5057,7 @@ export function registerChatRoute(app, {
                     || /^exit=0(?: stdout_truncated| stderr_truncated)*\n--- stdout ---\n\s*\S/.test(originalToolContent);
                 }
                 if (runsCommand && observed?.code === 'USE_INDEXED_SEARCH') {
-                  const search = /\bfind\s/.test(args.command) ? 'fauna_file_search' : 'fauna_grep';
+                  const search = /\b(?:find\s|rg\s+--files\b)/.test(args.command) ? 'fauna_file_search' : 'fauna_grep';
                   if (!noTools && !isCLI && !isOrchestratorTurn && !isProjectSearch) addCatalogTools([search]);
                   if (mcpTools?.some(tool => tool.function?.name === search)) {
                     forceToolChoice = search;
@@ -5064,6 +5078,23 @@ export function registerChatRoute(app, {
                   }
                   browserAccessBlocked ||= postHooks.blocked || ['authentication_required', 'permission_denied'].includes(observed?.code)
                     || /permission (?:denied|is disabled)|not authorized|sign.in required/i.test(observed?.error || '');
+                  const detail = !browserAccessBlocked && browserFailureDetail(args.action, observed);
+                  if (detail && detail.code !== 'no_page') {
+                    const hasSnapshot = observed.snapshot?.ok && observed.snapshot.elements?.length > 0;
+                    const next = hasSnapshot ? 'Use the attached snapshot' : 'Take a fresh snapshot';
+                    toolContent += `\n[Host] ${detail.summary} ${next}. Do not repeat side effects or change expectations merely to pass.`;
+                    if (browserRepair?.summary === detail.summary && !snapshotRecoveryUsed && !forceToolChoice
+                      && !pendingBrowserDiagnostic && !requiresUserActionThisTurn && !isOrchestratorTurn
+                      && !_hasSharedBrowserTabContext && catalogPolicyAllows('fauna_browser')) {
+                      snapshotRecoveryUsed = true;
+                      pendingBrowserDiagnostic = 'dom';
+                      forceToolChoice = 'fauna_browser';
+                      toolContent += '\n[Host] The same failure recurred. Inspect current controls and their positions together, then trace the affected source instead of repeating the journey.';
+                    }
+                    if (observed.ok === false) browserRepair = { ...detail, hasSnapshot };
+                  } else if (!toolFailed && ['snapshot', 'extract', 'navigate', 'verify', 'eval', 'evaluate', 'switch_tab', 'close_tab', 'open_tab'].includes(args.action)) {
+                    browserRepair = null;
+                  }
                   if (args.action === 'network') networkAttempted = true;
                   if (!toolFailed && !postHooks.blocked && isBrowserRead(args.action)) {
                     if (observed.data?.elements?.length) domObserved = true;
@@ -5083,14 +5114,12 @@ export function registerChatRoute(app, {
                   if (['snapshot', 'extract', 'verify', 'inspect'].includes(args.action)) navigationNeedsSnapshot = false;
                   if (args.action === 'verify' && passedBrowserVerification(browserVerification)) inconclusiveBrowserRead = false;
                   if (!toolFailed && !postHooks.blocked && args.action === 'snapshot' && observed?.matched > 0) {
+                    if (observed.ok === true) toolGuard.resetBrowserRate();
                     domObserved = true;
                     if (recheckOnly && observed.ok === true) recheckSucceeded = true;
                   }
                   if (['evaluate', 'eval', 'extract', 'snapshot'].includes(args.action)) {
-                    const missingReturn = ['evaluate', 'eval'].includes(args.action)
-                      && /^(?:undefined|\(undefined\))$/.test(String(observed?.result));
-                    inconclusiveBrowserRead = toolFailed || missingReturn || /^ERROR:/.test(observed?.result || '');
-                    if (missingReturn) toolContent += '\n[Host] No value returned. This does not establish DOM loss. Use snapshot or extract; evaluation requires an explicit return. Do not repeat side effects.';
+                    inconclusiveBrowserRead = toolFailed || !!detail;
                   }
                 }
                 if (httpDiagnosis && toolName === 'fauna_browser' && args.action === 'network') {
@@ -5212,14 +5241,17 @@ export function registerChatRoute(app, {
                 const changed = MUTATING_TOOLS.has(toolName) || VALIDATION_TOOLS.has(toolName)
                   || (runsCommand && (!_isReadOnlyShellCommand(args.command) || validationCommand))
                   || (toolName === 'fauna_browser' && passedBrowserVerification(browserVerification));
+                const journeyPassed = toolName === 'fauna_browser' && args.action === 'verify' && passedBrowserVerification(browserVerification);
                 const progressKey = validationCommand
                   ? JSON.stringify([verificationRevision, validationKey(args.command, args.cwd || verificationProjectRoot)])
+                  : journeyPassed ? JSON.stringify([verificationRevision, browserVerification.url, args.steps])
                   : changed ? callKey : toolName;
                 const observation = crypto.createHash('sha256').update(progressKey);
                 if (!changed) observation.update(originalToolContent);
                 if (!requiresImplementation || changed) {
                   const fresh = recovery.progress(observation.digest('hex'));
                   if (changed && fresh) roundAdvanced = true;
+                  if (!fresh && (validationCommand || journeyPassed)) repeatedPass = true;
                 }
               }
               // Entity-card artifacts for files created via the write tools —
@@ -5266,7 +5298,7 @@ export function registerChatRoute(app, {
             } finally {
               if (validationCommand && !diagnosticTest) {
                 const key = validationKey(args.command, args.cwd || verificationProjectRoot);
-                trackPlanCheck(key, 'shell', tc.id, !toolFailed, args);
+                trackPlanCheck(key, 'shell', tc.id, !toolFailed, args, failureSummary);
                 if (toolFailed) {
                   if (correctedCommand) preflightRetries.set(key, validationKey(correctedCommand, args.cwd || verificationProjectRoot));
                   else preflightRetries.delete(key);
@@ -5285,7 +5317,7 @@ export function registerChatRoute(app, {
                 }
               }
               if (toolName === 'fauna_browser' && args?.action === 'verify') {
-                trackPlanCheck('browser', 'browser', tc.id, !toolFailed && passedBrowserVerification(browserVerification));
+                trackPlanCheck('browser', 'browser', tc.id, !toolFailed && passedBrowserVerification(browserVerification), null, failureSummary);
               }
               if (toolName === 'fauna_browser' && args?.action === 'verify' && (!investigation || codeMutationUsed || browserVerificationRequired)
                 && (toolFailed || !passedBrowserVerification(browserVerification))) {
@@ -5654,6 +5686,16 @@ export function registerChatRoute(app, {
               ? (!managementFailed && telegramManagement ? 'fauna_manage' : null)
               : ['fauna_apply_patch', 'fauna_write_file'].find(name => mcpTools?.some(tool => tool.function?.name === name))) : null;
           if (toolsLockedForFinalResponse) continue;
+          const verifiedPlan = codeMutationUsed && validationToolUsed && !failedValidations.size
+            && !coverageRejection && !planRejection && !planFailures.size
+            && (!browserVerificationRequired || passedBrowserVerification(browserVerification))
+            && taskPlan?.items?.length && taskPlan.items.every(item => ['completed', 'cancelled'].includes(item.status))
+            && (!taskCoverage?.hasItems() || taskCoverage.report().complete);
+          const repeatedCompletion = verifiedPlan && readyRevision === verificationRevision && repeatedPass && !roundAdvanced;
+          if (verifiedPlan && readyRevision !== verificationRevision) {
+            allMessages.push({ role: 'system', content: 'The checklist is complete and current checks passed. Report the verified outcome now unless a requested result is still missing. Do not rerun identical tests, browser journeys or plan updates for evidence.' });
+          }
+          readyRevision = verifiedPlan ? verificationRevision : null;
           if (recoveryTool) {
             mutationRecoveryAttempted = true;
             forceToolChoice = recoveryTool;
@@ -5664,12 +5706,10 @@ export function registerChatRoute(app, {
             allMessages.push({ role: 'user', content: recoveryTool === 'fauna_manage'
               ? '[System: You repeatedly inspected Fauna management information without making the requested change. Execute the requested native fauna_manage operation, or report the exact blocker. Do not edit project files or bypass permissions with shell HTTP requests.]'
               : '[System: You have repeatedly inspected files without implementing the requested change. Editing tools are still available. Apply the smallest safe change now using the selected mutation tool and the source you already read, then run focused validation. Do not repeat the investigation or claim that tools are unavailable.]' });
-          } else if (continueLoop && (silentBursts >= 7 || (silentBursts >= 3 && codeMutationUsed
-            && calls.every(call => ['fauna_plan', 'fauna_substep', 'fauna_browser', 'fauna_shell_exec', 'fauna_test_results'].includes(call.function.name))
-            && validationToolUsed && !failedValidations.size && !coverageRejection && !planRejection
-            && (!browserVerificationRequired || passedBrowserVerification(browserVerification))
-            && taskPlan?.items?.length && taskPlan.items.every(item => ['completed', 'cancelled'].includes(item.status))
-            && (!taskCoverage?.hasItems() || taskCoverage.report().complete)))) {
+          } else if (continueLoop && repeatedCompletion) {
+            toolsLockedForFinalResponse = true;
+            finalResponseStopReason = 'The checks passed, but the agent did not return a final answer.';
+          } else if (continueLoop && silentBursts >= 7) {
             console.log('[chat] silent-burst guard tripped at ' + silentBursts + ' silent iterations — stopping loop');
             allMessages.push({ role: 'user', content: '[System: You have run ' + (silentBursts + 1) + ' tool-call rounds in a row without producing any visible response. Stop calling tools NOW. Give the user a brief honest prose summary of what you investigated, what you found, what (if anything) you fixed, and the next concrete step. If the gen-ui catalog is loaded, finish with one compact completion card reflecting the same verified status. Do not make more tool calls.]' });
             toolsLockedForFinalResponse = true;
@@ -5874,6 +5914,19 @@ export function registerChatRoute(app, {
             scenarioCheckIssued = true;
             addCatalogTools(['fauna_shell_exec']);
             retry('SCENARIO_CHECK', 'Run a focused existing isolated test for the reported inputs if safe. Otherwise trace those values through the actual source and explain what prevents execution. ' + scenarioGuidance + phpGuidance());
+          } else if (browserRepair && !snapshotRecoveryUsed && !browserAccessBlocked && !requiresUserActionThisTurn
+            && !isOrchestratorTurn && !_hasSharedBrowserTabContext && !toolsLockedForFinalResponse
+            && params.tools?.length && catalogPolicyAllows('fauna_browser') && /^(?:BLOCKED|NEEDS-INPUT):/i.test(visible)
+            && !/\b(?:sign.in|log.in|authentication|permission denied)\b/i.test(visible)) {
+            snapshotRecoveryUsed = true;
+            if (!browserRepair.hasSnapshot) {
+              addCatalogTools(['fauna_browser']);
+              pendingBrowserDiagnostic = 'dom';
+              forceToolChoice = 'fauna_browser';
+            }
+            retry('BROWSER_REPAIR', browserRepair.summary + (browserRepair.hasSnapshot
+              ? ' Inspect the returned snapshot and relevant source. Correct the underlying issue, then verify. Do not replay a submission.'
+              : ' Read the current internal tab with snapshot. Do not navigate, replay a submission or repeat the failed script.'));
           } else if (navigationNeedsSnapshot && !browserAccessBlocked && !requiresUserActionThisTurn && !isOrchestratorTurn
             && !_hasSharedBrowserTabContext && !toolsLockedForFinalResponse && params.tools?.length && catalogPolicyAllows('fauna_browser')
             && /^BLOCKED:/im.test(visible) && /\b(?:DOM|controls|page state|page content)\b/i.test(visible)) {

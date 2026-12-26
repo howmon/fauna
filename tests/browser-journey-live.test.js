@@ -470,6 +470,9 @@ it('runs Fauna journey code against a real rendered theme fixture, detecting mis
     expect(independent.error).toContain('journey steps');
     const invalidFixture = await first;
     expect(invalidFixture).toMatchObject({ ok: false, checks: [{ actual: '0px', expected: '6px' }] });
+    expect(invalidFixture.snapshot).toMatchObject({ matched: 1, elements: [
+      { selector: '#marker', x: expect.any(Number), y: expect.any(Number), width: 32, height: 32 },
+    ] });
     expect(passedBrowserVerification(invalidFixture)).toBe(false);
     const fixedFixture = await sandbox._verifyBrowserJourney({ ...journey, url: journey.url + '?themed' }, 'a');
     expect(fixedFixture, JSON.stringify(fixedFixture)).toMatchObject({ ok: true, consoleChecked: true });
@@ -501,6 +504,17 @@ it('runs Fauna journey code against a real rendered theme fixture, detecting mis
       }, 250);
     });
     const run = action => sandbox.internalAction(action, 'a');
+    const evaluate = js => run({ action: 'eval', js });
+    expect(await evaluate('document.title;')).toMatchObject({ ok: true, result: 'Theme verification fixture' });
+    expect(await evaluate('const el = document.querySelector("#marker"); return { width: el.offsetWidth };'))
+      .toMatchObject({ ok: true, result: '{"width":32}' });
+    expect(await evaluate('window.attempts = 0; throw new TypeError("missing peer");'))
+      .toMatchObject({ ok: false, code: 'evaluation_exception', exception: 'TypeError', error: 'missing peer' });
+    expect(await evaluate('(() => { window.attempts++; throw new SyntaxError("at runtime"); })()'))
+      .toMatchObject({ ok: false, exception: 'SyntaxError' });
+    expect(await evaluate('window.attempts')).toMatchObject({ ok: true, result: '1' });
+    expect(await evaluate('void 0')).toMatchObject({ ok: false, code: 'no_return' });
+    expect(await evaluate('')).toMatchObject({ ok: false, code: 'missing_js' });
     const snapshot = await run({ action: 'snapshot' });
     expect(JSON.stringify(snapshot)).not.toContain('private');
     const unit = snapshot.elements.find(el => el.selector === '#unit');

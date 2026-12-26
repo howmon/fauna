@@ -121,14 +121,17 @@ const binaries = {
   '.NET': 'dotnet', Swift: 'swift', CTest: 'ctest',
 };
 
-function executableOnPath(bin, searchPath) {
+export function executableOnPath(bin, searchPath) {
   return searchPath.split(path.delimiter).some(dir => {
     if (!path.isAbsolute(dir)) return false;
     const file = path.join(dir, process.platform === 'win32' ? bin + '.exe' : bin);
-    if (!fs.statSync(file, { throwIfNoEntry: false })?.isFile()) return false;
-    try { fs.accessSync(file, fs.constants.X_OK); return true; }
+    try {
+      if (!fs.statSync(file, { throwIfNoEntry: false })?.isFile()) return false;
+      fs.accessSync(file, fs.constants.X_OK);
+      return true;
+    }
     catch (error) {
-      if (['EACCES', 'ENOENT'].includes(error.code)) return false;
+      if (['EACCES', 'ENOENT', 'ENOTDIR', 'EPERM', 'ELOOP'].includes(error.code)) return false;
       throw error;
     }
   });

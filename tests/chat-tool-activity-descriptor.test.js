@@ -94,6 +94,18 @@ describe('structured chat tool activity descriptors', () => {
     expect(buildToolActivityResult('fauna_podcast', {}, { ok: true, url: '/api/kokoro-audio/missing.mp3' }))
       .toMatchObject({ status: 'failed' });
   });
+  it('reports evaluation causes and layout measurements without exposing page data', () => {
+    const evaluate = result => buildToolActivityResult('fauna_browser', { action: 'evaluate' }, result);
+    const failure = evaluate({ ok: false, code: 'evaluation_exception', exception: 'ReferenceError', error: 'PRIVATE' });
+    expect(failure.summary).toContain('ReferenceError');
+    expect(JSON.stringify(failure)).not.toContain('PRIVATE');
+    expect(evaluate({ ok: true, result: '(undefined)' }).browserResult.code).toBe('no_return');
+    expect(evaluate({ ok: true, result: 'ERROR: PRIVATE' }).summary).not.toContain('PRIVATE');
+    expect(buildToolActivityResult('fauna_browser', { action: 'verify' }, {
+      ok: false, code: 'dom_mismatch', checks: [{ property: 'rect', name: 'left', matched: 1, actual: 100, expected: 395, ok: false }],
+    }).summary).toContain('left was 100px, expected 395px');
+  });
+
   it('records browser failure shape without form values, URL parameters, raw DOM or console content', () => {
     const args = { action: 'verify', url: 'https://example.test/?secret=PRIVATE', steps: [
       { action: 'type', selector: '#password', text: 'PRIVATE' },

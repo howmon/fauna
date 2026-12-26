@@ -1686,40 +1686,20 @@ async function executeBrowserAction(action, convId) {
     throw new Error('extract-forms is only available through the browser extension');
 
   } else if (action.action === 'eval') {
-    // Run arbitrary JS in the webview and return the result as a string.
     var currentUrl = '';
     try { currentUrl = wv.getURL ? wv.getURL() : ''; } catch(_) {}
     if (!currentUrl || currentUrl === 'about:blank') {
-      return { ok: true, result: 'ERROR: No page loaded in browser panel — navigate first.' };
+      return { ok: false, code: 'no_page', error: 'No page loaded in browser panel. Navigate first.' };
     }
-    // Approach 1: base64 + new Function — handles syntax errors in user code as caught
-    // exceptions rather than crashing executeJavaScript itself.
-    var b64Code = btoa(unescape(encodeURIComponent(action.js || '')));
-    var safeEval =
-      '(async function(){' +
-        'try{' +
-          'var __code__=decodeURIComponent(escape(atob("' + b64Code + '")));' +
-          'var __fn__=new Function("return (async function(){"+__code__+"})()");' +
-          'var __r__=await __fn__();' +
-          'return String(__r__===undefined?"(undefined)":__r__);' +
-        '}catch(e){return "ERROR: "+e.message;}' +
-      '})()';
+    if (typeof action.js !== 'string' || !action.js.trim()) {
+      return { ok: false, code: 'missing_js', error: 'Use the js field for evaluate, or request a snapshot.' };
+    }
     try {
-      var evalResult = await wvExec(wv, safeEval, 1);
-      return { ok: true, result: String(evalResult) };
-    } catch(_evalErr) {
-      // Approach 2: simpler synchronous IIFE — no new Function, wider compatibility.
-      // Backticks in user code are escaped to prevent breaking the template.
-      var jsCode = (action.js || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
-      var directEval = "(function(){try{return String((function(){" + jsCode + "})());}catch(e){return 'ERROR: '+e.message;}})()";
-      try {
-        var directResult = await wvExec(wv, directEval, 1);
-        return { ok: true, result: String(directResult) };
-      } catch(directErr) {
-        // Both approaches failed — return as a result (not a throw) so the AI sees it
-        return { ok: true, result: 'ERROR: eval failed on this page — ' + directErr.message +
-          '. Try using the extract action instead, or add a wait action before retrying.' };
-      }
+      // A rejected or timed-out evaluation may already have acted on the page.
+      return await wvExec(wv, '(' + _evaluateBrowserScript.toString() + ')(' + JSON.stringify(action.js) + ')', 0);
+    } catch (error) {
+      return { ok: false, code: /timed out/i.test(error.message) ? 'evaluation_timeout' : 'evaluation_failed',
+        error: 'Browser execution failed. Inspect the current state before retrying. ' + error.message.slice(0, 240) };
     }
 
   } else if (action.action === 'new-tab') {
@@ -1971,6 +1951,26 @@ function _editBrowserDraft(action) {
     selectedLabel: el.tagName === 'SELECT' ? el.selectedOptions[0]?.text.trim().slice(0, 120) : undefined };
 }
 
+async function _evaluateBrowserScript(source) {
+  try {
+    const AsyncFunction = Object.getPrototypeOf(async function() {}).constructor;
+    let run;
+    // Fall back only on a compile error, never after executing the expression.
+    try { run = new AsyncFunction('return (\n' + source.trim().replace(/;$/, '') + '\n)'); }
+    catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+      run = new AsyncFunction(source);
+    }
+    const value = await run();
+    if (value === undefined) return { ok: false, code: 'no_return', error: 'No value returned. Inspect the current state; do not repeat side effects.' };
+    const result = typeof value === 'object' ? JSON.stringify(value) : String(value);
+    return { ok: true, kind: 'evaluation', result: result.slice(0, 7000), truncated: result.length > 7000 };
+  } catch (error) {
+    return { ok: false, code: 'evaluation_exception', exception: String(error?.name || 'Error').slice(0, 40),
+      error: String(error?.message || error).slice(0, 240) };
+  }
+}
+
 function _readBrowserDom(selector, ref) {
   const key = Symbol.for('fauna.domSnapshot');
   if (ref) {
@@ -2019,7 +2019,7 @@ function _readBrowserDom(selector, ref) {
       ref: prefix + '-' + elements.length, selector: pathFor(el), tag: el.localName,
       role: el.getAttribute('role') || undefined, label: clean(el.getAttribute('aria-label') || el.labels?.[0]?.innerText || el.placeholder),
       visible, disabled: el.matches(':disabled,[aria-disabled=true]'), readOnly: el.readOnly || undefined,
-      width: Math.round(rect.width), height: Math.round(rect.height),
+      x: Math.round(rect.x), y: Math.round(rect.y), width: Math.round(rect.width), height: Math.round(rect.height),
     };
     if (el.matches('a[href]') && el.origin === location.origin && /\/(?:new|create)\/?$/.test(el.pathname)) item.creationPath = el.pathname;
     if (el.matches('button,input')) item.type = el.type;
@@ -2270,7 +2270,12 @@ async function _verifyBrowserJourney(action, convId) {
         evidence.steps.push({ action: 'assert', ok: check.ok });
         if (!check.ok) {
           evidence.code = _isLoginRedirect(action.url, wv.getURL()) ? 'authentication_required' : 'dom_mismatch';
-          if (!check.matched || !check.visible || check.matched > 1) evidence.snapshot = await _inspectBrowserDom(wv, {});
+          if (evidence.code === 'dom_mismatch') {
+            if (!check.matched || !check.visible || check.matched > 1) evidence.snapshot = await _inspectBrowserDom(wv, {});
+            else if (check.property === 'rect' || check.property === 'style') {
+              evidence.snapshot = await _inspectBrowserDom(wv, { selector: step.selector });
+            }
+          }
           throw new Error('DOM outcome did not match: ' + step.selector + ' (' + step.property + ', ' + check.matched + ' matches). Inspect checks for actual and expected values.');
         }
       }
@@ -2808,7 +2813,7 @@ async function _runBrowserActionSequence(widgets, convId, initialBrowserTabIds) 
       }
       // If it was an eval, feed result back too
       if (w.action.action === 'eval') {
-        var evalFeed = 'Eval result from ' + ((result && result._browserActionSource === 'playwright') ? 'Playwright MCP' : 'browser panel') + ':\n```\n' + (result.result || '(empty)').slice(0, 8000) + '\n```';
+        var evalFeed = 'Eval result from ' + ((result && result._browserActionSource === 'playwright') ? 'Playwright MCP' : 'browser panel') + ':\n```\n' + (result.error || result.result || '(empty)').slice(0, 8000) + '\n```';
         await browserFeedAI(evalFeed, convId);
       }
       // If it was a click or wait and this is the last action (or no following extract),

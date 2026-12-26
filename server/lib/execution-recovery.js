@@ -1,3 +1,32 @@
+export function browserFailureDetail(action, result) {
+  if (!result) return null;
+  if (action === 'eval' || action === 'evaluate') {
+    const legacy = result.ok !== false && result.kind !== 'evaluation';
+    if (result.code === 'no_return' || (legacy && /^(?:undefined|\(undefined\))$/.test(result.result))) {
+      return { code: 'no_return', summary: 'Evaluation returned no value. Inspect the current state with snapshot.' };
+    }
+    if (result.code === 'missing_js') return { code: 'missing_js', summary: 'Evaluation requires the js field.' };
+    if (result.code === 'no_page') return { code: 'no_page', summary: 'No page loaded. Navigate before evaluating.' };
+    if (result.code === 'evaluation_timeout') return { code: result.code, summary: 'Evaluation timed out. Inspect the page before retrying.' };
+    if (result.code === 'evaluation_exception' || result.code === 'evaluation_failed' || (legacy && /^ERROR:/.test(result.result))) {
+      const name = /^(?:Type|Syntax|Reference|Range|Eval|URI)Error$/.test(result.exception) ? result.exception : 'JavaScript error';
+      return { code: 'evaluation_failed', summary: `${name} during evaluation. Inspect the page with snapshot.` };
+    }
+  }
+  if (action !== 'verify' || result.ok !== false) return null;
+  if (result.code === 'target_unavailable') {
+    return { code: result.code, summary: 'Interaction target unavailable. Check the current selector, visibility and enabled state.' };
+  }
+  if (result.code !== 'dom_mismatch') return null;
+  const check = Array.isArray(result.checks) && result.checks.find(item => item?.ok === false);
+  if (check?.matched === 0) return { code: result.code, summary: 'No matching element. Inspect current controls before retrying.' };
+  if (check?.property === 'rect' && /^(?:x|y|top|left|right|bottom|width|height)$/.test(check.name)
+    && Number.isFinite(check.actual) && Number.isFinite(check.expected)) {
+    return { code: result.code, summary: `Layout mismatch: ${check.name} was ${check.actual}px, expected ${check.expected}px. Measure the element and its peers before editing.` };
+  }
+  return { code: result.code, summary: 'DOM mismatch. Compare the observed state with the required outcome before retrying.' };
+}
+
 export function executionRecoveryHint(output) {
   const text = String(output || '');
   if (/\b(?:401|unauthorized|authentication failed|token expired|expired token)\b/i.test(text)) {
