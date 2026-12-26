@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { buildStatusProcessContext, isStatusOnlyTurn, registerChatRoute, isInlineMediaRequest } from '../server/routes/chat.js';
+import { endsWithPhpUnit } from '../lib/verification-command.js';
 import { createRunStore } from '../server/lib/run-store.js';
 import { chatWake } from '../server/lib/chat-wake.js';
 import { browserApi } from '../lib/browser-api.js';
@@ -26,6 +27,8 @@ describe('status-only truth grounding', () => {
     expect(isStatusOnlyTurn([{ role: 'user', content: 'continue', turnIntent: 'status' }])).toBe(true);
     expect(isStatusOnlyTurn([{ role: 'user', content: 'where are we?\n\n[Current date and time: Tuesday]' }])).toBe(true);
     expect(isStatusOnlyTurn([{ role: 'user', content: 'continue', turnIntent: 'continue' }])).toBe(false);
+    expect(isStatusOnlyTurn([{ role: 'user', content: 'whats pending?' }])).toBe(true);
+    expect(isStatusOnlyTurn([{ role: 'user', content: 'where are we in the plan? Continue implementation.' }])).toBe(false);
   });
 
   it('distinguishes pending work from a verified active command', () => {
@@ -994,13 +997,15 @@ describe('POST /api/chat lifecycle hooks', () => {
     await app.invoke('POST', '/api/chat', { body: {
       conversationId: 'status-truth-conversation',
       projectId: 'status-truth-project',
-      messages: [{ role: 'user', content: 'where are we?', turnIntent: 'status' }],
+      autonomousMode: true, qa: { command: 'npm test' },
+      messages: [{ role: 'user', content: 'where are we in the implementation plan' }],
     } });
 
     const request = llm.create.mock.calls[0][0];
     expect(request.tools).toBeUndefined();
     expect(request.tool_choice).toBeUndefined();
     expect(JSON.stringify(request.messages)).toContain('No host-tracked command or test is currently running');
+    expect(llm.create).toHaveBeenCalledTimes(1);
     expect(JSON.stringify(request.messages)).toContain('pending, incomplete, or unverified work is NOT in progress');
   });
 
@@ -1323,6 +1328,7 @@ describe('POST /api/chat lifecycle hooks', () => {
     llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_plan', { items }, 'plan'))
       .mockResolvedValueOnce(mockToolCallStream('fauna_shell_exec', check, 'failing'))
       .mockResolvedValueOnce(mockToolCallStream('fauna_write_file', { path: 'answer.cjs', content: 'module.exports = 2;' }, 'repair'))
+      .mockResolvedValueOnce(mockStopStream('BLOCKED: The historical check ID expired.'))
       .mockResolvedValueOnce(mockToolCallStream('fauna_shell_exec', check, 'passing'))
       .mockResolvedValueOnce(mockToolCallStream('fauna_plan', { items: [{ ...items[0], status: 'completed' }] }, 'finish'))
       .mockImplementation(() => mockStopStream('DONE: The existing test passed.'));
@@ -1332,7 +1338,7 @@ describe('POST /api/chat lifecycle hooks', () => {
     const events = parseSse(res.chunks);
     expect(events.filter(e => e.type === 'plan_recovery')).toMatchObject([
       { failedChecks: [{ callId: 'failing', next: 'diagnose' }] },
-      { failedChecks: [{ callId: 'failing', next: 'recheck' }] },
+      { failedChecks: [{ callId: 'failing', next: 'recheck', command: check.command, cwd: workspaceRoot }] },
       { failedChecks: [], resolved: true },
     ]);
     expect(events.filter(e => e.type === 'tool_call' && e.name === 'fauna_write_file')).toHaveLength(1);
@@ -3845,6 +3851,42 @@ describe('POST /api/chat lifecycle hooks', () => {
       messages: [{ role: 'user', content: 'Run the local and default builds.' }],
     } });
     expect(fs.readFileSync(path.join(workspaceRoot, 'builds.txt'), 'utf8')).toBe(`1\n${process.env.SKIP_NOTARIZE || 'default'}\n`);
+  });
+
+  it('accepts quoted PHPUnit alternatives without accepting pipelines or printed commands', () => {
+    const check = `DB_CONNECTION=sqlite DB_DATABASE=:memory: vendor/bin/phpunit --testdox --filter='first|second' tests/Feature/CalendarTest.php`;
+    expect(endsWithPhpUnit(`git diff --check && php -l calendar.php && ${check}`)).toBe(true);
+    for (const command of [`echo ${check}`, `${check} | head`, `${check} || true`, `${check}; true`, `echo '&& ${check}'`]) {
+      expect(endsWithPhpUnit(command)).toBe(false);
+    }
+  });
+
+  it('delivers the verified answer after repeated checks of a completed plan', async () => {
+    llm.supportsTools = true;
+    const shell = vi.spyOn(shellRunner, 'runShell').mockResolvedValue({
+      ok: true, exitCode: 0, stdout: 'OK (2 tests, 12 assertions)', stderr: '', cwd: workspaceRoot,
+    });
+    const check = { command: `git diff --check && DB_DATABASE=:memory: vendor/bin/phpunit --filter='first|second' tests/CalendarTest.php` };
+    const plan = { items: [{ id: 1, title: 'Update calendar logic', status: 'completed' }] };
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_write_file', { path: 'calendar.css', content: '.calendar { display: grid; }' }, 'write'));
+    let round = 0;
+    llm.create.mockImplementation(({ tools }) => {
+      if (!tools) return mockStopStream('DONE: Updated calendar logic. Both tests passed.');
+      if (++round > 10) throw new Error('Repeated completed checks');
+      if (round % 3 === 1) return mockToolCallStream('fauna_shell_exec', { ...check, reason: `Check ${round}` }, `checked-${round}`);
+      if (round % 3 === 2) return mockToolCallStream('fauna_browser', browserArgs, `verify-${round}`);
+      return mockToolCallStream('fauna_plan', plan, `plan-${round}`);
+    });
+    const events = parseSse((await app.invoke('POST', '/api/chat', { body: { taskCwd: workspaceRoot,
+      messages: [{ role: 'user', content: 'Update the calendar layout in calendar.css.' }],
+    }, onEvent(event) {
+      if (event.type === 'client_tool_pending') void app.invoke('POST', '/api/client-tool-result', {
+        body: { callId: event.callId, result: browserEvidence },
+      });
+    } })).chunks);
+    expect(shell).toHaveBeenCalledTimes(2);
+    expect(events).toContainEqual(expect.objectContaining({ type: 'task_result', status: 'DONE' }));
+    expect(events.some(e => e.type === 'content' && e.content.includes('Both tests passed'))).toBe(true);
   });
 
   it('still stops silent plan bookkeeping without any actual task progress', async () => {

@@ -106,7 +106,7 @@ import { ChatTracer } from '../../lib/run-ledger.js';
 import { buildDesignTaskContext } from '../../design-prompts.js';
 import { formatImageAssetContext, persistConversationImageAssets } from '../lib/attachment-assets.js';
 import { projectCapabilities } from '../lib/capability-projection.js';
-import { correctedPreflight, deploymentObservation, detectAutoVerifyCommand, resolveBrowserExtensionRoot, resolveVerificationRoot, validationCommandKeys } from '../../lib/verification-command.js';
+import { correctedPreflight, deploymentObservation, detectAutoVerifyCommand, documentCheckFiles, endsWithPhpUnit, resolveBrowserExtensionRoot, resolveVerificationRoot, validationCommandKeys } from '../../lib/verification-command.js';
 import { ACTION_APPROVALS, asksAboutPriorTurns, browserFollowUp, buildTaskRequirements, explicitlyReadOnly, isImplementationIntent, isLocalDisplayDefect, orchestrationApproval, reportedPageIssue, submissionFailure, TASK_FIDELITY_RULES } from '../lib/task-requirements.js';
 import { createDefectEvidence } from '../lib/defect-evidence.js';
 import { freshGradleReport, isFocusedTestCommand, phpTestPreflight, testIdentity, scenarioHints } from '../lib/scenario-tests.js';
@@ -142,7 +142,7 @@ export function isStatusOnlyTurn(messages = []) {
   const visible = String(latest._displayText || latest.content || '')
     .replace(/\n\n\[Current date and time:[\s\S]*?\]\s*$/u, '')
     .trim();
-  return /^(?:where are we|what(?:'s| is) the (?:status|progress)|status(?: update)?|progress(?: update)?|what remains|what(?:'s| is) left|how far (?:are we|did you get)|give me (?:a )?(?:status|progress) update|update me)(?:\?|\.|!|\s)*$/i.test(visible);
+  return /^(?:where are we(?: (?:in|on|with) (?:the |our )?(?:implementation )?plan)?|what(?:['’]?s| is) pending|what(?:'s| is) the (?:status|progress)|status(?: update)?|progress(?: update)?|what remains|what(?:'s| is) left|how far (?:are we|did you get)|give me (?:a )?(?:status|progress) update|update me)[?!.\s]*$/i.test(visible);
 }
 
 function pendingPageStatus(runs, messages) {
@@ -1176,7 +1176,7 @@ export function registerChatRoute(app, {
       }
     }
     const retrospective = !bodyHeadlessTask && !isDelegation && !isProjectSearch && asksAboutPriorTurns(messages);
-    const autonomousMode = !retrospective && ((bodyAutonomousMode === true || bodyAutonomousMode === false)
+    const autonomousMode = !statusOnlyTurn && !retrospective && ((bodyAutonomousMode === true || bodyAutonomousMode === false)
       ? bodyAutonomousMode
       : _projectAutonomous);
 
@@ -1227,7 +1227,9 @@ export function registerChatRoute(app, {
       && previousRun.unfinished.root === verificationProjectRoot && previousRun.taskContext?.intent
       && (previousRun.status === 'paused' || previousRun.status === 'completed');
     const checkCurrentTab = resumeSignIn || followUp === 'workflow' || followUp === 'signin-proceed';
-    const pendingStatus = statusOnlyTurn && !isolateContext && !isDelegation && !bodyHeadlessTask
+    const statusPlan = statusOnlyTurn && !isolateContext && priorChats.find(run => run.taskScope?.root === verificationProjectRoot
+      && run.agentName === (agentName || null) && run.taskPlan?.items?.length)?.taskPlan;
+    const pendingStatus = statusOnlyTurn && !statusPlan && !isolateContext && !isDelegation && !bodyHeadlessTask
       && pendingPageStatus(priorChats, storedConversation?.messages?.length ? [...storedConversation.messages, ...messages] : messages);
     const unfinished = (resumeSignIn || previousRun?.status === 'failed' || (approval && previousRun?.unfinished?.actionLimit))
       && previousRun.unfinished?.root === verificationProjectRoot
@@ -1243,6 +1245,8 @@ export function registerChatRoute(app, {
       } catch (error) {
         statusProcessContext = '## Authoritative status snapshot\nThis is a status-only turn. The host process registry is unavailable, so do not claim that any command, test, or browser verification is running. Report only completed and pending work from recorded evidence.';
       }
+      if (statusPlan) statusProcessContext += '\nLatest recorded checklist (not proof of success or live execution): '
+        + JSON.stringify(statusPlan.items.slice(0, 30).map(({ title, status }) => ({ title: title.slice(0, 180), status })));
     }
     let verificationCwd = verificationProjectRoot;
     const changedVerificationFiles = new Set();
@@ -1887,7 +1891,7 @@ export function registerChatRoute(app, {
         activePlanCtx += '\nResume this interrupted turn. Recheck current files and evidence. Do not replay mutations.' +
           formatRunCheckpoint(interrupted.checkpoint, { conversationId: _reqConvId, projectId, goal: taskRequirements.state.goal });
       }
-      if (!registryRepair && !recovering && !isDelegation && !(isolateContext && noTools) && req.body?.conversationId
+      if (!statusOnlyTurn && !registryRepair && !recovering && !isDelegation && !(isolateContext && noTools) && req.body?.conversationId
         && (taskRequirements.state.continuation || taskRequirements.state.refinement)) {
         if (runStore) {
           const previous = runStore.list({ conversationId: req.body.conversationId }).find(run =>
@@ -2888,6 +2892,9 @@ export function registerChatRoute(app, {
               }
             } catch (_) { /* non-fatal */ }
           }
+          if (endsWithPhpUnit(command) && result.ok && testOutcome(result) !== 'passed') {
+            return JSON.stringify({ ok: false, code: 'PHPUNIT_INCONCLUSIVE', error: 'PHPUnit did not report a passing test run. Check the filter and runner output.' });
+          }
           if (/\bphp\s+artisan\s+tinker\b/.test(command)) {
             const output = `${result.stdout}\n${result.stderr}`;
             if (/\bSQLSTATE\[[A-Z0-9]{5}\]|\bQueryException\b/i.test(output)) {
@@ -3253,6 +3260,7 @@ export function registerChatRoute(app, {
       let narrationRepeats = 0;    // consecutive iterations with near-identical preamble
       let narrationNudgeFired = false; // only inject the coaching nudge once per request
       let toolsLockedForFinalResponse = false;
+      let finalCorrectionUsed = false;
       let finalResponseStopReason = '';
       let mutationRecoveryAttempted = false;
       let imageWarningSent = false;
@@ -3400,7 +3408,7 @@ export function registerChatRoute(app, {
       const preflightRetries = new Map();
       const planFailures = new Map();
       let lastRecoveryPlan = '';
-      const trackPlanCheck = (key, kind, callId, passed) => {
+      const trackPlanCheck = (key, kind, callId, passed, args) => {
         if (passed) {
           planFailures.delete(key);
           return;
@@ -3408,7 +3416,9 @@ export function registerChatRoute(app, {
         if (!smartAgentV2 || !taskPlan?.items?.length) return;
         const prior = planFailures.get(key);
         const attempts = prior?.failedAt === verificationRevision ? prior.attempts + 1 : 1;
-        planFailures.set(key, { kind, callId, failedAt: verificationRevision, attempts });
+        const check = args && { cwd: args.cwd || verificationProjectRoot,
+          command: args.command.length <= 1500 ? scrubSecrets(args.command).text : '[command too long; inspect the original invocation]' };
+        planFailures.set(key, { kind, callId, failedAt: verificationRevision, attempts, check });
       };
       const validationKey = (command, cwd) => {
         const keys = validationCommandKeys(command, cwd);
@@ -3661,7 +3671,7 @@ export function registerChatRoute(app, {
         if (/(?:^|\s)(?:>|>>|1>|2>|&>)\s*[^\s]+/.test(text)) return false;
         return true;
       };
-      const _isValidationShellCommand = (command) => isFocusedTestCommand(command) || command === 'npm run verify:deployment'
+      const _isValidationShellCommand = (command) => isFocusedTestCommand(command) || endsWithPhpUnit(command) || !!documentCheckFiles(command) || command === 'npm run verify:deployment'
         || /^SKIP_NOTARIZE=[01]\s+npm\s+run\s+build$/.test(String(command || '').trim())
         || /(?:^|&&)\s*(?:\.\/node_modules\/\.bin\/|npx\s+)?(?:(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:test|lint|typecheck|check|build)|node\s+--(?:test|check)|tsc|eslint|vitest|jest|pytest|python\d*\s+-m\s+(?:pytest|unittest)|php\s+artisan\s+test|cargo\s+test|go\s+test|mvn\s+test|gradle\s+test)\b/i.test(String(command || ''));
       const _isRuntimeVerificationTool = (toolName, args) => {
@@ -4446,7 +4456,12 @@ export function registerChatRoute(app, {
           assistantText = continuedText + assistantText;
           continuedText = '';
         }
-        if (toolsLockedForFinalResponse) {
+        // A tool lock ends dispatch, not a verified task. Send a genuine final
+        // answer through the usual completion gates instead of discarding it.
+        const finalCandidate = toolsLockedForFinalResponse && !requiresUserActionThisTurn
+          && !pendingCalls.length && finishReason === 'stop' && assistantText.trim()
+          && (validationToolUsed || qaRan || passedBrowserVerification(browserVerification));
+        if (toolsLockedForFinalResponse && !finalCandidate) {
           const error = finalResponseStopReason || 'Execution stopped after repeated tool calls without progress.';
           if (holdAnswer) sendContent(error);
           qaResultSummary = { ...(qaResultSummary || {}), ok: false, error };
@@ -4579,8 +4594,9 @@ export function registerChatRoute(app, {
               });
             }, 1000);
             try {
+              const finishMove = toolName === 'fauna_shell_exec' && taskCoverage?.captureDocumentMove(args.command, args.cwd || verificationProjectRoot);
               if (taskCoverage?.hasItems()
-                && (validationCommand
+                && (validationCommand || (runsCommand && !finishMove && /\.mdx?\b/.test(args.command))
                   || (toolName === 'fauna_browser' && args?.action === 'verify'))) {
                 coverageFiles = taskCoverage.capture();
               }
@@ -4877,6 +4893,10 @@ export function registerChatRoute(app, {
               }
               const activityResult = originalActivity;
               if (activityResult.status === 'failed') toolFailed = true;
+              if (!toolFailed && !postHooks.blocked && finishMove && finishMove()) {
+                persistTaskCoverage();
+                toolContent += '\n[Host] The document moved unchanged. Registered paths now point to the project root. Verify the new file.';
+              }
               if (toolFailed) {
                 toolCallsSeen.delete(callKey);
                 const hint = executionRecoveryHint(toolContent);
@@ -4950,7 +4970,7 @@ export function registerChatRoute(app, {
                     updateBrowserRequirement();
                     invalidateVerification();
                   }
-                  if (_isValidationShellCommand(args?.command) && !/[;|`]|(?:^|\s)#|\$\(/.test(args.command)) validationToolUsed = true;
+                  if (validationCommand && (endsWithPhpUnit(args.command) || documentCheckFiles(args.command) || !/[;|`]|(?:^|\s)#|\$\(/.test(args.command))) validationToolUsed = true;
                 }
                 if (_isMutatingBrowserAction(toolName, args)) {
                   mutatingToolUsed = true;
@@ -5153,6 +5173,9 @@ export function registerChatRoute(app, {
                     result: toolFailed ? { ok: false } : observed,
                     browser: toolName === 'fauna_browser', allowDisplay, files: coverageFiles });
                   toolContent += '\n\n[Host work-item evidence] ' + JSON.stringify(evidence);
+                  if (!evidence.ok && /\.mdx?\b/.test(args.command)) {
+                    toolContent += "\nFor Markdown static checks, use grep -Fq '## Expected heading' path.md with real headings. Chain additional heading checks, php -l path.php or test ! -e old.md using &&. Only named inputs are covered.";
+                  }
                   persistTaskCoverage();
                 }
               }
@@ -5189,7 +5212,10 @@ export function registerChatRoute(app, {
                 const changed = MUTATING_TOOLS.has(toolName) || VALIDATION_TOOLS.has(toolName)
                   || (runsCommand && (!_isReadOnlyShellCommand(args.command) || validationCommand))
                   || (toolName === 'fauna_browser' && passedBrowserVerification(browserVerification));
-                const observation = crypto.createHash('sha256').update(changed ? callKey : toolName);
+                const progressKey = validationCommand
+                  ? JSON.stringify([verificationRevision, validationKey(args.command, args.cwd || verificationProjectRoot)])
+                  : changed ? callKey : toolName;
+                const observation = crypto.createHash('sha256').update(progressKey);
                 if (!changed) observation.update(originalToolContent);
                 if (!requiresImplementation || changed) {
                   const fresh = recovery.progress(observation.digest('hex'));
@@ -5240,7 +5266,7 @@ export function registerChatRoute(app, {
             } finally {
               if (validationCommand && !diagnosticTest) {
                 const key = validationKey(args.command, args.cwd || verificationProjectRoot);
-                trackPlanCheck(key, 'shell', tc.id, !toolFailed);
+                trackPlanCheck(key, 'shell', tc.id, !toolFailed, args);
                 if (toolFailed) {
                   if (correctedCommand) preflightRetries.set(key, validationKey(correctedCommand, args.cwd || verificationProjectRoot));
                   else preflightRetries.delete(key);
@@ -5638,7 +5664,12 @@ export function registerChatRoute(app, {
             allMessages.push({ role: 'user', content: recoveryTool === 'fauna_manage'
               ? '[System: You repeatedly inspected Fauna management information without making the requested change. Execute the requested native fauna_manage operation, or report the exact blocker. Do not edit project files or bypass permissions with shell HTTP requests.]'
               : '[System: You have repeatedly inspected files without implementing the requested change. Editing tools are still available. Apply the smallest safe change now using the selected mutation tool and the source you already read, then run focused validation. Do not repeat the investigation or claim that tools are unavailable.]' });
-          } else if (continueLoop && silentBursts >= 7) {
+          } else if (continueLoop && (silentBursts >= 7 || (silentBursts >= 3 && codeMutationUsed
+            && calls.every(call => ['fauna_plan', 'fauna_substep', 'fauna_browser', 'fauna_shell_exec', 'fauna_test_results'].includes(call.function.name))
+            && validationToolUsed && !failedValidations.size && !coverageRejection && !planRejection
+            && (!browserVerificationRequired || passedBrowserVerification(browserVerification))
+            && taskPlan?.items?.length && taskPlan.items.every(item => ['completed', 'cancelled'].includes(item.status))
+            && (!taskCoverage?.hasItems() || taskCoverage.report().complete)))) {
             console.log('[chat] silent-burst guard tripped at ' + silentBursts + ' silent iterations — stopping loop');
             allMessages.push({ role: 'user', content: '[System: You have run ' + (silentBursts + 1) + ' tool-call rounds in a row without producing any visible response. Stop calling tools NOW. Give the user a brief honest prose summary of what you investigated, what you found, what (if anything) you fixed, and the next concrete step. If the gen-ui catalog is loaded, finish with one compact completion card reflecting the same verified status. Do not make more tool calls.]' });
             toolsLockedForFinalResponse = true;
@@ -5696,6 +5727,11 @@ export function registerChatRoute(app, {
           const visible = assistantText.replace(/`{3,4}\s*(?:reasoning-summary|suggestions)[ \t]*\r?\n[\s\S]*?(?:`{3,4}|$)/gi, '').trim();
           if (!visible || /^(?:DONE|BLOCKED|NEEDS-INPUT|TASK_FAILED)\s*:/i.test(visible)) assistantText = visible;
           const retry = (reason, next, details) => {
+            if (finalCandidate && !finalCorrectionUsed) {
+              finalCorrectionUsed = true;
+              toolsLockedForFinalResponse = false;
+              silentBursts = 0;
+            }
             if (recovery.reject(reason, next, scrubSecrets(assistantText || '').text, details)) return;
             const error = `No further progress (${reason}). ${next}`;
             send({ type: 'error', code: 'recovery_exhausted', error });
@@ -5921,6 +5957,11 @@ export function registerChatRoute(app, {
             && finalStatusFromText(visible) === 'NEEDS-INPUT' && routineConfirmation(visible)) {
             confirmationRedirected = true;
             retry('NO_MUTATION', routineGuidance);
+          } else if (failedValidation && !requiresUserActionThisTurn && !toolsLockedForFinalResponse
+            && /^BLOCKED:/i.test(visible) && /\b(?:expired|historical check|no longer be retrieved)\b/i.test(visible)
+            && !recovery.count('CHECK_REFERENCE') && catalogPolicyAllows('fauna_shell_exec')) {
+            activateProjectTools('verify');
+            retry('CHECK_REFERENCE', 'A call ID is not required. Use the failed check command and working directory in the recovery plan. Rerun the check after fixes, not the mutation. Continue remaining work.');
           } else if (taskCoverage?.hasItems() && !requiresUserActionThisTurn && !toolsLockedForFinalResponse
             && !isOrchestratorTurn && params.tools?.some(tool => tool.function?.name === 'fauna_plan')
             && !recovery.count('COVERAGE') && /^(?:NEEDS-INPUT|BLOCKED):/im.test(visible)
@@ -6098,7 +6139,7 @@ export function registerChatRoute(app, {
             }
             validationToolUsed = qaRan;
             const checkKey = validationKey(verificationCommand, checkCwd);
-            trackPlanCheck(checkKey, 'qa', callId, qaRan);
+            trackPlanCheck(checkKey, 'qa', callId, qaRan, args);
             if (qaRan) failedValidations.delete(checkKey);
             const details = { command: verificationCommand, cwd: checkCwd, revision: verificationRevision };
             const output = scrubSecrets(result).text;

@@ -7,6 +7,7 @@ import { scrubSecrets } from './redactor.js';
 import { isImplementationIntent } from './task-requirements.js';
 import { isFocusedTestCommand } from './scenario-tests.js';
 import { testOutcome } from '../../lib/test-results.js';
+import { documentCheckFiles, endsWithPhpUnit } from '../../lib/verification-command.js';
 
 const STATUSES = new Set(['pending', 'implemented', 'verified', 'deferred', 'blocked']);
 const KINDS = new Set(['required', 'duplicate', 'already-resolved', 'suggestion']);
@@ -130,6 +131,27 @@ export function createTaskCoverage({ root, previous = null, currentRequest = '',
   const deferred = item => item.userDeferral && item.files.length > 0
     && item.files.every(file => ENVIRONMENT_FILES.includes(file) || item.userDeferral.files.includes(file));
   const missingFiles = item => item.files.filter(file => !fs.existsSync(path.join(root, file)));
+  function captureDocumentMove(command, cwd) {
+    if (!/\b(?:save|move|put)\b.*\b(?:project|repo(?:sitory)?) root\b/i.test(request)
+      || path.resolve(cwd) !== root) return null;
+    const move = /^mv\s+([\w./-]+\/([\w.-]+\.mdx?))\s+(?:\.\/)?\2(?:\s*&&|$)/.exec(command.trim());
+    if (!move) return null;
+    const [, from, to] = move;
+    const affected = [...items.values()].filter(item => item.files.includes(from));
+    if (!affected.length || affected.some(item => item.userDeferral || item.verification !== 'static')
+      || exclusions.has(from) || exclusions.has(to) || fs.existsSync(path.join(root, to))
+      || !fs.existsSync(path.join(root, from)) || fs.realpathSync(path.join(root, from)) !== path.join(root, from)) return null;
+    const before = fingerprint(from);
+    return () => {
+      const target = path.join(root, to);
+      if (fs.existsSync(path.join(root, from)) || !fs.existsSync(target) || fs.realpathSync(target) !== target
+        || !fs.statSync(target).isFile() || fingerprint(to) !== before) return false;
+      for (const item of affected) item.files = [...new Set(item.files.map(file => file === from ? to : file))];
+      boundFiles.set(from, to);
+      invalidate();
+      return true;
+    };
+  }
   function observeFile(file) {
     if (!provisional.size || !within(file) || !fs.existsSync(file) || !within(fs.realpathSync(file))
       || fs.statSync(file).size > 8 * 1024 * 1024) return;
@@ -163,6 +185,7 @@ export function createTaskCoverage({ root, previous = null, currentRequest = '',
       };
       return check?.ok === true && !check.superseded && check.revision === revision
       && (item.verification === 'static' || check.kind === item.verification)
+      && (!check.documentFiles || item.files.every(file => check.documentFiles.includes(file)))
       && item.files.length > 0 && item.files.every(file =>
         check.files[file] != null && check.files[file] === read(file))
       && Object.entries(check.files).every(([file, hash]) => read(file) === hash);
@@ -387,9 +410,10 @@ export function createTaskCoverage({ root, previous = null, currentRequest = '',
           && /(?:^|\s)(?:pass\s+[1-9]\d*|[1-9]\d* passed)\b/im.test(result?.stdout || '');
       }
     }
-    const focused = direct && isFocusedTestCommand(inspected);
+    const focused = (direct && isFocusedTestCommand(inspected)) || endsWithPhpUnit(command);
+    const documentFiles = documentCheckFiles(command)?.map(file => path.relative(root, path.resolve(cwd, file)));
     const behavior = deploymentTests || focused || (direct && BEHAVIOR_COMMAND.test(inspected));
-    const staticCheck = direct && STATIC_COMMAND.test(inspected);
+    const staticCheck = !!documentFiles || (direct && STATIC_COMMAND.test(inspected));
     const kind = browser ? 'browser' : behavior ? 'behavior' : 'static';
     const workspaceCheck = fs.existsSync(cwd) && within(fs.realpathSync(cwd));
     const emptyLaravelRun = /^(?:\S*[/\\])?php\s+artisan\s+test\b/.test(inspected)
@@ -404,7 +428,7 @@ export function createTaskCoverage({ root, previous = null, currentRequest = '',
     for (const check of checks.values()) {
       if (check.key === key && check.kind === kind) check.superseded = true;
     }
-    const check = { id, key, revision, kind, command: scrubSecrets(command).text, cwd, ok,
+    const check = { id, key, revision, kind, command: scrubSecrets(command).text, cwd, ok, documentFiles,
       ...(!browser && !behavior && !staticCheck
         ? { reason: 'Unsupported or compound check command; use a direct supported test/static-check invocation.' } : {}),
       ...(browser ? { url: scrubSecrets(String(result?.url || '')).text } : {}),
@@ -417,6 +441,6 @@ export function createTaskCoverage({ root, previous = null, currentRequest = '',
     }
     return { id, revision, kind, ok, ...(check.reason ? { reason: check.reason } : {}) };
   }
-  return { update, capture, invalidate, observeFile, recordCheck, report,
+  return { update, capture, captureDocumentMove, invalidate, observeFile, recordCheck, report,
     snapshot: () => ({ root, items: report().items, pendingFiles: [...pendingFiles], provisional: [...provisional] }), hasItems: () => items.size > 0 };
 }

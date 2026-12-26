@@ -42,6 +42,9 @@ describe('chat plan continuation UI contract', () => {
     const end = source.indexOf('// Keywords that suggest');
     vm.runInNewContext(source.slice(0, end), context);
     expect(context.classifyTurnIntent('where are we?')).toBe('status');
+    expect(context.classifyTurnIntent('where are we in the implementation plan')).toBe('status');
+    expect(context.classifyTurnIntent('whats pending?')).toBe('status');
+    expect(context.classifyTurnIntent('where are we in the plan? run the tests')).toBe('execute');
     expect(context.classifyTurnIntent('what is left?')).toBe('status');
     expect(context.classifyTurnIntent('continue')).toBe('continue');
     expect(context.classifyTurnIntent('[Fauna orchestration approval: session] Continue the unfinished task without an action limit for this session.')).toBe('continue');

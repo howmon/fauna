@@ -22,6 +22,38 @@ describe('host-observed requirement coverage', () => {
   const verify = (ledger, evidenceIds = ['test']) =>
     ledger.update([{ ...requirement, status: 'verified', evidenceIds }]);
 
+  it('follows an unchanged roadmap to the requested root and requires fresh, scoped heading checks', () => {
+    fs.mkdirSync(path.join(root, 'docs'));
+    const old = path.join(root, 'docs/plan.md');
+    fs.writeFileSync(old, '## Goals\n');
+    const ledger = createTaskCoverage({ root, currentRequest: 'save it in project root folder' });
+    ledger.update([{ id: 'plan', title: 'Plan', verification: 'static', files: ['docs/plan.md'] },
+      { ...requirement, verification: 'static' }]);
+    const cite = (id, check) => ledger.update([{ id, status: 'verified', evidenceIds: [check] }]).ok;
+    observe(ledger, 'old', "grep -Fq '## Goals' docs/plan.md");
+    expect(cite('plan', 'old')).toBe(true);
+    const finish = ledger.captureDocumentMove('mv docs/plan.md plan.md', root);
+    fs.renameSync(old, path.join(root, 'plan.md'));
+    expect(finish()).toBe(true);
+    expect(cite('plan', 'old')).toBe(false);
+    expect(observe(ledger, 'masked', "grep -Fq '## Goals' plan.md || true").ok).toBe(false);
+    observe(ledger, 'new', "grep -Fq '## Goals' plan.md && test ! -e docs/plan.md");
+    expect(cite('plan', 'new')).toBe(true);
+    expect(cite('fragments', 'new')).toBe(false);
+  });
+
+  it('does not substitute a different document when the old one disappears', () => {
+    const ledger = createTaskCoverage({ root, currentRequest: 'move it to project root' });
+    fs.mkdirSync(path.join(root, 'docs'));
+    fs.writeFileSync(path.join(root, 'docs/plan.md'), 'Original');
+    ledger.update([{ id: 'plan', title: 'Plan', verification: 'static', files: ['docs/plan.md'] }]);
+    const finish = ledger.captureDocumentMove('mv docs/plan.md plan.md', root);
+    fs.unlinkSync(path.join(root, 'docs/plan.md'));
+    fs.writeFileSync(path.join(root, 'plan.md'), 'Replacement');
+    expect(finish()).toBe(false);
+    expect(ledger.report().items[0].missingFiles).toEqual(['docs/plan.md']);
+  });
+
   it('compares registered claims with only fresh host citations without changing the existing decision', () => {
     observe(coverage);
     expect(verify(coverage, ['invented', 'test', 'test']).ok).toBe(true);
