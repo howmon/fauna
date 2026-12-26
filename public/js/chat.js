@@ -6,6 +6,8 @@ function classifyTurnIntent(text) {
   if (/^(?:stop|cancel|pause|abort|never mind|nevermind)[.!?\s]*$/i.test(value)) return 'cancel';
   if (/^\[fauna orchestration approval: (?:more|session)\] continue the unfinished task\b/.test(value)) return 'continue';
   if (/^(?:continue|resume|proceed|keep going|go on|finish it|carry on)[.!?\s]*$/i.test(value)) return 'continue';
+  if (/^(?:continue|resume|keep going|proceed)[,; ]+\s*(?:ignore|skip|work around) (?:the )?(?:failed tool calls?|tool (?:errors?|failures?))[.! ]*$/i.test(value)) return 'continue';
+  if (/^(?:please |can you |could you |would you )?make\b.+\bapi[- ](?:backed|first|driven)\b/i.test(value) && !/\b(?:no edits|plan only|do not edit)\b/i.test(value)) return 'execute';
   if (/^(?:where are we (?:in|on|with) (?:the |our )?(?:implementation )?plan|what(?:['’]?s| is) pending)[.!?\s]*$/i.test(value)) return 'status';
   if (/^(?:where are we|what(?:'s| is) the (?:status|progress)|status(?: update)?|progress(?: update)?|what remains|what(?:'s| is) left|how far (?:are we|did you get)|give me (?:a )?(?:status|progress) update|update me)(?:\?|\.|!|\s)*$/i.test(value)) return 'status';
   if (/\b(?:implement|fix|repair|update|change|modify|edit|write|create|add|remove|delete|refactor|migrate|install|build|run|test|verify|deploy|publish|generate|produce|execute|apply|investigate|debug)\b/i.test(value)) return 'execute';

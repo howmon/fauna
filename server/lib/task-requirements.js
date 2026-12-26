@@ -41,7 +41,12 @@ export function featureIntent(messages, stored) {
     || /^(?:please )?(?:implement|fix|refactor|patch)\s+\S/i.test(request)))) return null;
   return delegated ? 'delegated' : 'implement';
 }
-const CONTINUATION = /^\s*(?:continue|proceed|go ahead|keep going|do it|fix|resolve|yes|ok|okay)[.! ]*$/i;
+export const resumeAfterToolFailure = text => /^(?:continue|resume|keep going|proceed)[,; ]+\s*(?:ignore|skip|work around) (?:the )?(?:failed tool calls?|tool (?:errors?|failures?))[.! ]*$/i.test(text);
+const resumeTask = text => /^(?:continue|resume|keep going|proceed)[.! ]*$/i.test(text) || resumeAfterToolFailure(text);
+const CONTINUATION = /^(?:go ahead|do it|fix|resolve|yes|ok|okay)[.! ]*$/i;
+const continuesTask = text => resumeTask(text) || CONTINUATION.test(text);
+export const roleQuestion = text => /^(?:as|for) (?:the |a |an )?[\w -]{1,48},\s*(?:why|how|what|if\b.{0,140}\bdoes (?:that|this) mean)\b/i.test(text)
+  && !/\b(?:and|then|please)\s+(?:fix|change|update|implement|add|repair)\b/i.test(text);
 const READ_ONLY_FOLLOWUP = /^(?:(?:please|can you|could you|would you)\s+)?(?:show|explain|describe|summarize|list|inspect|check|test|verify|debug|compare|review|what|why|how)\b/i;
 const TASK_START = /^(?:(?:please|can you|could you|would you)\s+)?(?:implement|fix|resolve|repair|build|create|write|rewrite|generate|refactor|migrate|install|remove|delete|add|update|change|modify|edit|extract|integrate|make)\b/i;
 const TASK_REFINEMENT = /^(?:please\s+)?(?:(?:attach|send|save|put|find|locate|redo|regenerate)\s+(?:it|them|that|those|this)(?:\s|[.!?]|$)|do\s+it\s+again\b|use\s+(?:(?:the|my|this|that)\s+)?(?:downloads?|documents|desktop|project)\s+folder\b|(?:fix|resolve|address|finish)\s+(?:the\s+)?remaining\b|(?:update|publish)\s+the\s+(?:pr|pull request|review)\b)/i;
@@ -184,7 +189,8 @@ export function asksAboutPriorTurns(messages) {
 
 export function isProjectChange(text) {
   if (explicitlyReadOnly(text)) return false;
-  return /^(?:(?:please|can you|could you|would you)\s+)?(?:refactor|repair|rewrite|migrate|integrate|modify|patch|rebuild|scaffold)\s+\S/i.test(text)
+  return /^(?:(?:please|can you|could you|would you)\s+)?make\s+(?:it|this|that|them|everything|(?:all |the |our )?(?:app|application|services?|endpoints?|platform|system))(?:\s+all)?\s+(?:api[- ](?:backed|first|driven)|backed by (?:an? |the )?apis?|use (?:an? |the )?apis?)\b/i.test(text)
+    || /^(?:(?:please|can you|could you|would you)\s+)?(?:refactor|repair|rewrite|migrate|integrate|modify|patch|rebuild|scaffold)\s+\S/i.test(text)
     || /^(?:(?:please|can you|could you|would you)\s+)?(?:check|inspect|investigate|review|verify|debug)\b[^.!?\n]{0,160}\b(?:and|then)\s+(?:fix|repair|patch|implement|update)\b/i.test(text);
 }
 
@@ -257,7 +263,7 @@ export function buildTaskRequirements(messages = [], stored = null, pendingTask 
   for (const history of histories) {
     for (const message of history) {
       const raw = textOf(message);
-      if (!raw || CONTINUATION.test(raw) || approvalKind(raw)) continue;
+      if (!raw || continuesTask(raw) || approvalKind(raw)) continue;
       const text = raw.length <= MAX_REQUEST_CHARS ? raw
         : raw.slice(0, 480) + '\n[request middle omitted]\n' + raw.slice(-480);
       requests.delete(text);
@@ -269,7 +275,7 @@ export function buildTaskRequirements(messages = [], stored = null, pendingTask 
   const approval = approvalKind(latest);
   let retry = false;
   let historyOnly = false;
-  if (pendingTask?.requirements?.length && (resumeSignIn || approval || isRetry(latest) || /^(?:continue|keep going|proceed)[.! ]*$/i.test(latest))) {
+  if (pendingTask?.requirements?.length && (resumeSignIn || approval || isRetry(latest) || resumeTask(latest))) {
     retained.splice(0, retained.length, ...pendingTask.requirements);
     retry = true;
     historyOnly = !!pendingTask.historyOnly;
@@ -301,7 +307,7 @@ export function buildTaskRequirements(messages = [], stored = null, pendingTask 
   const bounded = feature ? retained.slice(taskStart > 0 && featurePlan.test(retained[taskStart - 1]) ? taskStart - 1 : taskStart)
     : !investigation && !target && !submissionFailure(activeBounded[0] || '') && retained.length <= MAX_REQUESTS ? retained
     : activeBounded;
-  const continuation = !!approval || retry || !latest || CONTINUATION.test(latest);
+  const continuation = !!approval || retry || !latest || continuesTask(latest);
   const pageClarification = PAGE_CLARIFICATION.test(latest) && activeBounded.length === 2
     && READ_ONLY_FOLLOWUP.test(activeBounded[0]) && /\b404\b/.test(activeBounded[0]);
   const refinement = feature === 'delegated' || TASK_REFINEMENT.test(latest) || pageClarification || !!scenarioFollowUp;
@@ -315,8 +321,8 @@ export function buildTaskRequirements(messages = [], stored = null, pendingTask 
   return {
     intent,
     investigation,
-    readOnly: feature === 'plan' || !!investigation || historyOnly || explicitlyReadOnly(currentReport)
-      || (READ_ONLY_FOLLOWUP.test(intent) && !isProjectChange(intent)),
+    readOnly: feature === 'plan' || !!investigation || historyOnly || explicitlyReadOnly(currentReport) || (continuation && explicitlyReadOnly(intent))
+      || roleQuestion(intent) || (READ_ONLY_FOLLOWUP.test(intent) && !isProjectChange(intent)),
     state: {
       schemaVersion: 1,
       source: 'user-messages',

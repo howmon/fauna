@@ -126,6 +126,8 @@ Plan status questions use recorded progress without starting QA. Failed plan che
 
 Fauna checks the managed PATH for `rg` before project searches and recommends native text or file search if it is absent. After a verified plan completes, a repeated successful check on the same revision prompts a final answer. A new edit invalidates that evidence.
 
+When a shell read reports a missing path, Fauna retains output from the other reads and directs the agent to project file search, even if the final command masked the failure. Continuing after a failed tool call restores the active request; it does not waive failed tests or verification requirements.
+
 Static Markdown checks can use `grep -Fq '## Goals' plan.md` and chain other heading checks, `php -l` checks and old-path absence checks with `&&`. Only named inputs count. When asked to move a document to the project root, Fauna can follow a direct `mv docs/plan.md plan.md` if the contents match and the old file is gone. The new path requires fresh verification.
 
 **Task fidelity** — Chat retains a bounded, verbatim set of recent user requests from active and archived history, separately from AI summaries and assistant plans. Continuations recover the original implementation intent; a new read-only request does not inherit it. Newer explicit user instructions can change the approach, but existing code, assistant proposals, and passing tests are not approval to replace a requested architecture or introduce an excluded dependency.

@@ -4014,6 +4014,34 @@ describe('POST /api/chat lifecycle hooks', () => {
     expect(events.find(event => event.type === 'done')).toMatchObject({ finish_reason: 'loop_stopped' });
   });
 
+  it.each([false, true])('recovers a guessed source path, preserving partial output and continuing the API change (masked exit: %s)', async masked => {
+    llm.supportsTools = true;
+    const target = path.join(workspaceRoot, 'service.cjs');
+    write(target, 'module.exports = 1;\n');
+    const command = `cat service.cjs; head -60 MissingController.php${masked ? '; true' : ''}`;
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_shell_exec', { command }, 'wrong'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_file_search', { pattern: '**/*.cjs' }, 'locate'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_shell_exec', { command: 'cat service.cjs' }, 'read'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_shell_exec', { command: 'head -1 service.cjs' }, 'again'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_apply_patch', {
+        patch: `*** Begin Patch\n*** Update File: ${target}\n@@\n-module.exports = 1;\n+module.exports = 2;\n*** End Patch`,
+      }, 'edit'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_shell_exec', { command: 'node --check service.cjs' }, 'check'))
+      .mockImplementation(() => mockStopStream('DONE: Service updated and checked.'));
+    const events = parseSse((await app.invoke('POST', '/api/chat', { body: { taskCwd: workspaceRoot,
+      messages: ['are all services on this app backed by api?', 'make it all API backed', 'proceed, ignore the failed tool calls']
+        .map(content => ({ role: 'user', content })),
+    } })).chunks);
+    const failure = events.find(e => e.type === 'tool_activity_result' && e.callId === 'wrong');
+    expect(failure).toMatchObject({ status: 'failed', summary: expect.stringContaining('MissingController.php') });
+    const discovery = llm.create.mock.calls[1][0];
+    expect(discovery.tool_choice?.function.name).toBe('fauna_file_search');
+    expect(discovery.messages.find(m => m.tool_call_id === 'wrong').content).toContain('module.exports = 1');
+    expect(llm.create.mock.calls[4][0].tool_choice?.function.name).toBe('fauna_apply_patch');
+    expect(fs.readFileSync(target, 'utf8')).toContain('module.exports = 2');
+    expect(events.find(e => e.type === 'task_result')).toMatchObject({ status: 'DONE' });
+  });
+
   it.each(['Apply the code patch', 'Finish the implementation'])('recovers a read-only implementation loop and executes a patch: %s', async prompt => {
     llm.supportsTools = true;
     const target = path.join(workspaceRoot, 'changed.js');

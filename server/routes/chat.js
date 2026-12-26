@@ -107,13 +107,13 @@ import { buildDesignTaskContext } from '../../design-prompts.js';
 import { formatImageAssetContext, persistConversationImageAssets } from '../lib/attachment-assets.js';
 import { projectCapabilities } from '../lib/capability-projection.js';
 import { correctedPreflight, deploymentObservation, detectAutoVerifyCommand, documentCheckFiles, endsWithPhpUnit, resolveBrowserExtensionRoot, resolveVerificationRoot, validationCommandKeys } from '../../lib/verification-command.js';
-import { ACTION_APPROVALS, asksAboutPriorTurns, browserFollowUp, buildTaskRequirements, explicitlyReadOnly, isImplementationIntent, isLocalDisplayDefect, orchestrationApproval, reportedPageIssue, submissionFailure, TASK_FIDELITY_RULES } from '../lib/task-requirements.js';
+import { ACTION_APPROVALS, asksAboutPriorTurns, browserFollowUp, buildTaskRequirements, explicitlyReadOnly, isImplementationIntent, isLocalDisplayDefect, orchestrationApproval, reportedPageIssue, resumeAfterToolFailure, submissionFailure, TASK_FIDELITY_RULES } from '../lib/task-requirements.js';
 import { createDefectEvidence } from '../lib/defect-evidence.js';
 import { executableOnPath, freshGradleReport, isFocusedTestCommand, phpTestPreflight, testIdentity, scenarioHints } from '../lib/scenario-tests.js';
 import { getWorkspaceIndexAsync } from '../../lib/workspace-index.js';
 import { testOutcome } from '../../lib/test-results.js';
 import { batchUpdateReceipt, coverageContext, createTurnRecovery, EDIT_ACTION, laravelSeedRun, projectCapabilitiesFor, projectRecovery, resumeVerification, seedReadback, verifiedExistingBehavior } from '../lib/turn-recovery.js';
-import { browserFailureDetail, executionRecoveryHint } from '../lib/execution-recovery.js';
+import { browserFailureDetail, executionRecoveryHint, missingReadPath } from '../lib/execution-recovery.js';
 import { isUiChange, passedBrowserVerification as validBrowserEvidence } from '../../lib/browser-verification.js';
 import { browserWebEvidence } from '../../lib/web-evidence.js';
 import { SessionActionLimiter, formatActionLimit } from '../lib/session-action-limiter.js';
@@ -1736,7 +1736,12 @@ export function registerChatRoute(app, {
       const reportedUrl = httpDiagnosis && (taskRequirements.state.submissionTarget || taskRequirements.intent.match(/https?:\/\/[^\s?#]+/i)?.[0]);
       const resumedWork = taskRequirements.state.continuation && previousRun?.taskContext?.goal === taskRequirements.state.goal
         ? unfinished : null;
-      if (smartAgentV2 && resumedWork && previousRun.requestProfile && requestProfile.toolsAllowed) {
+      if (projectChat && resumeAfterToolFailure(taskRequirements.state.currentRequest) && !taskRequirements.readOnly
+        && isImplementationIntent(taskRequirements.intent)) {
+        // Older runs may have classified the unfinished implementation as conversation.
+        requestProfile = profileRequest({ messages: [{ role: 'user', content: taskRequirements.intent }], projectScoped: true });
+        if (durableRunId) runStore.update(durableRunId, { requestProfile });
+      } else if (smartAgentV2 && resumedWork && previousRun.requestProfile && requestProfile.toolsAllowed) {
         requestProfile = profileRequest({ messages: [{ role: 'user', content: 'continue' }], previousTask: previousRun.requestProfile });
         if (durableRunId) runStore.update(durableRunId, { requestProfile });
       }
@@ -2881,6 +2886,12 @@ export function registerChatRoute(app, {
           if (result.timedOut) {
             for (const key of timeoutKeys) timedOutValidations.set(key, verificationRevision);
           }
+          const missing = missingReadPath(result.stderr);
+          if (missing && !result.killed && !result.timedOut) {
+            for (const key of validationKeys) successfulValidations.delete(key);
+            const error = `File not found: ${missing}. Preserve successful reads. Discover the actual path or inspect references; do not repeat the batch or create a file just to satisfy this read.`;
+            return scrubSecrets(JSON.stringify({ ...result, ok: false, code: 'MISSING_READ_PATH', error })).text;
+          }
           for (const key of validationKeys) {
             if (result.ok && result.exitCode === 0 && !result.killed && !result.timedOut) {
               successfulValidations.set(key, { revision: verificationRevision, inputs, result });
@@ -3540,7 +3551,9 @@ export function registerChatRoute(app, {
       if (uiVerification) allMessages.push({ role: 'system', content:
         'Verify the preceding UI request against current files and the running UI where available. Check even if an earlier response said no changes were made. Do not edit. Distinguish source findings from live behavior.' });
       // Isolated tool-free requests classify text; implementation words in their input are data.
-      const _writeIntentTurn = !resumedWork?.changed && !(isolateContext && noTools) && !taskRequirements.readOnly && !_inlineMediaTurn && (uiImplementation || /\b(?:fix|fixes|fixed|implement|(?:finish|complete)\s+(?:[\w-]+\s+){0,8}implementation|resolve|repair|patch|update|change|modify|edit|write|create|add|remove|delete|hide|replace|refactor|migrate|install|extract|port|integrate|copy|move|bring|seed|seeding|populate|insert|build\s+out|make\s+(?:all|the|this)|proceed|resume(?:\s+(?:the|this))?\s+(?:implementation|seeding|migration|update|work)|rewrite|rebuild|regenerate|generate|scaffold|produce|draft|assemble|compose|render(?:\s+out)?)\b/i.test(
+      const projectImplementation = projectToolsAvailable && requestProfile.taskKind === 'engineering'
+        && requestProfile.mode === 'mutating' && isImplementationIntent(taskRequirements.intent);
+      const _writeIntentTurn = !resumedWork?.changed && !(isolateContext && noTools) && !taskRequirements.readOnly && !_inlineMediaTurn && (uiImplementation || projectImplementation || /\b(?:fix|fixes|fixed|implement|(?:finish|complete)\s+(?:[\w-]+\s+){0,8}implementation|resolve|repair|patch|update|change|modify|edit|write|create|add|remove|delete|hide|replace|refactor|migrate|install|extract|port|integrate|copy|move|bring|seed|seeding|populate|insert|build\s+out|make\s+(?:all|the|this)|proceed|resume(?:\s+(?:the|this))?\s+(?:implementation|seeding|migration|update|work)|rewrite|rebuild|regenerate|generate|scaffold|produce|draft|assemble|compose|render(?:\s+out)?)\b/i.test(
         registryRepair ? '' : (!isDelegation ? taskRequirements.intent : _lastUserQuery) || '',
       ));
       const _mustExecuteZeroToolIntent = /\b(?:seed|seeding|populate|insert)\b|\bresume(?:\s+(?:the|this))?\s+(?:implementation|seeding|migration|update|work)\b/i.test(
@@ -4469,7 +4482,8 @@ export function registerChatRoute(app, {
         // answer through the usual completion gates instead of discarding it.
         const finalCandidate = toolsLockedForFinalResponse && !requiresUserActionThisTurn
           && !pendingCalls.length && finishReason === 'stop' && assistantText.trim()
-          && (validationToolUsed || qaRan || passedBrowserVerification(browserVerification));
+          && (validationToolUsed || qaRan || passedBrowserVerification(browserVerification)
+            || (answeringQuestion && inspectionSucceeded && !codeMutationUsed && !browserVerificationRequired));
         if (toolsLockedForFinalResponse && !finalCandidate) {
           const error = finalResponseStopReason || 'Execution stopped after repeated tool calls without progress.';
           if (holdAnswer) sendContent(error);
@@ -5056,12 +5070,14 @@ export function registerChatRoute(app, {
                     && !observed.killed && !observed.timedOut && !!observed.stdout?.trim())
                     || /^exit=0(?: stdout_truncated| stderr_truncated)*\n--- stdout ---\n\s*\S/.test(originalToolContent);
                 }
-                if (runsCommand && observed?.code === 'USE_INDEXED_SEARCH') {
-                  const search = /\b(?:find\s|rg\s+--files\b)/.test(args.command) ? 'fauna_file_search' : 'fauna_grep';
+                if (runsCommand && (observed?.code === 'USE_INDEXED_SEARCH' || observed?.code === 'MISSING_READ_PATH')) {
+                  const search = observed.code === 'MISSING_READ_PATH' || /\b(?:find\s|rg\s+--files\b)/.test(args.command) ? 'fauna_file_search' : 'fauna_grep';
                   if (!noTools && !isCLI && !isOrchestratorTurn && !isProjectSearch) addCatalogTools([search]);
                   if (mcpTools?.some(tool => tool.function?.name === search)) {
                     forceToolChoice = search;
-                    toolContent += `\n[Host] Use ${search} next, scoped to the relevant project files. Do not retry recursive shell searches.`;
+                    toolContent += observed.code === 'MISSING_READ_PATH'
+                      ? `\n[Host] ${observed.error} Use ${search} in the relevant project directory. If no equivalent exists, continue independent work.`
+                      : `\n[Host] Use ${search} next, scoped to the relevant project files. Do not retry recursive shell searches.`;
                   }
                 }
                 if (toolName === 'fauna_browser' && (!args.target || args.target === 'internal')) {
@@ -5188,7 +5204,7 @@ export function registerChatRoute(app, {
                 if (requiresImplementation && !codeMutationUsed && inspectionTools.has(toolName)
                   && (!toolFailed || (toolName === 'fauna_shell_exec' && _isValidationShellCommand(args.command)
                     && Number.isInteger(observed.exitCode)))) {
-                  const data = toolName === 'fauna_shell_exec'
+                  const data = toolName === 'fauna_shell_exec' && Number.isInteger(observed.exitCode)
                     ? JSON.stringify([observed.exitCode, observed.stdout, observed.stderr]) : originalToolContent;
                   const fingerprint = crypto.createHash('sha256').update(toolName).update(data).digest('hex');
                   if (!inspectionResults.has(fingerprint)) {
@@ -5680,7 +5696,7 @@ export function registerChatRoute(app, {
           const recoveryTool = !pendingSeed && !batchUpdate && !requiresUserActionThisTurn && !defect.incident && _writeIntentTurn && !mutatingToolUsed
             && !taskCoverage?.hasItems()
             && (!requiresImplementation || managementToolUsed || (inspectionResults.size > 0 && !redirectedSearch))
-            && !mutationRecoveryAttempted && llmSupports.tools
+            && !mutationRecoveryAttempted && !forceToolChoice && llmSupports.tools
             && (silentBursts >= 4 || narrationRepeats >= 2 || templateRepeats >= 2)
             ? (managementToolUsed && !codeMutationUsed
               ? (!managementFailed && telegramManagement ? 'fauna_manage' : null)

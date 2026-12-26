@@ -1,3 +1,8 @@
+export function missingReadPath(stderr) {
+  const match = /^(?:head|tail|cat|sed): (?:cannot open |cannot read |can't read )?['"]?([\w./-]+)['"]?(?: for reading)?: No such file or directory\s*$/m.exec(stderr || '');
+  return match?.[1];
+}
+
 export function browserFailureDetail(action, result) {
   if (!result) return null;
   if (action === 'eval' || action === 'evaluate') {

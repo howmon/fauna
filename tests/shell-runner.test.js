@@ -175,6 +175,13 @@ describe('shell-runner', () => {
   });
 
   describe('formatShellResultForLLM()', () => {
+    it('preserves the error when source output exhausts the model budget', () => {
+      const result = { exitCode: 1, stdout: 'line\n'.repeat(1000), stderr: 'head: missing.php: No such file or directory' };
+      const out = formatShellResultForLLM(result, { maxChars: 200 });
+      expect(out).toContain(result.stderr);
+      expect(out).toContain('line\n');
+      expect(out).toContain('truncated');
+    });
     it('renders exit code and both streams', () => {
       const out = formatShellResultForLLM({
         exitCode: 0,

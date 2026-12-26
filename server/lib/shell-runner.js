@@ -274,8 +274,10 @@ export function formatShellResultForLLM(result, { maxChars = 16000 } = {}) {
     (result.stdoutTruncated ? ' stdout_truncated' : '') +
     (result.stderrTruncated ? ' stderr_truncated' : '');
   const parts = [head];
+  const stderrFirst = result.stderr && (result.exitCode !== 0 || result.stdout?.length + result.stderr.length > maxChars - 100);
+  if (stderrFirst) parts.push('--- stderr ---\n' + result.stderr);
   if (result.stdout) parts.push('--- stdout ---\n' + result.stdout);
-  if (result.stderr) parts.push('--- stderr ---\n' + result.stderr);
+  if (result.stderr && !stderrFirst) parts.push('--- stderr ---\n' + result.stderr);
   let out = parts.join('\n');
   if (out.length > maxChars) {
     out = out.slice(0, maxChars) + `\n…[truncated — ${out.length - maxChars} chars omitted]`;

@@ -47,6 +47,8 @@ describe('chat plan continuation UI contract', () => {
     expect(context.classifyTurnIntent('where are we in the plan? run the tests')).toBe('execute');
     expect(context.classifyTurnIntent('what is left?')).toBe('status');
     expect(context.classifyTurnIntent('continue')).toBe('continue');
+    expect(context.classifyTurnIntent('make it all API backed')).toBe('execute');
+    expect(context.classifyTurnIntent('proceed, ignore the failed tool calls')).toBe('continue');
     expect(context.classifyTurnIntent('[Fauna orchestration approval: session] Continue the unfinished task without an action limit for this session.')).toBe('continue');
     expect(context.classifyTurnIntent('run the focused tests')).toBe('execute');
     expect(context.turnAllowsPlanContinuation('status')).toBe(false);
