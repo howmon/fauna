@@ -4042,7 +4042,11 @@ describe('POST /api/chat lifecycle hooks', () => {
     expect(events.find(e => e.type === 'task_result')).toMatchObject({ status: 'DONE' });
   });
 
-  it.each(['Apply the code patch', 'Finish the implementation'])('recovers a read-only implementation loop and executes a patch: %s', async prompt => {
+  it.each([
+    ['Apply the code patch', false],
+    ['Finish the implementation', false],
+    ['Why is the value still one? Make it two.', true],
+  ])('recovers a read-only implementation loop and executes a patch: %s', async (prompt, scoped) => {
     llm.supportsTools = true;
     const target = path.join(workspaceRoot, 'changed.js');
     write(target, 'const value = 1;\n');
@@ -4057,7 +4061,7 @@ describe('POST /api/chat lifecycle hooks', () => {
       .mockResolvedValueOnce(mockToolCallStream('fauna_shell_exec', { command: 'npm run check', cwd: workspaceRoot }))
       .mockResolvedValueOnce(mockStopStream('Patched and checked the file.'));
     const res = await app.invoke('POST', '/api/chat', {
-      body: { messages: [{ role: 'user', content: prompt }], clientContext: 'test' },
+      body: { messages: [{ role: 'user', content: prompt }], clientContext: 'test', taskCwd: scoped ? workspaceRoot : undefined },
     });
     expect(llm.create.mock.calls[4][0].tool_choice).toEqual({ type: 'function', function: { name: 'fauna_apply_patch' } });
     expect(fs.readFileSync(target, 'utf8')).toBe('const value = 2;\n');

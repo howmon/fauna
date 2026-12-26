@@ -3551,8 +3551,8 @@ export function registerChatRoute(app, {
       if (uiVerification) allMessages.push({ role: 'system', content:
         'Verify the preceding UI request against current files and the running UI where available. Check even if an earlier response said no changes were made. Do not edit. Distinguish source findings from live behavior.' });
       // Isolated tool-free requests classify text; implementation words in their input are data.
-      const projectImplementation = projectToolsAvailable && requestProfile.taskKind === 'engineering'
-        && requestProfile.mode === 'mutating' && isImplementationIntent(taskRequirements.intent);
+      const projectImplementation = projectToolsAvailable && ['conversation', 'engineering'].includes(requestProfile.taskKind)
+        && isImplementationIntent(taskRequirements.intent);
       const _writeIntentTurn = !resumedWork?.changed && !(isolateContext && noTools) && !taskRequirements.readOnly && !_inlineMediaTurn && (uiImplementation || projectImplementation || /\b(?:fix|fixes|fixed|implement|(?:finish|complete)\s+(?:[\w-]+\s+){0,8}implementation|resolve|repair|patch|update|change|modify|edit|write|create|add|remove|delete|hide|replace|refactor|migrate|install|extract|port|integrate|copy|move|bring|seed|seeding|populate|insert|build\s+out|make\s+(?:all|the|this)|proceed|resume(?:\s+(?:the|this))?\s+(?:implementation|seeding|migration|update|work)|rewrite|rebuild|regenerate|generate|scaffold|produce|draft|assemble|compose|render(?:\s+out)?)\b/i.test(
         registryRepair ? '' : (!isDelegation ? taskRequirements.intent : _lastUserQuery) || '',
       ));
@@ -3560,7 +3560,7 @@ export function registerChatRoute(app, {
         (!isDelegation ? taskRequirements.intent : _lastUserQuery) || '',
       );
       const requiresImplementation = !statusOnlyTurn && !isOrchestratorTurn && !isDelegation
-        && (displayDefect || (_writeIntentTurn && (uiImplementation || _mustExecuteZeroToolIntent
+        && (displayDefect || (_writeIntentTurn && (uiImplementation || projectImplementation || _mustExecuteZeroToolIntent
           || (isImplementationIntent(taskRequirements.intent) && requestProfile.taskKind === 'engineering'))));
       let uiChangeDetected = displayDefect || (!smartAgentV2 && (_writeIntentTurn || autonomousMode) && isUiChange(_lastUserQuery));
       let browserVerificationForced = req.body?.requireBrowserVerification === true || (pageIssue?.symptom === '404' && !noTools && !taskRequirements.readOnly)

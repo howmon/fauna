@@ -194,7 +194,7 @@ During implementation discovery, repeating cached reads or alternating skill loo
 
 The desktop decision prompt preserves structured choices. For plain-text input requests, it recognizes numbered questions with explicit alternatives and lists introduced as choices. Findings and verification notes are not selectable answers. Select or write an answer for each question and submit once. Open-ended questions show an answer field directly.
 
-Project chat exposes permitted implementation tools from the first turn, regardless of whether the request classifier recognizes an engineering instruction. Tool availability does not turn a question into a request to edit. Explicit restrictions and project policies still apply. An immediate “verify” after a UI change request checks current evidence without requesting another edit.
+Project chat exposes permitted implementation tools from the first turn, regardless of whether the request classifier recognizes an engineering instruction. Unclear project requests stay open rather than defaulting to read-only. A question alone does not request an edit, but “Why is this failing? Fix it.” asks for both investigation and repair. Explicit restrictions and project policies still apply. An immediate “verify” after a UI change request checks current evidence without requesting another edit.
 
 For a guessed source path that never existed, read its actual replacement of the same file type, update the dependency list, then rerun the check. This does not release deleted dependencies, user-specified paths or pending generated inputs.
 

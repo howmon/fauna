@@ -32,7 +32,8 @@ describe('task requirements', () => {
     expect(profileRequest({ messages }).mode).toBe('read_only');
   });
   it('distinguishes investigation with a requested repair from inspection alone', () => {
-    for (const content of ['Refactor the parser', 'Repair the import', 'Check the handler and fix the bug']) {
+    for (const content of ['Refactor the parser', 'Repair the import', 'Check the handler and fix the bug',
+      'Why is this failing? Fix it.', 'Review the parser, then rewrite it', 'Test the parser and add missing cases']) {
       const messages = [{ role: 'user', content }];
       expect(profileRequest({ messages })).toMatchObject({ taskKind: 'engineering', mode: 'mutating' });
       expect(buildTaskRequirements(messages).readOnly).toBe(false);

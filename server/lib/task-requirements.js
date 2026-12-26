@@ -17,7 +17,7 @@ export function projectUiTask(messages, stored) {
     const history = [...(Array.isArray(stored?.messages) ? stored.messages : []), ...messages];
     request = textOf(history.findLast(message => isUserRequest(message) && textOf(message) !== latest));
   }
-  if (!request || explicitlyReadOnly(request) || READ_ONLY_FOLLOWUP.test(request) || featurePlan.test(request)
+  if (!request || explicitlyReadOnly(request) || inspectionOnly(request) || featurePlan.test(request)
     || !uiSubject.test(request) || /\b(?:plan|suggestions?|advice|mockup|image only|no code)\b/i.test(request)) return null;
   const alignmentReport = /^(?:there (?:is|are) |i see )?(?:an? )?(?:visual )?(?:layout|spacing|alignment)\s+(?:issue|problem|bug)\b/i.test(request);
   if (!uiDirective.test(request) && !alignmentReport) return null;
@@ -45,8 +45,7 @@ export const resumeAfterToolFailure = text => /^(?:continue|resume|keep going|pr
 const resumeTask = text => /^(?:continue|resume|keep going|proceed)[.! ]*$/i.test(text) || resumeAfterToolFailure(text);
 const CONTINUATION = /^(?:go ahead|do it|fix|resolve|yes|ok|okay)[.! ]*$/i;
 const continuesTask = text => resumeTask(text) || CONTINUATION.test(text);
-export const roleQuestion = text => /^(?:as|for) (?:the |a |an )?[\w -]{1,48},\s*(?:why|how|what|if\b.{0,140}\bdoes (?:that|this) mean)\b/i.test(text)
-  && !/\b(?:and|then|please)\s+(?:fix|change|update|implement|add|repair)\b/i.test(text);
+const roleQuestion = text => /^(?:as|for) (?:the |a |an )?[\w -]{1,48},\s*(?:why|how|what|if\b.{0,140}\bdoes (?:that|this) mean)\b/i.test(text);
 const READ_ONLY_FOLLOWUP = /^(?:(?:please|can you|could you|would you)\s+)?(?:show|explain|describe|summarize|list|inspect|check|test|verify|debug|compare|review|what|why|how)\b/i;
 const TASK_START = /^(?:(?:please|can you|could you|would you)\s+)?(?:implement|fix|resolve|repair|build|create|write|rewrite|generate|refactor|migrate|install|remove|delete|add|update|change|modify|edit|extract|integrate|make)\b/i;
 const TASK_REFINEMENT = /^(?:please\s+)?(?:(?:attach|send|save|put|find|locate|redo|regenerate)\s+(?:it|them|that|those|this)(?:\s|[.!?]|$)|do\s+it\s+again\b|use\s+(?:(?:the|my|this|that)\s+)?(?:downloads?|documents|desktop|project)\s+folder\b|(?:fix|resolve|address|finish)\s+(?:the\s+)?remaining\b|(?:update|publish)\s+the\s+(?:pr|pull request|review)\b)/i;
@@ -189,9 +188,19 @@ export function asksAboutPriorTurns(messages) {
 
 export function isProjectChange(text) {
   if (explicitlyReadOnly(text)) return false;
+  const inspection = /^(?:(?:please|can you|could you|would you)\s+)?(?:check|inspect|investigate|review|verify|debug|test|compare)\b/i.test(text);
+  if (inspection || READ_ONLY_FOLLOWUP.test(text) || roleQuestion(text)) {
+    // "Check and fix" is a directive; "How do I add and remove roles?" is not.
+    const boundary = inspection ? /[.!?;,]\s+|\n+|\b(?:and|then)\s+/i
+      : /[.!?;]\s+|\n+|\b(?:and|then|,)\s+(?=(?:please|can you|could you|would you)\s+)/i;
+    return text.split(boundary).slice(1).some(clause => TASK_START.test(clause.trim()) || /^(?:please )?(?:patch|rebuild|scaffold)\b/i.test(clause.trim()));
+  }
   return /^(?:(?:please|can you|could you|would you)\s+)?make\s+(?:it|this|that|them|everything|(?:all |the |our )?(?:app|application|services?|endpoints?|platform|system))(?:\s+all)?\s+(?:api[- ](?:backed|first|driven)|backed by (?:an? |the )?apis?|use (?:an? |the )?apis?)\b/i.test(text)
-    || /^(?:(?:please|can you|could you|would you)\s+)?(?:refactor|repair|rewrite|migrate|integrate|modify|patch|rebuild|scaffold)\s+\S/i.test(text)
-    || /^(?:(?:please|can you|could you|would you)\s+)?(?:check|inspect|investigate|review|verify|debug)\b[^.!?\n]{0,160}\b(?:and|then)\s+(?:fix|repair|patch|implement|update)\b/i.test(text);
+    || /^(?:(?:please|can you|could you|would you)\s+)?(?:refactor|repair|rewrite|migrate|integrate|modify|patch|rebuild|scaffold)\s+\S/i.test(text);
+}
+
+export function inspectionOnly(text) {
+  return (roleQuestion(text) || READ_ONLY_FOLLOWUP.test(text)) && !isProjectChange(text);
 }
 
 export function isImplementationIntent(text) {
@@ -322,7 +331,7 @@ export function buildTaskRequirements(messages = [], stored = null, pendingTask 
     intent,
     investigation,
     readOnly: feature === 'plan' || !!investigation || historyOnly || explicitlyReadOnly(currentReport) || (continuation && explicitlyReadOnly(intent))
-      || roleQuestion(intent) || (READ_ONLY_FOLLOWUP.test(intent) && !isProjectChange(intent)),
+      || inspectionOnly(intent),
     state: {
       schemaVersion: 1,
       source: 'user-messages',

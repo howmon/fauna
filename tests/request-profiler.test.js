@@ -3,6 +3,15 @@ import { latestUserText, profileRequest } from '../server/lib/request-profiler.j
 import { computeToolFlags, filterToolSchemas } from '../server/prompts/context-gating.js';
 
 describe('request profiler', () => {
+  it('keeps uncertain project turns open without demanding edits for questions', () => {
+    const profile = content => profileRequest({ projectScoped: true, messages: [{ role: 'user', content }] });
+    expect(profile('Two instead of one please.')).toMatchObject({ mode: 'mixed', turnIntent: 'answer' });
+    expect(profile('Make retries exponential')).toMatchObject({ mode: 'mutating', turnIntent: 'execute', taskKind: 'engineering' });
+    for (const text of ['How do I add and remove roles?', 'Explain the fix', 'Check the parser. Fix it, plan only']) {
+      expect(profile(text)).toMatchObject({ mode: 'read_only', turnIntent: 'answer' });
+    }
+  });
+
   it('routes conversational UI imperatives and keeps adjacent verification nonmutating', () => {
     const profile = (...requests) => profileRequest({ projectScoped: true, messages: requests.map(content => ({ role: 'user', content })) });
     for (const request of ['I hate mixture of dark and light, make it either or switchable',
