@@ -129,6 +129,7 @@ Fauna checks the managed PATH for `rg` before project searches and recommends na
 When a shell read reports a missing path, Fauna retains output from the other reads and directs the agent to project file search, even if the final command masked the failure. Continuing after a failed tool call restores the active request; it does not waive failed tests or verification requirements.
 If inspection stalls after a partial edit, Fauna redirects the agent to the active, dependency-ready plan step once per revision. Further reads alone cannot renew that recovery window or count as verification.
 Named requests such as “Resume universal GenUI implementation” start execution even after a status question. A later “ignore the failed tool calls and proceed” keeps that named goal.
+Appended checklist text does not change the request classification. Resumed partial edits retain inspection recovery. When a shell batch masks an identifiable PHPUnit failure, rerun the failing scope directly; a later successful command is not a passing suite.
 
 Static Markdown checks can use `grep -Fq '## Goals' plan.md` and chain other heading checks, `php -l` checks and old-path absence checks with `&&`. Only named inputs count. When asked to move a document to the project root, Fauna can follow a direct `mv docs/plan.md plan.md` if the contents match and the old file is gone. The new path requires fresh verification.
 

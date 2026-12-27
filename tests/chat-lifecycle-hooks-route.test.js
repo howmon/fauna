@@ -3934,6 +3934,38 @@ describe('POST /api/chat lifecycle hooks', () => {
     }
   });
 
+  it('restores partial work and redirects stalled reads to a PHPUnit failure masked by a later command', async () => {
+    llm.supportsTools = true;
+    const runStore = createRunStore({ configDir: workspaceRoot });
+    registerChatRoute(app, { ...makeDeps(workspaceRoot), runStore });
+    const goal = 'Resume universal GenUI implementation';
+    const conversationId = 'resume-forms';
+    runStore.create({ id: 'partial', conversationId, status: 'failed' });
+    runStore.update('partial', {
+      taskContext: { goal, requirements: [goal], intent: goal, currentRequest: goal },
+      taskPlan: { items: [{ id: 1, title: 'Connect schema forms and chat', status: 'in-progress' }] },
+      unfinished: { root: workspaceRoot, changed: true },
+    });
+    const suite = 'vendor/bin/phpunit --filter AssistantTest';
+    vi.spyOn(shellRunner, 'runShell').mockResolvedValueOnce({
+      ok: true, exitCode: 0, stdout: 'FAILURES!\nTests: 17, Assertions: 373, Failures: 1.\n', stderr: '', cwd: workspaceRoot,
+    }).mockResolvedValue({ ok: true, exitCode: 0, stdout: 'source', stderr: '', cwd: workspaceRoot });
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_shell_exec', {
+      command: `git status --short; ${suite} | tail -20; head -84 forms.php`,
+    }, 'masked'));
+    for (let i = 1; i <= 5; i++) {
+      llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_shell_exec', { command: `head -${i} forms.php` }, `read-${i}`));
+    }
+    llm.create.mockImplementation(() => mockStopStream('BLOCKED: The suite still fails.'));
+    const events = parseSse((await app.invoke('POST', '/api/chat', { body: {
+      conversationId, runId: 'resumed', taskCwd: workspaceRoot,
+      messages: [{ role: 'user', content: 'ignore the failed tool calls and proceed' }],
+    } })).chunks);
+    expect(events.find(e => e.type === 'tool_activity_result' && e.callId === 'masked')).toMatchObject({ status: 'failed' });
+    expect(llm.create.mock.calls[6][0].messages.some(m => m.content?.includes('Address the failed check now'))).toBe(true);
+    expect(events.some(e => e.type === 'task_result' && e.status === 'DONE')).toBe(false);
+  });
+
   it.each([false, true])('bounds recovery after a partial edit, a failed probe and seven reads (stalls: %s)', async stalls => {
     llm.supportsTools = true;
     const step = { id: 1, title: 'Implement shared request forms', status: 'in-progress' };

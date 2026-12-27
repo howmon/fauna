@@ -106,7 +106,7 @@ import { ChatTracer } from '../../lib/run-ledger.js';
 import { buildDesignTaskContext } from '../../design-prompts.js';
 import { formatImageAssetContext, persistConversationImageAssets } from '../lib/attachment-assets.js';
 import { projectCapabilities } from '../lib/capability-projection.js';
-import { correctedPreflight, deploymentObservation, detectAutoVerifyCommand, documentCheckFiles, endsWithPhpUnit, resolveBrowserExtensionRoot, resolveVerificationRoot, validationCommandKeys } from '../../lib/verification-command.js';
+import { correctedPreflight, deploymentObservation, detectAutoVerifyCommand, documentCheckFiles, endsWithPhpUnit, failedPhpUnitInvocation, resolveBrowserExtensionRoot, resolveVerificationRoot, validationCommandKeys } from '../../lib/verification-command.js';
 import { ACTION_APPROVALS, asksAboutPriorTurns, browserFollowUp, buildTaskRequirements, explicitlyReadOnly, isImplementationIntent, isLocalDisplayDefect, orchestrationApproval, reportedPageIssue, resumeAfterToolFailure, submissionFailure, TASK_FIDELITY_RULES } from '../lib/task-requirements.js';
 import { createDefectEvidence } from '../lib/defect-evidence.js';
 import { executableOnPath, freshGradleReport, isFocusedTestCommand, phpTestPreflight, testIdentity, scenarioHints } from '../lib/scenario-tests.js';
@@ -1736,7 +1736,7 @@ export function registerChatRoute(app, {
       const reportedUrl = httpDiagnosis && (taskRequirements.state.submissionTarget || taskRequirements.intent.match(/https?:\/\/[^\s?#]+/i)?.[0]);
       const resumedWork = taskRequirements.state.continuation && previousRun?.taskContext?.goal === taskRequirements.state.goal
         ? unfinished : null;
-      if (projectChat && resumeAfterToolFailure(taskRequirements.state.currentRequest) && !taskRequirements.readOnly
+      if (projectChat && (approval || resumeAfterToolFailure(taskRequirements.state.currentRequest)) && !taskRequirements.readOnly
         && isImplementationIntent(taskRequirements.intent)) {
         // Older runs may have classified the unfinished implementation as conversation.
         requestProfile = profileRequest({ messages: [{ role: 'user', content: taskRequirements.intent }], projectScoped: true });
@@ -2885,6 +2885,12 @@ export function registerChatRoute(app, {
           );
           if (result.timedOut) {
             for (const key of timeoutKeys) timedOutValidations.set(key, verificationRevision);
+          }
+          const failedRunner = failedPhpUnitInvocation(command, result);
+          if (failedRunner) {
+            for (const key of validationKeys) successfulValidations.delete(key);
+            return scrubSecrets(JSON.stringify({ ...result, ok: false, code: 'PHPUNIT_FAILED', failedRunner,
+              error: 'PHPUnit reported failing tests. Diagnose the failed expectation without weakening it, then rerun the same suite as a standalone command.' })).text;
           }
           const missing = missingReadPath(result.stderr);
           if (missing && !result.killed && !result.timedOut) {
@@ -4572,7 +4578,8 @@ export function registerChatRoute(app, {
             const focusedTest = runsCommand && (scenario || defect.incident || taskCoverage?.hasItems()) && shellEnabled && isFocusedTestCommand(args.command)
               && testIdentity(verificationProjectRoot, args.cwd, args.command);
             const rejectedScenarioCommand = investigation && runsCommand && (!scenarioTestsAllowed || !focusedTest);
-            const validationCommand = runsCommand && !rejectedScenarioCommand && _isValidationShellCommand(args.command);
+            let validationCommand = runsCommand && !rejectedScenarioCommand && _isValidationShellCommand(args.command);
+            let failedRunner;
             const diagnosticTest = investigation && validationCommand && !codeMutationUsed && !resumedWork?.changed;
             let correctedCommand;
             let coverageFiles = null;
@@ -5043,6 +5050,10 @@ export function registerChatRoute(app, {
                 let observed;
                 try { observed = JSON.parse(originalToolContent); }
                 catch { observed = { ok: false, error: 'No structured execution result.' }; }
+                if (runsCommand && !rejectedScenarioCommand && observed?.code === 'PHPUNIT_FAILED' && observed.failedRunner) {
+                  failedRunner = observed.failedRunner;
+                  validationCommand = true;
+                }
                 if (toolName === 'fauna_shell_exec' && !postHooks.blocked && seedRequest) {
                   const seeded = observed.code === 'TINKER_QUERY_FAILED' ? observed.seed
                     : !toolFailed && laravelSeedRun(args.command, observed);
@@ -5205,7 +5216,8 @@ export function registerChatRoute(app, {
                     ? '\n[Host] Isolated assertion failed. Compare the values against the report; this is not live verification.'
                     : '\n[Host] The command failed without a matching assertion. Inspect the runner error or truncated output. Do not claim reproduction or a passing check.';
                 }
-                if (requiresImplementation && codeMutationUsed && !toolFailed && !postHooks.blocked
+                if (((requiresImplementation && codeMutationUsed) || (resumedWork?.changed && projectImplementation && !taskRequirements.readOnly))
+                  && !toolFailed && !postHooks.blocked
                   && (toolName === 'fauna_read_file' || (runsCommand && !validationCommand && _isReadOnlyShellCommand(args.command)))) {
                   inspectedAfterEdit = true;
                 }
@@ -5322,12 +5334,13 @@ export function registerChatRoute(app, {
               figma.log('✗ ' + toolName + ': ' + e.message, 'err');
             } finally {
               if (validationCommand && !diagnosticTest) {
-                const key = validationKey(args.command, args.cwd || verificationProjectRoot);
-                trackPlanCheck(key, 'shell', tc.id, !toolFailed, args, failureSummary);
+                const check = failedRunner ? { ...args, command: failedRunner } : args;
+                const key = validationKey(check.command, args.cwd || verificationProjectRoot);
+                trackPlanCheck(key, 'shell', tc.id, !toolFailed, check, failureSummary);
                 if (toolFailed) {
                   if (correctedCommand) preflightRetries.set(key, validationKey(correctedCommand, args.cwd || verificationProjectRoot));
                   else preflightRetries.delete(key);
-                  failedValidations.set(key, scrubSecrets(String(args.command)).text.slice(0, 300));
+                  failedValidations.set(key, scrubSecrets(String(check.command)).text.slice(0, 300));
                   validationToolUsed = false;
                   qaRan = false;
                 } else {
@@ -5728,14 +5741,17 @@ export function registerChatRoute(app, {
           }
           readyRevision = readyKey;
           const stalledPlan = continueLoop && hasPlan && postEditReads >= 4 && postEditRecoveryRevision !== verificationRevision
-            && !forceToolChoice && !planFailures.size && !failedValidations.size && !pendingSeed && !batchUpdate
+            && !forceToolChoice && !pendingSeed && !batchUpdate
             && !defect.incident && !isOrchestratorTurn && !requiresUserActionThisTurn;
           const nextStep = stalledPlan && taskPlan.items.find(item => item.status === 'in-progress'
             && planFrontier(taskPlan.items).ready.includes(item.id));
           if (nextStep) {
             postEditRecoveryRevision = verificationRevision;
             silentBursts = 0;
-            allMessages.push({ role: 'system', content: `Partial edit: the active step is still open: ${JSON.stringify(nextStep.title || nextStep.step)}. Stop broad inspection. Use the source already read to implement the remaining change now, or run focused validation if already implemented. A failed exploratory probe is not a failed test. Change approach rather than repeating it. Preserve existing edits and do not mark the step complete without evidence.` });
+            const nextAction = failedValidations.size || planFailures.size
+              ? 'Address the failed check now. Do not weaken assertions. Rerun the original failing scope directly; a narrower pass does not clear it.'
+              : 'Use the source already read to implement the remaining change now, or run focused validation if already implemented. Change approach after a failed probe.';
+            allMessages.push({ role: 'system', content: `Partial edit: the active step is still open: ${JSON.stringify(nextStep.title || nextStep.step)}. Stop broad inspection. ${nextAction} Preserve existing edits and do not mark the step complete without evidence.` });
           } else if (recoveryTool) {
             mutationRecoveryAttempted = true;
             forceToolChoice = recoveryTool;

@@ -1,4 +1,4 @@
-import { buildTaskRequirements, contextualDisplayDefect, contextualDisplayInvestigation, contextualHttpReport, explicitlyReadOnly, featureIntent, inspectionOnly, isImplementationIntent, isProjectChange, projectUiTask, resumeAfterToolFailure, submissionFailure } from './task-requirements.js';
+import { buildTaskRequirements, contextualDisplayDefect, contextualDisplayInvestigation, contextualHttpReport, explicitlyReadOnly, featureIntent, inspectionOnly, isImplementationIntent, isProjectChange, orchestrationApproval, projectUiTask, requestText, resumeAfterToolFailure, submissionFailure } from './task-requirements.js';
 
 const STATUS_RE = /^(?:status|progress|where (?:are we|did we get to)|what(?:'s| is) (?:running|left|the status))\??$/i;
 const CANCEL_RE = /^(?:cancel|stop|abort|never mind|nevermind)(?:\s+(?:it|that|the task))?[.!]?$/i;
@@ -51,8 +51,8 @@ function classifyTaskKind(text, previousTask, turnIntent) {
 
 export function profileRequest({ messages = [], previousTask = null, noTools = false, stored = null, projectScoped = false } = {}) {
   const httpReport = contextualHttpReport(messages, stored);
-  const latest = latestUserText(messages);
-  const resumed = projectScoped && resumeAfterToolFailure(latest) && buildTaskRequirements(messages, stored);
+  const latest = requestText(latestUserText(messages));
+  const resumed = projectScoped && (resumeAfterToolFailure(latest) || orchestrationApproval(messages)) && buildTaskRequirements(messages, stored);
   const text = httpReport || (resumed && !resumed.readOnly && isImplementationIntent(resumed.intent) ? resumed.intent : latest);
   const feature = featureIntent(messages, stored);
   const uiTask = projectScoped && !noTools && !httpReport && !EXTERNAL_WRITE_RE.test(text) && projectUiTask(messages, stored);

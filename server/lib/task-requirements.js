@@ -216,6 +216,10 @@ function textOf(message) {
   const text = typeof message.content === 'string' ? message.content
     : Array.isArray(message.content) ? message.content.filter(part => part?.type === 'text' && typeof part.text === 'string')
       .map(part => part.text).join('\n') : '';
+  return requestText(text);
+}
+
+export function requestText(text) {
   return text.split('\n\n[System context gathered automatically]')[0].replace(/\n\n\[Current date and time:[^\]]*\]\s*$/i, '')
     .replace(/\n\n\[Remaining todos from the active plan:\n[\s\S]*?\nContinue working through these unless the user asks for something different\.\]\s*$/, '').trim();
 }

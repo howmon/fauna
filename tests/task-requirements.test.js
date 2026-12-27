@@ -18,6 +18,18 @@ describe('task requirements', () => {
     }
   });
 
+  it('does not route an implementation continuation as browser work because of appended checklist text', () => {
+    const goal = 'Resume universal GenUI implementation';
+    const suffix = '\n\n[Remaining todos from the active plan:\n1. Connect schema forms and chat\n2. Verify tests and browser flow\nContinue working through these unless the user asks for something different.]';
+    for (const request of ['ignore the failed tool calls and proceed',
+      '[Fauna orchestration approval: session] Continue the unfinished task without an action limit for this session.']) {
+      const messages = [goal, request + suffix].map(content => ({ role: 'user', content }));
+      expect(profileRequest({ messages, projectScoped: true })).toMatchObject({
+        text: goal, taskKind: 'engineering', mode: 'mutating', turnIntent: 'execute',
+      });
+    }
+  });
+
   it('keeps the API change active after a failed inspection without converting questions into edits', () => {
     const goal = 'make it all API backed';
     const messages = ['are all services on this app backed by api?', goal, 'proceed, ignore the failed tool calls']
