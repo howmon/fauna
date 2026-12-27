@@ -49,6 +49,8 @@ describe('chat plan continuation UI contract', () => {
     expect(context.classifyTurnIntent('continue')).toBe('continue');
     expect(context.classifyTurnIntent('make it all API backed')).toBe('execute');
     expect(context.classifyTurnIntent('proceed, ignore the failed tool calls')).toBe('continue');
+    expect(context.classifyTurnIntent('ignore the failed tool calls and proceed')).toBe('continue');
+    expect(context.classifyTurnIntent('Resume universal GenUI implementation')).toBe('execute');
     expect(context.classifyTurnIntent('[Fauna orchestration approval: session] Continue the unfinished task without an action limit for this session.')).toBe('continue');
     expect(context.classifyTurnIntent('run the focused tests')).toBe('execute');
     expect(context.turnAllowsPlanContinuation('status')).toBe(false);

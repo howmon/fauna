@@ -34,6 +34,9 @@ export function browserFailureDetail(action, result) {
 
 export function executionRecoveryHint(output) {
   const text = String(output || '');
+  if (/Attempt to read property ["'][^"']+["'] on null/i.test(text)) {
+    return 'Inspect where the missing object comes from. A standalone PHP probe may lack request or authenticated user context. Use source contracts or a focused test with an authorized fixture instead. Do not bypass access checks or assume this proves a live defect.';
+  }
   if (/\b(?:401|unauthorized|authentication failed|token expired|expired token)\b/i.test(text)) {
     return 'Authentication failed. Inspect the repository/provider authentication method and use its authorized credential-refresh path. Never invent credentials, log secrets, or bypass a user sign-in/consent gate.';
   }

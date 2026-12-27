@@ -3278,6 +3278,8 @@ export function registerChatRoute(app, {
       let readyRevision = null;
       let finalResponseStopReason = '';
       let mutationRecoveryAttempted = false;
+      let postEditReads = 0;
+      let postEditRecoveryRevision = null;
       let imageWarningSent = false;
       let searchCount = 0;
       let redirectedSearch = false;
@@ -3668,6 +3670,7 @@ export function registerChatRoute(app, {
           if (FILE_OBSERVATION_TOOLS.has(key.split('|')[0])) toolCallsSeen.delete(key);
         }
         verificationRevision++;
+        postEditReads = 0;
         deploymentReports.length = 0;
         if (taskCoverage?.hasItems()) {
           taskCoverage.invalidate();
@@ -4497,6 +4500,7 @@ export function registerChatRoute(app, {
           const newInspections = new Set();
           let roundAdvanced = false;
           let repeatedPass = false;
+          let inspectedAfterEdit = false;
           if (!calls.length) { send({ type: 'done', finish_reason: finishReason }); continueLoop = false; break; }
           // Include the streamed preamble in the assistant turn so the model can
           // see its own previous narration next iteration. Without this, the
@@ -5201,6 +5205,10 @@ export function registerChatRoute(app, {
                     ? '\n[Host] Isolated assertion failed. Compare the values against the report; this is not live verification.'
                     : '\n[Host] The command failed without a matching assertion. Inspect the runner error or truncated output. Do not claim reproduction or a passing check.';
                 }
+                if (requiresImplementation && codeMutationUsed && !toolFailed && !postHooks.blocked
+                  && (toolName === 'fauna_read_file' || (runsCommand && !validationCommand && _isReadOnlyShellCommand(args.command)))) {
+                  inspectedAfterEdit = true;
+                }
                 if (requiresImplementation && !codeMutationUsed && inspectionTools.has(toolName)
                   && (!toolFailed || (toolName === 'fauna_shell_exec' && _isValidationShellCommand(args.command)
                     && Number.isInteger(observed.exitCode)))) {
@@ -5694,6 +5702,8 @@ export function registerChatRoute(app, {
           // Count only after all parallel results settle. Plans and substeps
           // alone cannot reset the guard or satisfy verification.
           silentBursts = preambleForCtx || roundAdvanced ? 0 : silentBursts + 1;
+          if (roundAdvanced) postEditReads = 0;
+          else if (inspectedAfterEdit) postEditReads++;
           const recoveryTool = !pendingSeed && !batchUpdate && !requiresUserActionThisTurn && !defect.incident && _writeIntentTurn && !mutatingToolUsed
             && !taskCoverage?.hasItems()
             && (!requiresImplementation || managementToolUsed || (inspectionResults.size > 0 && !redirectedSearch))
@@ -5717,7 +5727,16 @@ export function registerChatRoute(app, {
             allMessages.push({ role: 'system', content: `${summary} Report the verified outcome now unless a requested result is still missing. Do not rerun identical tests, browser journeys or plan updates for evidence.` });
           }
           readyRevision = readyKey;
-          if (recoveryTool) {
+          const stalledPlan = continueLoop && hasPlan && postEditReads >= 4 && postEditRecoveryRevision !== verificationRevision
+            && !forceToolChoice && !planFailures.size && !failedValidations.size && !pendingSeed && !batchUpdate
+            && !defect.incident && !isOrchestratorTurn && !requiresUserActionThisTurn;
+          const nextStep = stalledPlan && taskPlan.items.find(item => item.status === 'in-progress'
+            && planFrontier(taskPlan.items).ready.includes(item.id));
+          if (nextStep) {
+            postEditRecoveryRevision = verificationRevision;
+            silentBursts = 0;
+            allMessages.push({ role: 'system', content: `Partial edit: the active step is still open: ${JSON.stringify(nextStep.title || nextStep.step)}. Stop broad inspection. Use the source already read to implement the remaining change now, or run focused validation if already implemented. A failed exploratory probe is not a failed test. Change approach rather than repeating it. Preserve existing edits and do not mark the step complete without evidence.` });
+          } else if (recoveryTool) {
             mutationRecoveryAttempted = true;
             forceToolChoice = recoveryTool;
             silentBursts = 0;
@@ -5734,7 +5753,9 @@ export function registerChatRoute(app, {
             console.log('[chat] silent-burst guard tripped at ' + silentBursts + ' silent iterations — stopping loop');
             allMessages.push({ role: 'user', content: '[System: You have run ' + (silentBursts + 1) + ' tool-call rounds in a row without producing any visible response. Stop calling tools NOW. Give the user a brief honest prose summary of what you investigated, what you found, what (if anything) you fixed, and the next concrete step. If the gen-ui catalog is loaded, finish with one compact completion card reflecting the same verified status. Do not make more tool calls.]' });
             toolsLockedForFinalResponse = true;
-            finalResponseStopReason = 'Execution stopped after repeated silent tool rounds without a result.';
+            finalResponseStopReason = postEditRecoveryRevision === verificationRevision
+              ? 'Changes were applied, but the agent stalled after further inspection. The remaining work and verification are incomplete.'
+              : 'Execution stopped after repeated silent tool rounds without a result.';
           } else if (continueLoop && !silentBurstNudgeFired && silentBursts >= 4) {
             silentBurstNudgeFired = true;
             console.log('[chat] silent-burst guard — injecting status-update nudge at ' + silentBursts + ' silent iterations');

@@ -41,7 +41,9 @@ export function featureIntent(messages, stored) {
     || /^(?:please )?(?:implement|fix|refactor|patch)\s+\S/i.test(request)))) return null;
   return delegated ? 'delegated' : 'implement';
 }
-export const resumeAfterToolFailure = text => /^(?:continue|resume|keep going|proceed)[,; ]+\s*(?:ignore|skip|work around) (?:the )?(?:failed tool calls?|tool (?:errors?|failures?))[.! ]*$/i.test(text);
+export const resumeAfterToolFailure = text =>
+  /^(?:continue|resume|keep going|proceed)[,; ]+\s*(?:and )?(?:ignore|skip|work around) (?:the )?(?:failed tool calls?|tool (?:errors?|failures?))[.! ]*$/i.test(text)
+  || /^(?:ignore|skip|work around) (?:the )?(?:failed tool calls?|tool (?:errors?|failures?))[,; ]+\s*(?:and )?(?:continue|resume|keep going|proceed)[.! ]*$/i.test(text);
 const resumeTask = text => /^(?:continue|resume|keep going|proceed)[.! ]*$/i.test(text) || resumeAfterToolFailure(text);
 const CONTINUATION = /^(?:go ahead|do it|fix|resolve|yes|ok|okay)[.! ]*$/i;
 const continuesTask = text => resumeTask(text) || CONTINUATION.test(text);
@@ -188,6 +190,7 @@ export function asksAboutPriorTurns(messages) {
 
 export function isProjectChange(text) {
   if (explicitlyReadOnly(text)) return false;
+  if (/^(?:(?:please|can you|could you|would you)\s+)?(?:resume|continue|finish|complete)\s+(?:implementing\b|(?:[\w./-]+\s+){0,12}(?:implementation|migration|refactor(?:ing)?|integration)(?=\s*[,;.!?]|$))/i.test(text)) return true;
   const inspection = /^(?:(?:please|can you|could you|would you)\s+)?(?:check|inspect|investigate|review|verify|debug|test|compare)\b/i.test(text);
   if (inspection || READ_ONLY_FOLLOWUP.test(text) || roleQuestion(text)) {
     // "Check and fix" is a directive; "How do I add and remove roles?" is not.

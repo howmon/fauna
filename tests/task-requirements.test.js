@@ -3,6 +3,21 @@ import { buildTaskRequirements, isImplementationIntent } from '../server/lib/tas
 import { profileRequest } from '../server/lib/request-profiler.js';
 
 describe('task requirements', () => {
+  it('keeps a named implementation resume distinct from an intervening status question', () => {
+    const goal = 'Resume universal GenUI implementation';
+    const messages = ['implement', 'where are we?', goal, 'ignore the failed tool calls and proceed']
+      .map(content => ({ role: 'user', content }));
+    for (const history of [messages.slice(0, -1), messages]) {
+      expect(buildTaskRequirements(history)).toMatchObject({ intent: goal, readOnly: false, state: { goal, requirements: [goal] } });
+      expect(profileRequest({ messages: history, projectScoped: true })).toMatchObject({
+        taskKind: 'engineering', turnIntent: 'execute', mode: 'mutating',
+      });
+    }
+    for (const content of ['Continue the migration plan only', `${goal}, no edits`, 'How do I resume the implementation?']) {
+      expect(isImplementationIntent(content)).toBe(false);
+    }
+  });
+
   it('keeps the API change active after a failed inspection without converting questions into edits', () => {
     const goal = 'make it all API backed';
     const messages = ['are all services on this app backed by api?', goal, 'proceed, ignore the failed tool calls']
@@ -12,6 +27,10 @@ describe('task requirements', () => {
       expect(buildTaskRequirements(history)).toMatchObject({ intent: goal, readOnly: false, state: { goal } });
     }
     expect(buildTaskRequirements(messages.slice(-1), null, { requirements: [goal] }).state).toMatchObject({ continuation: true, goal });
+    const resume = [{ role: 'user', content: 'ignore the failed tool calls and proceed' }];
+    expect(buildTaskRequirements(resume, null, { requirements: ['implement'] })).toMatchObject({
+      intent: 'implement', state: { continuation: true, goal: 'implement' },
+    });
     for (const content of ['Make it API-first, plan only', "as super admin, why can't I edit organisation at http://localhost:43127/organisations",
       'for this manager role, if i set ability to edit organisation, does that mean they can only edit theirs']) {
       const history = [{ role: 'user', content }];

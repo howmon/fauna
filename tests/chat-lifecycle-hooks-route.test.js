@@ -3934,6 +3934,42 @@ describe('POST /api/chat lifecycle hooks', () => {
     }
   });
 
+  it.each([false, true])('bounds recovery after a partial edit, a failed probe and seven reads (stalls: %s)', async stalls => {
+    llm.supportsTools = true;
+    const step = { id: 1, title: 'Implement shared request forms', status: 'in-progress' };
+    const target = path.join(workspaceRoot, 'forms.cjs');
+    write(target, 'module.exports = 0;\n');
+    const patch = value => mockToolCallStream('fauna_apply_patch', {
+      patch: `*** Begin Patch\n*** Update File: ${target}\n@@\n-module.exports = ${value - 1};\n+module.exports = ${value};\n*** End Patch`,
+    }, `edit-${value}`);
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_plan', { items: [step] }, 'plan'))
+      .mockResolvedValueOnce(patch(1))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_shell_exec', {
+        command: `printf 'Attempt to read property "type" on null\\n' >&2; exit 255`,
+      }, 'probe'));
+    for (let i = 1; i <= (stalls ? 11 : 7); i++) {
+      llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_shell_exec', { command: `head -${i} forms.cjs` }, `read-${i}`));
+    }
+    if (stalls) llm.create.mockImplementation(() => mockStopStream('DONE: Everything works.'));
+    else llm.create.mockResolvedValueOnce(patch(2))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_shell_exec', { command: 'node --check forms.cjs' }, 'check'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_plan', { items: [{ ...step, status: 'completed' }] }, 'finish'))
+      .mockImplementation(() => mockStopStream('DONE: Implemented shared forms and checked syntax.'));
+    const events = parseSse((await app.invoke('POST', '/api/chat', { body: {
+      taskCwd: workspaceRoot, messages: [{ role: 'user', content: 'implement' }],
+    } })).chunks);
+    const messages = llm.create.mock.calls.at(-1)[0].messages;
+    expect(messages.filter(m => m.content?.includes('Partial edit: the active step'))).toHaveLength(1);
+    expect(messages.find(m => m.tool_call_id === 'probe').content).toContain('authenticated user context');
+    if (stalls) {
+      expect(events).toContainEqual(expect.objectContaining({ type: 'task_result', status: 'BLOCKED',
+        content: expect.stringContaining('remaining work and verification are incomplete') }));
+      return;
+    }
+    expect(fs.readFileSync(target, 'utf8')).toBe('module.exports = 2;\n');
+    expect(events).toContainEqual(expect.objectContaining({ type: 'task_result', status: 'DONE' }));
+  });
+
   it('ends a planless verification loop when only the wait changes after a passing journey', async () => {
     llm.supportsTools = true;
     vi.spyOn(shellRunner, 'runShell').mockResolvedValue({
@@ -4070,6 +4106,7 @@ describe('POST /api/chat lifecycle hooks', () => {
     ['Apply the code patch', false],
     ['Finish the implementation', false],
     ['Why is the value still one? Make it two.', true],
+    ['Resume universal GenUI implementation', true],
   ])('recovers a read-only implementation loop and executes a patch: %s', async (prompt, scoped) => {
     llm.supportsTools = true;
     const target = path.join(workspaceRoot, 'changed.js');
