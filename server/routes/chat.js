@@ -5260,7 +5260,8 @@ export function registerChatRoute(app, {
                 const journeyPassed = toolName === 'fauna_browser' && args.action === 'verify' && passedBrowserVerification(browserVerification);
                 const progressKey = validationCommand
                   ? JSON.stringify([verificationRevision, validationKey(args.command, args.cwd || verificationProjectRoot)])
-                  : journeyPassed ? JSON.stringify([verificationRevision, browserVerification.url, args.steps])
+                  : journeyPassed ? JSON.stringify([verificationRevision, browserVerification.url,
+                    args.steps?.filter(step => step.action !== 'wait')])
                   : changed ? callKey : toolName;
                 const observation = crypto.createHash('sha256').update(progressKey);
                 if (!changed) observation.update(originalToolContent);
@@ -5702,16 +5703,20 @@ export function registerChatRoute(app, {
               ? (!managementFailed && telegramManagement ? 'fauna_manage' : null)
               : ['fauna_apply_patch', 'fauna_write_file'].find(name => mcpTools?.some(tool => tool.function?.name === name))) : null;
           if (toolsLockedForFinalResponse) continue;
-          const verifiedPlan = codeMutationUsed && validationToolUsed && !failedValidations.size
+          const hasPlan = !!taskPlan?.items?.length;
+          const checksReady = codeMutationUsed && validationToolUsed && !failedValidations.size
             && !coverageRejection && !planRejection && !planFailures.size
             && (!browserVerificationRequired || passedBrowserVerification(browserVerification))
-            && taskPlan?.items?.length && taskPlan.items.every(item => ['completed', 'cancelled'].includes(item.status))
+            && (hasPlan ? taskPlan.items.every(item => ['completed', 'cancelled'].includes(item.status))
+              : passedBrowserVerification(browserVerification))
             && (!taskCoverage?.hasItems() || taskCoverage.report().complete);
-          const repeatedCompletion = verifiedPlan && readyRevision === verificationRevision && repeatedPass && !roundAdvanced;
-          if (verifiedPlan && readyRevision !== verificationRevision) {
-            allMessages.push({ role: 'system', content: 'The checklist is complete and current checks passed. Report the verified outcome now unless a requested result is still missing. Do not rerun identical tests, browser journeys or plan updates for evidence.' });
+          const readyKey = checksReady ? `${verificationRevision}:${hasPlan}` : null;
+          const repeatedCompletion = checksReady && readyRevision === readyKey && repeatedPass && !roundAdvanced;
+          if (checksReady && readyRevision !== readyKey) {
+            const summary = hasPlan ? 'The checklist is complete and current checks passed.' : 'Post-edit validation and browser checks passed.';
+            allMessages.push({ role: 'system', content: `${summary} Report the verified outcome now unless a requested result is still missing. Do not rerun identical tests, browser journeys or plan updates for evidence.` });
           }
-          readyRevision = verifiedPlan ? verificationRevision : null;
+          readyRevision = readyKey;
           if (recoveryTool) {
             mutationRecoveryAttempted = true;
             forceToolChoice = recoveryTool;

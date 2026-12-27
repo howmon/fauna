@@ -45,6 +45,20 @@ it.each(['switch', 'reload', 'spa', 'destroy', 'guest', 'project'])('discards a 
   expect(JSON.stringify(result)).not.toContain('STALE');
 });
 
+it('retries only a transient screenshot failure on the original tab', async () => {
+  const capturePage = vi.fn().mockRejectedValueOnce(new Error('GUEST_VIEW_MANAGER_CALL: UnknownVizError'))
+    .mockResolvedValueOnce({ toDataURL: () => 'data:image/png;base64,cG5n' })
+    .mockRejectedValueOnce(new Error('Permission denied'));
+  const view = { capturePage, getWebContentsId: () => 12 };
+  const context = vm.createContext({ setTimeout, _browserJourneys: new Map(), getActiveWebview: () => view, _waitForDomReady: async () => {} });
+  vm.runInContext(source.slice(source.indexOf('function _normalizeBrowserAction('), source.indexOf('function _mapBrowserActionToExtAction'))
+    + source.slice(source.indexOf('async function executeBrowserAction('), source.indexOf('var _browserJourneys')), context);
+  const capture = () => context.executeBrowserAction({ action: 'screenshot', target: 'internal' }, 'one');
+  expect(await capture()).toMatchObject({ ok: true, screenshot: 'cG5n' });
+  await expect(capture()).rejects.toThrow('Permission denied');
+  expect(capturePage).toHaveBeenCalledTimes(3);
+});
+
 it('reads network failures from the originating tab, never the visible conversation', async () => {
   const browserNetwork = vi.fn(async () => ({ ok: true, requests: [{ status: 404 }] }));
   const tabs = { one: { id: 'a', getWebContentsId: () => 12 }, two: { id: 'b', getWebContentsId: () => 23 } };

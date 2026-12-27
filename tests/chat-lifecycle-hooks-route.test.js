@@ -3927,9 +3927,33 @@ describe('POST /api/chat lifecycle hooks', () => {
   it('accepts quoted PHPUnit alternatives without accepting pipelines or printed commands', () => {
     const check = `DB_CONNECTION=sqlite DB_DATABASE=:memory: vendor/bin/phpunit --testdox --filter='first|second' tests/Feature/CalendarTest.php`;
     expect(endsWithPhpUnit(`git diff --check && php -l calendar.php && ${check}`)).toBe(true);
-    for (const command of [`echo ${check}`, `${check} | head`, `${check} || true`, `${check}; true`, `echo '&& ${check}'`]) {
+    expect(endsWithPhpUnit("php -l resources/views/user/staff.blade.php && vendor/bin/phpunit --filter 'Staff|PropertyApiTest'")).toBe(true);
+    for (const command of [`echo ${check}`, `${check} | head`, `${check} || true`, `${check}; true`, `echo '&& ${check}'`,
+      'vendor/bin/phpunit --filter Staff|PropertyApiTest', "phpunit --filter ''", "phpunit --filter 'Staff' || true"]) {
       expect(endsWithPhpUnit(command)).toBe(false);
     }
+  });
+
+  it('ends a planless verification loop when only the wait changes after a passing journey', async () => {
+    llm.supportsTools = true;
+    vi.spyOn(shellRunner, 'runShell').mockResolvedValue({
+      ok: true, exitCode: 0, stdout: 'OK (30 tests, 456 assertions)', stderr: '', cwd: workspaceRoot,
+    });
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_write_file', { path: 'staff.css', content: '.staff { display: grid; }' }, 'write'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_shell_exec', { command: "vendor/bin/phpunit --filter 'Staff|PropertyApiTest'" }, 'tests'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_browser', browserArgs, 'first'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_browser', { ...browserArgs,
+        steps: [{ action: 'wait', selector: '#submit' }, ...browserArgs.steps] }, 'repeat'))
+      .mockImplementation(() => mockStopStream('DONE: Updated the staff layout and verified it.'));
+    const events = parseSse((await app.invoke('POST', '/api/chat', { body: { taskCwd: workspaceRoot,
+      messages: [{ role: 'user', content: 'Update the staff layout in staff.css.' }],
+    }, onEvent(event) {
+      if (event.type === 'client_tool_pending') void app.invoke('POST', '/api/client-tool-result', {
+        body: { callId: event.callId, result: browserEvidence },
+      });
+    } })).chunks);
+    expect(llm.create.mock.calls[4][0].tools).toBeUndefined();
+    expect(events).toContainEqual(expect.objectContaining({ type: 'task_result', status: 'DONE' }));
   });
 
   it('delivers the verified answer after repeated checks of a completed plan', async () => {

@@ -1817,11 +1817,20 @@ async function executeBrowserAction(action, convId) {
   } else if (action.action === 'screenshot') {
     // Capture the current webview as a PNG and return base64 — same as clicking the camera button
     if (!wv) throw new Error('Browser pane not open — send a navigate action first');
-    var nativeImg = await wv.capturePage();
-    var pngDataUrl = nativeImg.toDataURL();
-    if (!pngDataUrl || !pngDataUrl.includes(',')) throw new Error('capturePage returned empty image');
-    var b64 = pngDataUrl.split(',')[1];
-    return { ok: true, screenshot: b64, mime: 'image/png', url: wv.getURL ? wv.getURL() : '' };
+    return _readOwnedBrowserTarget(wv, convId, async (guestId, current) => {
+      let image;
+      try {
+        image = await wv.capturePage();
+      } catch (error) {
+        if (!/\bUnknownVizError\b/.test(error.message)) throw error;
+        await new Promise(resolve => setTimeout(resolve, 150));
+        if (!current() || guestId !== wv.getWebContentsId?.()) throw error;
+        image = await wv.capturePage();
+      }
+      const screenshot = image.toDataURL().split(',')[1];
+      if (!screenshot) throw new Error('capturePage returned empty image');
+      return { ok: true, screenshot, mime: 'image/png', url: wv.getURL ? wv.getURL() : '' };
+    });
 
   } else if (action.action === 'crawl') {
     if (!wv) {

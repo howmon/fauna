@@ -3463,7 +3463,7 @@ export const SELF_TOOL_DEFS = [
         'Run a technical design quality check on a file or inline source. ' +
         'Combines deterministic detector rules (a11y, spacing, color, AI slop patterns) with optional source and rendered-screenshot critique passes. ' +
         'Returns a structured findings list with rule id, severity, message, and snippet. ' +
-        'For high-fidelity HTML, set visual=true before delivery so hierarchy, clipping, density, and composition are judged from pixels rather than inferred from source. ' +
+        'Use visual=true only for standalone HTML. For application templates use source checks here and fauna_browser verify on the running page, not a file URL. ' +
         'A rendered failure returns ok=false and is blocking: revise the artifact and rerun the audit before claiming validation.',
       parameters: {
         type: 'object',
@@ -6013,6 +6013,10 @@ ${cardsHtml}
             }
           }
           if (!source) return JSON.stringify({ ok: false, error: 'path or source required' });
+          if (args.visual && [absolutePath, filename].some(name => /\.(?:php|erb|twig|ejs|jsx|tsx|svelte|vue|cshtml|jsp)$/i.test(name))) {
+            return JSON.stringify({ ok: false, code: 'LIVE_RENDER_REQUIRED', visualVerdict: 'not-run',
+              error: 'Application templates cannot be rendered as standalone HTML. Keep the running page open. Use fauna_browser verify on its live URL for layout and interaction checks, and screenshot for visual inspection. Use visual=false for source checks only.' });
+          }
           const { findings, summary } = detectDesignIssues(source, { filename });
           const formatted = formatFindings(findings, filename);
           let llmCritique = null;

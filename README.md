@@ -124,7 +124,7 @@ Diagnostic shell output discarded to `/dev/null` or forwarded between file descr
 
 Plan status questions use recorded progress without starting QA. Failed plan checks include the original working directory and a bounded, redacted command so recovery does not depend on retrieving an expired call ID. When a completed plan keeps repeating checks, Fauna requests a final answer without tools and applies the normal completion checks to that answer.
 
-Fauna checks the managed PATH for `rg` before project searches and recommends native text or file search if it is absent. After a verified plan completes, a repeated successful check on the same revision prompts a final answer. A new edit invalidates that evidence.
+Fauna checks the managed PATH for `rg` before project searches and recommends native text or file search if it is absent. After a verified plan completes, a repeated successful check on the same revision prompts a final answer. Without a checklist, this also applies once post-edit validation and browser verification pass. Filtered PHPUnit runs need passing test output, not a test filename. A new edit invalidates that evidence. Use rendered file audits for standalone HTML and verify application templates on the running page instead.
 
 When a shell read reports a missing path, Fauna retains output from the other reads and directs the agent to project file search, even if the final command masked the failure. Continuing after a failed tool call restores the active request; it does not waive failed tests or verification requirements.
 

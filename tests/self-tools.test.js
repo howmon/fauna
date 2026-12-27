@@ -344,6 +344,15 @@ describe('self-tools', () => {
       expect(result.ok).toBe(true);
     });
 
+    it('redirects template audits to the running app without navigating away', async () => {
+      const callClientTool = vi.fn();
+      const result = JSON.parse(await executeSelfTool('fauna_design_audit', {
+        source: '<main>{{ $staff }}</main>', filename: 'index.blade.php', visual: true,
+      }, { ...mockContext, supportsVision: true, callClientTool, callLLM: vi.fn() }));
+      expect(result).toMatchObject({ ok: false, code: 'LIVE_RENDER_REQUIRED', visualVerdict: 'not-run' });
+      expect(callClientTool).not.toHaveBeenCalled();
+    });
+
     it('fauna_design_audit can critique rendered pixels with a vision model', async () => {
       const callClientTool = vi.fn(async (_name, args) => {
         if (args.action === 'navigate') return { ok: true };
