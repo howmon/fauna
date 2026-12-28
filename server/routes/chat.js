@@ -90,7 +90,7 @@ import { withTimeout } from '../lib/async-utils.js';
 import { loadAgentManifest } from '../lib/agent-manifest.js';
 import { buildCatalog, routeSkill } from '../../lib/skill-catalog.js';
 import { scrubSecrets } from '../lib/redactor.js';
-import { profileRequest } from '../lib/request-profiler.js';
+import { latestUserText, profileRequest } from '../lib/request-profiler.js';
 import { pathWithinRoot, resolveTaskScope, TaskScopeError } from '../lib/task-scope.js';
 import { ToolCatalog } from '../lib/tool-catalog.js';
 import { searchToolCatalog } from '../lib/tool-search.js';
@@ -108,7 +108,7 @@ import { buildDesignTaskContext } from '../../design-prompts.js';
 import { formatImageAssetContext, persistConversationImageAssets } from '../lib/attachment-assets.js';
 import { projectCapabilities } from '../lib/capability-projection.js';
 import { correctedPreflight, deploymentObservation, detectAutoVerifyCommand, documentCheckFiles, endsWithPhpUnit, failedPhpUnitInvocation, resolveBrowserExtensionRoot, resolveVerificationRoot, validationCommandKeys } from '../../lib/verification-command.js';
-import { ACTION_APPROVALS, asksAboutPriorTurns, browserFollowUp, buildTaskRequirements, explicitlyReadOnly, isImplementationIntent, isLocalDisplayDefect, orchestrationApproval, reportedPageIssue, resumeAfterToolFailure, submissionFailure, TASK_FIDELITY_RULES } from '../lib/task-requirements.js';
+import { ACTION_APPROVALS, asksAboutPriorTurns, browserFollowUp, buildTaskRequirements, explicitlyReadOnly, isImplementationIntent, isLocalDisplayDefect, isStatusQuestion, orchestrationApproval, reportedPageIssue, requestText, resumeAfterToolFailure, submissionFailure, TASK_FIDELITY_RULES } from '../lib/task-requirements.js';
 import { createDefectEvidence } from '../lib/defect-evidence.js';
 import { executableOnPath, freshGradleReport, isFocusedTestCommand, phpTestPreflight, testIdentity, scenarioHints } from '../lib/scenario-tests.js';
 import { getWorkspaceIndexAsync } from '../../lib/workspace-index.js';
@@ -140,10 +140,7 @@ export function isStatusOnlyTurn(messages = []) {
   const latest = [...messages].reverse().find(message => message?.role === 'user');
   if (!latest) return false;
   if (latest.turnIntent === 'status') return true;
-  const visible = String(latest._displayText || latest.content || '')
-    .replace(/\n\n\[Current date and time:[\s\S]*?\]\s*$/u, '')
-    .trim();
-  return /^(?:where are we(?: (?:in|on|with) (?:the |our )?(?:implementation )?plan)?|what(?:['’]?s| is) pending|what(?:'s| is) the (?:status|progress)|status(?: update)?|progress(?: update)?|what remains|what(?:'s| is) left|how far (?:are we|did you get)|give me (?:a )?(?:status|progress) update|update me)[?!.\s]*$/i.test(visible);
+  return isStatusQuestion(requestText(String(latest._displayText || latestUserText([latest]))));
 }
 
 function pendingPageStatus(runs, messages) {
@@ -3605,7 +3602,7 @@ export function registerChatRoute(app, {
       const updateBrowserRequirement = () => {
         const previousRoot = extensionRoot;
         extensionRoot = resolveBrowserExtensionRoot(verificationProjectRoot, [...changedVerificationFiles]);
-        browserVerificationRequired = browserVerificationForced || (uiChangeDetected && !extensionRoot);
+        browserVerificationRequired = !statusOnlyTurn && (browserVerificationForced || (uiChangeDetected && !extensionRoot));
         if ((browserVerificationRequired || inspectNetwork) && !extensionRoot && browserEnabled && !projectBrowserDenied
           && !noTools && !isCLI && !isOrchestratorTurn && !isProjectSearch
           && registeredToolNames.has('fauna_browser') && !mcpTools?.some(tool => tool.function?.name === 'fauna_browser')) {

@@ -11,7 +11,9 @@ function classifyTurnIntent(text) {
   if (/^(?:continue|resume|keep going|proceed)[,; ]+\s*(?:and )?(?:ignore|skip|work around) (?:the )?(?:failed tool calls?|tool (?:errors?|failures?))[.! ]*$/i.test(value)) return 'continue';
   if (/^(?:ignore|skip|work around) (?:the )?(?:failed tool calls?|tool (?:errors?|failures?))[,; ]+\s*(?:and )?(?:continue|resume|keep going|proceed)[.! ]*$/i.test(value)) return 'continue';
   if (/^(?:please |can you |could you |would you )?make\b.+\bapi[- ](?:backed|first|driven)\b/i.test(value) && !/\b(?:no edits|plan only|do not edit)\b/i.test(value)) return 'execute';
-  if (/^(?:where are we (?:in|on|with) (?:the |our )?(?:implementation )?plan|what(?:['’]?s| is) pending)[.!?\s]*$/i.test(value)) return 'status';
+  var topic = value.match(/^(?:where are we (?:in|on|with)|what(?:['’]?s| is) the (?:status|progress) (?:of|on|with)|(?:status|progress) update on|update me on) ([\w/-]+(?: +[\w/-]+)*)[?!.]*$/i)?.[1];
+  if (topic && !/\b(?:then|please|continue|resume|proceed|also|now|and (?:fix|implement|run|test|verify|finish|build|deploy|update|check|make|add|remove|do))\b/i.test(topic)) return 'status';
+  if (/^what(?:['’]?s| is) pending[.!?\s]*$/i.test(value)) return 'status';
   if (/^(?:where are we|what(?:'s| is) the (?:status|progress)|status(?: update)?|progress(?: update)?|what remains|what(?:'s| is) left|how far (?:are we|did you get)|give me (?:a )?(?:status|progress) update|update me)(?:\?|\.|!|\s)*$/i.test(value)) return 'status';
   if (/\b(?:implement|fix|repair|update|change|modify|edit|write|create|add|remove|replace|upgrade|delete|refactor|migrate|install|build|run|test|verify|deploy|publish|generate|produce|execute|apply|investigate|debug)\b/i.test(value)) return 'execute';
   return 'answer';

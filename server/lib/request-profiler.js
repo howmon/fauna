@@ -1,8 +1,7 @@
-import { buildTaskRequirements, contextualDisplayDefect, contextualDisplayInvestigation, contextualHttpReport, explicitlyReadOnly, featureIntent, inspectionOnly, isImplementationIntent, isProjectChange, orchestrationApproval, projectUiTask, requestText, resumeAfterToolFailure, submissionFailure } from './task-requirements.js';
+import { buildTaskRequirements, contextualDisplayDefect, contextualDisplayInvestigation, contextualHttpReport, explicitlyReadOnly, featureIntent, inspectionOnly, isImplementationIntent, isProjectChange, isStatusQuestion, orchestrationApproval, projectUiTask, requestText, resumeAfterToolFailure, submissionFailure } from './task-requirements.js';
 
 import { appBuildRequest } from './app-build.js';
 
-const STATUS_RE = /^(?:status|progress|where (?:are we|did we get to)|what(?:'s| is) (?:running|left|the status))\??$/i;
 const CANCEL_RE = /^(?:cancel|stop|abort|never mind|nevermind)(?:\s+(?:it|that|the task))?[.!]?$/i;
 const CONTINUE_RE = /^(?:continue|resume|keep going|go on|proceed|finish it|do the rest)[.!]?$/i;
 const DATA_MUTATION_RE = /^(?:please\s+)?(?:(?:resume|continue)\s+(?:seeding|populating|inserting)\b|(?:seed|populate|insert)\s+\S)/i;
@@ -36,7 +35,7 @@ export function latestUserText(messages) {
 
 function classifyTurnIntent(text, previousTask) {
   if (CANCEL_RE.test(text)) return 'cancel';
-  if (STATUS_RE.test(text)) return 'status';
+  if (/^(?:where did we get to|what(?:'s| is) running)\??$/i.test(text)) return 'status';
   if (CONTINUE_RE.test(text)) return previousTask ? 'continue' : 'answer';
   return DATA_MUTATION_RE.test(text) || MUTATION_RE.test(text) ? 'execute' : 'answer';
 }
@@ -67,7 +66,8 @@ export function profileRequest({ messages = [], previousTask = null, noTools = f
   const experiment = !noTools && !investigation && !displayDefect && !httpReport &&
     /\b(?:experiments?|benchmark(?:s|ing)?)\b/i.test(text);
   const runExperiment = experiment && /^(?:please\s+)?(?:run|perform|conduct|benchmark)\b/i.test(text);
-  const turnIntent = explicitlyReadOnly(text) || (inspectionOnly(text) && !investigation && !runExperiment) ? 'answer' : feature ? (feature === 'plan' ? 'answer' : 'execute')
+  const turnIntent = isStatusQuestion(latest) ? 'status'
+    : explicitlyReadOnly(text) || (inspectionOnly(text) && !investigation && !runExperiment) ? 'answer' : feature ? (feature === 'plan' ? 'answer' : 'execute')
     : investigation ? (investigation.prepareForm ? 'execute' : 'answer') : displayDefect || runExperiment || projectChange ? 'execute' : httpReport ? 'answer' : classifyTurnIntent(text, previousTask);
   const localOnly = /\b(?:offline|local only|no (?:web|internet|external|research)|without (?:the )?(?:web|internet|external)|do not search|don't search)\b/i.test(text);
   const literature = !noTools && !displayDefect && !httpReport && !investigation && LITERATURE_RE.test(text) && !localOnly;

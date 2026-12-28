@@ -3,6 +3,19 @@ import { buildTaskRequirements, isImplementationIntent } from '../server/lib/tas
 import { profileRequest } from '../server/lib/request-profiler.js';
 
 describe('task requirements', () => {
+  it('keeps repeated progress questions out of the task resumed from history', () => {
+    const goal = 'Replace LaravelCollective with native Blade forms and continue the Laravel 13 upgrade.';
+    const question = 'where are we in the security fixes';
+    const user = content => ({ role: 'user', content });
+    const stored = { archivedMessages: [user(goal), user(question)] };
+    const messages = [user(question)];
+    expect(buildTaskRequirements(messages, stored)).toMatchObject({ readOnly: true, state: { requirements: [goal] } });
+    expect(profileRequest({ messages, stored, projectScoped: true })).toMatchObject({ turnIntent: 'status', toolsAllowed: false });
+    expect(buildTaskRequirements([...messages, user('continue')], stored)).toMatchObject({
+      intent: goal, readOnly: false, state: { continuation: true, requirements: [goal] },
+    });
+  });
+
   it('keeps a named implementation resume distinct from an intervening status question', () => {
     const goal = 'Resume universal GenUI implementation';
     const messages = ['implement', 'where are we?', goal, 'ignore the failed tool calls and proceed']

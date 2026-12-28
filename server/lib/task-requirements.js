@@ -224,6 +224,12 @@ export function requestText(text) {
     .replace(/\n\n\[Remaining todos from the active plan:\n[\s\S]*?\nContinue working through these unless the user asks for something different\.\]\s*$/, '').trim();
 }
 
+export function isStatusQuestion(value) {
+  if (/^(?:where are we|what(?:['’]?s| is) pending|what(?:'s| is) the (?:status|progress)|status(?: update)?|progress(?: update)?|what remains|what(?:'s| is) left|how far (?:are we|did you get)|give me (?:a )?(?:status|progress) update|update me)[?!.\s]*$/i.test(value)) return true;
+  const topic = value.match(/^(?:where are we (?:in|on|with)|what(?:['’]?s| is) the (?:status|progress) (?:of|on|with)|(?:status|progress) update on|update me on) ([\w/-]+(?: +[\w/-]+)*)[?!.]*$/i)?.[1];
+  return !!topic && !/\b(?:then|please|continue|resume|proceed|also|now|and (?:fix|implement|run|test|verify|finish|build|deploy|update|check|make|add|remove|do))\b/i.test(topic);
+}
+
 export const ACTION_APPROVALS = Object.freeze({
   more: '[Fauna orchestration approval: more] Continue the unfinished task with another bounded action tranche.',
   session: '[Fauna orchestration approval: session] Continue the unfinished task without an action limit for this session.',
@@ -279,7 +285,7 @@ export function buildTaskRequirements(messages = [], stored = null, pendingTask 
   for (const history of histories) {
     for (const message of history) {
       const raw = textOf(message);
-      if (!raw || continuesTask(raw) || approvalKind(raw)) continue;
+      if (!raw || continuesTask(raw) || approvalKind(raw) || message.turnIntent === 'status' || isStatusQuestion(raw)) continue;
       const text = raw.length <= MAX_REQUEST_CHARS ? raw
         : raw.slice(0, 480) + '\n[request middle omitted]\n' + raw.slice(-480);
       requests.delete(text);
@@ -337,7 +343,7 @@ export function buildTaskRequirements(messages = [], stored = null, pendingTask 
   return {
     intent,
     investigation,
-    readOnly: feature === 'plan' || !!investigation || historyOnly || explicitlyReadOnly(currentReport) || (continuation && explicitlyReadOnly(intent))
+    readOnly: isStatusQuestion(latest) || feature === 'plan' || !!investigation || historyOnly || explicitlyReadOnly(currentReport) || (continuation && explicitlyReadOnly(intent))
       || inspectionOnly(intent),
     state: {
       schemaVersion: 1,

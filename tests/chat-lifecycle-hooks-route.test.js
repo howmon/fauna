@@ -1071,17 +1071,23 @@ describe('POST /api/chat lifecycle hooks', () => {
     ]);
   });
 
-  it('grounds status answers in host state and disables execution tools', async () => {
+  it.each(['where are we in the implementation plan', 'where are we in the security fixes'])('grounds status answers in host state and disables execution tools: %s', async content => {
     llm.supportsTools = true;
     mockTextStream('No command is running. Browser verification remains pending and has not started.');
 
-    await app.invoke('POST', '/api/chat', { body: {
+    const response = await app.invoke('POST', '/api/chat', { body: {
       conversationId: 'status-truth-conversation',
       projectId: 'status-truth-project',
+      requireBrowserVerification: true,
       autonomousMode: true, qa: { command: 'npm test' },
-      messages: [{ role: 'user', content: 'where are we in the implementation plan' }],
+      messages: [{ role: 'user', content: 'fix all issues' }, { role: 'assistant', content: 'Execution stopped.' },
+        { role: 'user', content }],
     } });
 
+    const events = parseSse(response.chunks);
+    expect(events.filter(event => event.type === 'content').map(event => event.content).join(''))
+      .toContain('Browser verification remains pending');
+    expect(events.some(event => event.type === 'error' || event.status === 'BLOCKED')).toBe(false);
     const request = llm.create.mock.calls[0][0];
     expect(request.tools).toBeUndefined();
     expect(request.tool_choice).toBeUndefined();

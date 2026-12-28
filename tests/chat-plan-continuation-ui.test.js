@@ -43,6 +43,8 @@ describe('chat plan continuation UI contract', () => {
     vm.runInNewContext(source.slice(0, end), context);
     expect(context.classifyTurnIntent('where are we?')).toBe('status');
     expect(context.classifyTurnIntent('where are we in the implementation plan')).toBe('status');
+    expect(context.classifyTurnIntent('where are we in the security fixes')).toBe('status');
+    expect(context.classifyTurnIntent('where are we with the upgrade and run tests')).toBe('execute');
     expect(context.classifyTurnIntent('whats pending?')).toBe('status');
     expect(context.classifyTurnIntent('where are we in the plan? run the tests')).toBe('execute');
     expect(context.classifyTurnIntent('what is left?')).toBe('status');
