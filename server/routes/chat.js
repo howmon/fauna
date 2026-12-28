@@ -3365,6 +3365,7 @@ export function registerChatRoute(app, {
       const failureStreaks = new Map();
       let browserRepair = null;
       let snapshotRecoveryUsed = false;
+      let browserInteractionObserved = false;
       let observedHttpFailure = !!failedMethod;
       let logAttempted = !!resumedWork?.logAttempted;
       let noOutputStreamRetries = 0;
@@ -3697,6 +3698,8 @@ export function registerChatRoute(app, {
           if (durableRunId) runStore.update(durableRunId, { appBuild: null });
         }
         browserRepair = null;
+        snapshotRecoveryUsed = false;
+        browserInteractionObserved = false;
         defect.edit(files);
         for (const key of toolCallsSeen.keys()) {
           if (FILE_OBSERVATION_TOOLS.has(key.split('|')[0])) toolCallsSeen.delete(key);
@@ -5145,7 +5148,7 @@ export function registerChatRoute(app, {
                   if (submissionAttempted && !toolFailed && !postHooks.blocked && observed?.ok === true &&
                     ((['snapshot', 'extract'].includes(args.action) && (observed.matched > 0 || observed.text?.trim()))
                       || (args.action === 'verify' && recordVerified))) outcomeRead = true;
-                  if (['navigate', 'switch_tab', 'close_tab', 'open_tab'].includes(args.action)) {
+                  if (['navigate', 'reload', 'switch_tab', 'close_tab', 'open_tab'].includes(args.action)) {
                     navigationNeedsSnapshot = args.action === 'navigate' && !toolFailed && observed?.ok === true;
                     domObserved = false;
                     inconclusiveBrowserRead = false;
@@ -5158,8 +5161,8 @@ export function registerChatRoute(app, {
                     const next = hasSnapshot ? 'Use the attached snapshot' : 'Take a fresh snapshot';
                     toolContent += `\n[Host] ${detail.summary} ${next}. Do not repeat side effects or change expectations merely to pass.`;
                     const repeatedFailure = browserRepair?.summary === detail.summary;
-                    const lateVerification = args.action === 'verify' && silentBursts >= 4;
-                    if ((repeatedFailure || lateVerification) && !snapshotRecoveryUsed && !forceToolChoice
+                    const needsInspection = args.action === 'verify' && (silentBursts >= 4 || detail.code === 'journey_failed' || detail.code === 'console_errors');
+                    if ((repeatedFailure || needsInspection) && !snapshotRecoveryUsed && !forceToolChoice
                       && !pendingBrowserDiagnostic && !requiresUserActionThisTurn && !isOrchestratorTurn
                       && !_hasSharedBrowserTabContext && catalogPolicyAllows('fauna_browser')) {
                       snapshotRecoveryUsed = true;
@@ -5168,10 +5171,12 @@ export function registerChatRoute(app, {
                         pendingBrowserDiagnostic = 'dom';
                         forceToolChoice = 'fauna_browser';
                       }
-                      toolContent += '\n[Host] Inspect current controls and their positions together, then trace the affected source instead of repeating the journey. Do not replay a submission.';
+                      toolContent += '\n[Host] Inspect the current controls and relevant errors, then trace the affected source instead of repeating the journey. Do not replay a submission.';
                     }
                     if (observed.ok === false) browserRepair = { ...detail, hasSnapshot };
-                  } else if (!toolFailed && ['snapshot', 'extract', 'navigate', 'verify', 'eval', 'evaluate', 'switch_tab', 'close_tab', 'open_tab'].includes(args.action)) {
+                  } else if (!toolFailed && (['navigate', 'switch_tab', 'close_tab', 'open_tab'].includes(args.action)
+                    || (args.action === 'verify' && passedBrowserVerification(browserVerification))
+                    || (!browserVerification && ['snapshot', 'extract', 'eval', 'evaluate'].includes(args.action)))) {
                     browserRepair = null;
                   }
                   if (args.action === 'network') networkAttempted = true;
@@ -5192,6 +5197,12 @@ export function registerChatRoute(app, {
                   }
                   if (['snapshot', 'extract', 'verify', 'inspect'].includes(args.action)) navigationNeedsSnapshot = false;
                   if (args.action === 'verify' && passedBrowserVerification(browserVerification)) inconclusiveBrowserRead = false;
+                  // Reaching a control is progress once per revision, not proof that the journey passed.
+                  if (!browserInteractionObserved && domObserved && !toolFailed && !postHooks.blocked && observed?.ok === true
+                    && ['click', 'type', 'fill', 'select', 'press'].includes(args.action)) {
+                    browserInteractionObserved = true;
+                    roundAdvanced = true;
+                  }
                   if (!toolFailed && !postHooks.blocked && args.action === 'snapshot' && observed?.matched > 0) {
                     if (observed.ok === true) toolGuard.resetBrowserRate();
                     domObserved = true;
@@ -5840,7 +5851,7 @@ export function registerChatRoute(app, {
             finalResponseStopReason = 'The checks passed, but the agent did not return a final answer.';
           } else if (continueLoop && silentBursts >= 7) {
             console.log('[chat] silent-burst guard tripped at ' + silentBursts + ' silent iterations — stopping loop');
-            allMessages.push({ role: 'user', content: '[System: You have run ' + (silentBursts + 1) + ' tool-call rounds in a row without producing any visible response. Stop calling tools NOW. Give the user a brief honest prose summary of what you investigated, what you found, what (if anything) you fixed, and the next concrete step. If the gen-ui catalog is loaded, finish with one compact completion card reflecting the same verified status. Do not make more tool calls.]' });
+            allMessages.push({ role: 'user', content: '[System: You have run ' + silentBursts + ' tool-call rounds in a row without producing any visible response. Stop calling tools NOW. Give the user a brief honest prose summary of what you investigated, what you found, what (if anything) you fixed, and the next concrete step. If the gen-ui catalog is loaded, finish with one compact completion card reflecting the same verified status. Do not make more tool calls.]' });
             toolsLockedForFinalResponse = true;
             finalResponseStopReason = browserRepair ? `Browser verification remains incomplete. ${browserRepair.summary}`
               : postEditRecoveryRevision === verificationRevision

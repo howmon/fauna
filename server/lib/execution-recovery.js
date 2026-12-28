@@ -19,6 +19,13 @@ export function browserFailureDetail(action, result) {
     }
   }
   if (action !== 'verify' || result.ok !== false) return null;
+  if (result.code === 'journey_failed' || result.code === 'console_errors') {
+    if (/\b(?:cancelled|canceled|target changed|permission denied|sign.in required|authentication required)\b/i.test(result.error || '')) return null;
+    const errors = Array.isArray(result.consoleErrors) ? result.consoleErrors.length : 0;
+    const failure = result.code === 'console_errors' ? 'Browser verification reported console errors.'
+      : 'Browser journey failed' + (result.checks?.length === 0 ? ' before any assertion was recorded.' : '.');
+    return { code: result.code, summary: failure + (errors ? ` Inspect the ${errors} recorded console error(s) and the failing step.` : ' Inspect the failing step and current page state.') };
+  }
   if (result.code === 'target_unavailable') {
     return { code: result.code, summary: 'Interaction target unavailable. Check the current selector, visibility and enabled state.' };
   }

@@ -3,6 +3,18 @@ import { buildTaskRequirements, isImplementationIntent } from '../server/lib/tas
 import { profileRequest } from '../server/lib/request-profiler.js';
 
 describe('task requirements', () => {
+  it('resumes the matching phase goal without adopting unrelated implementation work', () => {
+    const goal = 'Implement all eight remediation phases';
+    const resume = 'Resume remediation phase execution';
+    const messages = [goal, resume].map(content => ({ role: 'user', content }));
+    expect(profileRequest({ messages, projectScoped: true })).toMatchObject({ turnIntent: 'execute', taskKind: 'engineering' });
+    const pending = buildTaskRequirements(messages.slice(0, 1)).state;
+    for (const task of [buildTaskRequirements(messages), buildTaskRequirements(messages.slice(1), null, pending)]) {
+      expect(task).toMatchObject({ intent: goal, state: { continuation: true, requirements: [goal] } });
+    }
+    expect(buildTaskRequirements([{ role: 'user', content: 'Implement all migration phases' }, messages[1]]).intent).toBe(resume);
+  });
+
   it('keeps repeated progress questions out of the task resumed from history', () => {
     const goal = 'Replace LaravelCollective with native Blade forms and continue the Laravel 13 upgrade.';
     const question = 'where are we in the security fixes';

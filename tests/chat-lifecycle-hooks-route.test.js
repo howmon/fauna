@@ -2957,14 +2957,14 @@ describe('POST /api/chat lifecycle hooks', () => {
       { action: 'assert', selector: '#outcome', property: 'text', expected: 'After' }],
   };
 
-  it('recovers an unavailable browser target on the seventh silent round before locking tools', async () => {
+  it.each(['target_unavailable', 'journey_failed', 'console_errors'])('recovers %s on the seventh silent round before locking tools', async code => {
     llm.supportsTools = true;
     const results = [];
     for (let i = 0; i < 6; i++) {
       llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_browser', { action: 'snapshot', selector: `#form-${i}` }, `inspect-${i}`));
       results.push({ ok: true, matched: 1, elements: [{ selector: `#form-${i}` }] });
     }
-    results.push({ ...browserEvidence, ok: false, checks: [], code: 'target_unavailable' },
+    results.push({ ...browserEvidence, ok: false, checks: [], code, consoleErrors: code === 'target_unavailable' ? [] : ['Script error'] },
       { ok: true, matched: 1, elements: [{ selector: '#submit' }] }, browserEvidence);
     llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_browser', { ...browserArgs,
       steps: [{ action: 'click', selector: '#old' }, browserArgs.steps[1]] }, 'missing'))
@@ -2981,6 +2981,52 @@ describe('POST /api/chat lifecycle hooks', () => {
     })).chunks);
     expect(llm.create.mock.calls[7][0].tool_choice?.function.name).toBe('fauna_browser');
     expect(events.find(e => e.type === 'task_result')).toMatchObject({ status: 'DONE', verification: { browser: { ok: true } } });
+  });
+
+  it('renews browser recovery after a patch but not after more browser reads', async () => {
+    llm.supportsTools = true;
+    const target = path.join(workspaceRoot, 'custom.js');
+    write(target, 'const dialog = false;\n');
+    const failed = { ...browserEvidence, ok: false, checks: [], code: 'journey_failed', consoleErrors: ['Dialog failed'] };
+    const snapshot = { ok: true, matched: 1, elements: [{ selector: '#dialog' }] };
+    const results = [];
+    const browser = (args, result) => {
+      results.push(result);
+      llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_browser', args, `browser-${results.length}`));
+    };
+    browser(browserArgs, failed);
+    browser({ action: 'snapshot' }, snapshot);
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_apply_patch', {
+      patch: `*** Begin Patch\n*** Update File: ${target}\n@@\n-const dialog = false;\n+const dialog = true;\n*** End Patch`,
+    }, 'repair-dialog'));
+    browser({ action: 'reload' }, { ok: true });
+    browser({ action: 'snapshot', selector: '#dialog' }, snapshot);
+    browser({ action: 'click', selector: '#dialog' }, { ok: true });
+    browser({ action: 'evaluate', js: 'document.title' }, { ok: true, kind: 'evaluation', result: 'Dialogs' });
+    browser({ action: 'evaluate', js: 'document.readyState' }, { ok: true, kind: 'evaluation', result: 'complete' });
+    browser({ action: 'console-logs' }, { ok: true });
+    browser({ action: 'snapshot', selector: '#dialog-title' }, snapshot);
+    browser({ ...browserArgs, steps: [{ action: 'click', selector: '#dialog' }, browserArgs.steps[1]] }, failed);
+    browser({ action: 'snapshot' }, snapshot);
+    for (let i = 0; i < 6; i++) browser({ action: 'snapshot', selector: `#more-${i}` }, snapshot);
+    llm.create.mockImplementation(() => mockStopStream('Still investigating.'));
+    let now = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
+    const response = await app.invoke('POST', '/api/chat', {
+      body: { taskCwd: workspaceRoot, messages: [{ role: 'user', content: 'Fix the dialog and verify in the browser.' }] },
+      onEvent(event) {
+        if (event.type !== 'client_tool_pending') return;
+        now += 2500;
+        void app.invoke('POST', '/api/client-tool-result', {
+          body: { callId: event.callId, result: results.shift() },
+        });
+      },
+    }).finally(() => clock.mockRestore());
+    const events = parseSse(response.chunks);
+    expect(fs.readFileSync(target, 'utf8')).toContain('dialog = true');
+    expect(llm.create.mock.calls[11][0].tool_choice?.function.name).toBe('fauna_browser');
+    expect(results).toHaveLength(0);
+    expect(events.find(e => e.type === 'task_result')).toMatchObject({ status: 'BLOCKED', content: expect.stringContaining('Browser journey failed') });
   });
 
   it('switches repeated layout failures to inspection and still requires a passing journey', async () => {

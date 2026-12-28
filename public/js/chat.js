@@ -6,6 +6,7 @@ function classifyTurnIntent(text) {
   if (/^(?:stop|cancel|pause|abort|never mind|nevermind)[.!?\s]*$/i.test(value)) return 'cancel';
   if (/^\[fauna orchestration approval: (?:more|session)\] continue the unfinished task\b/.test(value)) return 'continue';
   if (/^(?:continue|resume|proceed|keep going|go on|finish it|carry on)[.!?\s]*$/i.test(value)) return 'continue';
+  if (/^(?:please )?(?:resume|continue) (?:the )?(?:[\w/-]+ ){0,8}phases? execution[.! ]*$/i.test(value)) return 'execute';
   if (/^(?:(?:please|can you|could you|would you)\s+)?(?:resume|continue|finish|complete)\s+(?:implementing\b|(?:[\w./-]+\s+){0,12}(?:implementation|migration|refactor(?:ing)?|integration)(?=\s*[,;.!?]|$))/i.test(value)
     && !/\b(?:no edits|plan only|do not edit)\b/i.test(value)) return 'execute';
   if (/^(?:continue|resume|keep going|proceed)[,; ]+\s*(?:and )?(?:ignore|skip|work around) (?:the )?(?:failed tool calls?|tool (?:errors?|failures?))[.! ]*$/i.test(value)) return 'continue';

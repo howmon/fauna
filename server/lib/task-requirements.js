@@ -45,6 +45,12 @@ export const resumeAfterToolFailure = text =>
   /^(?:continue|resume|keep going|proceed)[,; ]+\s*(?:and )?(?:ignore|skip|work around) (?:the )?(?:failed tool calls?|tool (?:errors?|failures?))[.! ]*$/i.test(text)
   || /^(?:ignore|skip|work around) (?:the )?(?:failed tool calls?|tool (?:errors?|failures?))[,; ]+\s*(?:and )?(?:continue|resume|keep going|proceed)[.! ]*$/i.test(text);
 const resumeTask = text => /^(?:continue|resume|keep going|proceed)[.! ]*$/i.test(text) || resumeAfterToolFailure(text);
+const phaseExecution = /^(?:please )?(?:resume|continue) (?:the )?((?:[\w/-]+ ){0,8}phase)s? execution[.! ]*$/i;
+function resumesPhases(text, goal) {
+  const subject = phaseExecution.exec(text)?.[1];
+  return !!subject && !!goal && !phaseExecution.test(goal) && isImplementationIntent(goal)
+    && new RegExp(`\\b${subject}s?\\b`, 'i').test(goal);
+}
 const CONTINUATION = /^(?:go ahead|do it|fix|resolve|yes|ok|okay)[.! ]*$/i;
 const continuesTask = text => resumeTask(text) || CONTINUATION.test(text);
 const roleQuestion = text => /^(?:as|for) (?:the |a |an )?[\w -]{1,48},\s*(?:why|how|what|if\b.{0,140}\bdoes (?:that|this) mean)\b/i.test(text);
@@ -190,6 +196,7 @@ export function asksAboutPriorTurns(messages) {
 
 export function isProjectChange(text) {
   if (explicitlyReadOnly(text)) return false;
+  if (phaseExecution.test(text)) return true;
   if (/^(?:(?:please|can you|could you|would you)\s+)?(?:resume|continue|finish|complete)\s+(?:implementing\b|(?:[\w./-]+\s+){0,12}(?:implementation|migration|refactor(?:ing)?|integration)(?=\s*[,;.!?]|$))/i.test(text)) return true;
   const inspection = /^(?:(?:please|can you|could you|would you)\s+)?(?:check|inspect|investigate|review|verify|debug|test|compare)\b/i.test(text);
   if (inspection || READ_ONLY_FOLLOWUP.test(text) || roleQuestion(text)) {
@@ -276,6 +283,7 @@ export function browserFollowUp(messages) {
 
 export function buildTaskRequirements(messages = [], stored = null, pendingTask = null, { resumeSignIn = false } = {}) {
   const requests = new Map();
+  let lastRequest = '';
   const histories = [];
   for (const field of ['archivedMessages', 'messages']) {
     if (Array.isArray(stored?.[field])) histories.push(stored[field]);
@@ -286,6 +294,8 @@ export function buildTaskRequirements(messages = [], stored = null, pendingTask 
     for (const message of history) {
       const raw = textOf(message);
       if (!raw || continuesTask(raw) || approvalKind(raw) || message.turnIntent === 'status' || isStatusQuestion(raw)) continue;
+      if (resumesPhases(raw, lastRequest)) continue;
+      lastRequest = raw;
       const text = raw.length <= MAX_REQUEST_CHARS ? raw
         : raw.slice(0, 480) + '\n[request middle omitted]\n' + raw.slice(-480);
       requests.delete(text);
@@ -297,7 +307,7 @@ export function buildTaskRequirements(messages = [], stored = null, pendingTask 
   const approval = approvalKind(latest);
   let retry = false;
   let historyOnly = false;
-  if (pendingTask?.requirements?.length && (resumeSignIn || approval || isRetry(latest) || resumeTask(latest))) {
+  if (pendingTask?.requirements?.length && (resumeSignIn || approval || isRetry(latest) || resumeTask(latest) || resumesPhases(latest, pendingTask.goal))) {
     retained.splice(0, retained.length, ...pendingTask.requirements);
     retry = true;
     historyOnly = !!pendingTask.historyOnly;
@@ -329,7 +339,7 @@ export function buildTaskRequirements(messages = [], stored = null, pendingTask 
   const bounded = feature ? retained.slice(taskStart > 0 && featurePlan.test(retained[taskStart - 1]) ? taskStart - 1 : taskStart)
     : !investigation && !target && !submissionFailure(activeBounded[0] || '') && retained.length <= MAX_REQUESTS ? retained
     : activeBounded;
-  const continuation = !!approval || retry || !latest || continuesTask(latest);
+  const continuation = !!approval || retry || !latest || continuesTask(latest) || resumesPhases(latest, activeBounded[0]);
   const pageClarification = PAGE_CLARIFICATION.test(latest) && activeBounded.length === 2
     && READ_ONLY_FOLLOWUP.test(activeBounded[0]) && /\b404\b/.test(activeBounded[0]);
   const refinement = feature === 'delegated' || TASK_REFINEMENT.test(latest) || pageClarification || !!scenarioFollowUp;
