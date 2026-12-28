@@ -4518,6 +4518,7 @@ export function registerChatRoute(app, {
           let roundAdvanced = false;
           let repeatedPass = false;
           let inspectedAfterEdit = false;
+          let browserRecoveryStarted = false;
           if (!calls.length) { send({ type: 'done', finish_reason: finishReason }); continueLoop = false; break; }
           // Include the streamed preamble in the assistant turn so the model can
           // see its own previous narration next iteration. Without this, the
@@ -5125,13 +5126,18 @@ export function registerChatRoute(app, {
                     const hasSnapshot = observed.snapshot?.ok && observed.snapshot.elements?.length > 0;
                     const next = hasSnapshot ? 'Use the attached snapshot' : 'Take a fresh snapshot';
                     toolContent += `\n[Host] ${detail.summary} ${next}. Do not repeat side effects or change expectations merely to pass.`;
-                    if (browserRepair?.summary === detail.summary && !snapshotRecoveryUsed && !forceToolChoice
+                    const repeatedFailure = browserRepair?.summary === detail.summary;
+                    const lateVerification = args.action === 'verify' && silentBursts >= 4;
+                    if ((repeatedFailure || lateVerification) && !snapshotRecoveryUsed && !forceToolChoice
                       && !pendingBrowserDiagnostic && !requiresUserActionThisTurn && !isOrchestratorTurn
                       && !_hasSharedBrowserTabContext && catalogPolicyAllows('fauna_browser')) {
                       snapshotRecoveryUsed = true;
-                      pendingBrowserDiagnostic = 'dom';
-                      forceToolChoice = 'fauna_browser';
-                      toolContent += '\n[Host] The same failure recurred. Inspect current controls and their positions together, then trace the affected source instead of repeating the journey.';
+                      browserRecoveryStarted = true;
+                      if (repeatedFailure || !hasSnapshot) {
+                        pendingBrowserDiagnostic = 'dom';
+                        forceToolChoice = 'fauna_browser';
+                      }
+                      toolContent += '\n[Host] Inspect current controls and their positions together, then trace the affected source instead of repeating the journey. Do not replay a submission.';
                     }
                     if (observed.ok === false) browserRepair = { ...detail, hasSnapshot };
                   } else if (!toolFailed && ['snapshot', 'extract', 'navigate', 'verify', 'eval', 'evaluate', 'switch_tab', 'close_tab', 'open_tab'].includes(args.action)) {
@@ -5725,7 +5731,7 @@ export function registerChatRoute(app, {
           }
           // Count only after all parallel results settle. Plans and substeps
           // alone cannot reset the guard or satisfy verification.
-          silentBursts = preambleForCtx || roundAdvanced ? 0 : silentBursts + 1;
+          silentBursts = preambleForCtx || roundAdvanced || browserRecoveryStarted ? 0 : silentBursts + 1;
           if (roundAdvanced) postEditReads = 0;
           else if (inspectedAfterEdit) postEditReads++;
           const recoveryTool = !pendingSeed && !batchUpdate && !requiresUserActionThisTurn && !defect.incident && _writeIntentTurn && !mutatingToolUsed
@@ -5780,7 +5786,8 @@ export function registerChatRoute(app, {
             console.log('[chat] silent-burst guard tripped at ' + silentBursts + ' silent iterations — stopping loop');
             allMessages.push({ role: 'user', content: '[System: You have run ' + (silentBursts + 1) + ' tool-call rounds in a row without producing any visible response. Stop calling tools NOW. Give the user a brief honest prose summary of what you investigated, what you found, what (if anything) you fixed, and the next concrete step. If the gen-ui catalog is loaded, finish with one compact completion card reflecting the same verified status. Do not make more tool calls.]' });
             toolsLockedForFinalResponse = true;
-            finalResponseStopReason = postEditRecoveryRevision === verificationRevision
+            finalResponseStopReason = browserRepair ? `Browser verification remains incomplete. ${browserRepair.summary}`
+              : postEditRecoveryRevision === verificationRevision
               ? 'Changes were applied, but the agent stalled after further inspection. The remaining work and verification are incomplete.'
               : 'Execution stopped after repeated silent tool rounds without a result.';
           } else if (continueLoop && !silentBurstNudgeFired && silentBursts >= 4) {

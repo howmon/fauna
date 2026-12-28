@@ -49,7 +49,7 @@ const CONTINUATION = /^(?:go ahead|do it|fix|resolve|yes|ok|okay)[.! ]*$/i;
 const continuesTask = text => resumeTask(text) || CONTINUATION.test(text);
 const roleQuestion = text => /^(?:as|for) (?:the |a |an )?[\w -]{1,48},\s*(?:why|how|what|if\b.{0,140}\bdoes (?:that|this) mean)\b/i.test(text);
 const READ_ONLY_FOLLOWUP = /^(?:(?:please|can you|could you|would you)\s+)?(?:show|explain|describe|summarize|list|inspect|check|test|verify|debug|compare|review|what|why|how)\b/i;
-const TASK_START = /^(?:(?:please|can you|could you|would you)\s+)?(?:implement|fix|resolve|repair|build|create|write|rewrite|generate|refactor|migrate|install|remove|delete|add|update|change|modify|edit|extract|integrate|make)\b/i;
+const TASK_START = /^(?:(?:please|can you|could you|would you)\s+)?(?:implement|fix|resolve|repair|build|create|write|rewrite|generate|refactor|migrate|install|remove|replace|upgrade|delete|add|update|change|modify|edit|extract|integrate|make)\b/i;
 const TASK_REFINEMENT = /^(?:please\s+)?(?:(?:attach|send|save|put|find|locate|redo|regenerate)\s+(?:it|them|that|those|this)(?:\s|[.!?]|$)|do\s+it\s+again\b|use\s+(?:(?:the|my|this|that)\s+)?(?:downloads?|documents|desktop|project)\s+folder\b|(?:fix|resolve|address|finish)\s+(?:the\s+)?remaining\b|(?:update|publish)\s+the\s+(?:pr|pull request|review)\b)/i;
 
 const LOCAL_PAGE = /https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?=[:/?#\s]|$)[^\s<>"'`]*/gi;

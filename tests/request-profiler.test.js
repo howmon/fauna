@@ -7,6 +7,8 @@ describe('request profiler', () => {
     const profile = content => profileRequest({ projectScoped: true, messages: [{ role: 'user', content }] });
     expect(profile('Two instead of one please.')).toMatchObject({ mode: 'mixed', turnIntent: 'answer' });
     expect(profile('Make retries exponential')).toMatchObject({ mode: 'mutating', turnIntent: 'execute', taskKind: 'engineering' });
+    expect(profile('Replace LaravelCollective with native Blade forms and continue the Laravel 13 upgrade.'))
+      .toMatchObject({ mode: 'mutating', turnIntent: 'execute', taskKind: 'engineering' });
     for (const text of ['How do I add and remove roles?', 'Explain the fix', 'Check the parser. Fix it, plan only']) {
       expect(profile(text)).toMatchObject({ mode: 'read_only', turnIntent: 'answer' });
     }

@@ -13,7 +13,7 @@ function classifyTurnIntent(text) {
   if (/^(?:please |can you |could you |would you )?make\b.+\bapi[- ](?:backed|first|driven)\b/i.test(value) && !/\b(?:no edits|plan only|do not edit)\b/i.test(value)) return 'execute';
   if (/^(?:where are we (?:in|on|with) (?:the |our )?(?:implementation )?plan|what(?:['’]?s| is) pending)[.!?\s]*$/i.test(value)) return 'status';
   if (/^(?:where are we|what(?:'s| is) the (?:status|progress)|status(?: update)?|progress(?: update)?|what remains|what(?:'s| is) left|how far (?:are we|did you get)|give me (?:a )?(?:status|progress) update|update me)(?:\?|\.|!|\s)*$/i.test(value)) return 'status';
-  if (/\b(?:implement|fix|repair|update|change|modify|edit|write|create|add|remove|delete|refactor|migrate|install|build|run|test|verify|deploy|publish|generate|produce|execute|apply|investigate|debug)\b/i.test(value)) return 'execute';
+  if (/\b(?:implement|fix|repair|update|change|modify|edit|write|create|add|remove|replace|upgrade|delete|refactor|migrate|install|build|run|test|verify|deploy|publish|generate|produce|execute|apply|investigate|debug)\b/i.test(value)) return 'execute';
   return 'answer';
 }
 

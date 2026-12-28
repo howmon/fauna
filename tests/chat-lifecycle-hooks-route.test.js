@@ -2951,6 +2951,32 @@ describe('POST /api/chat lifecycle hooks', () => {
       { action: 'assert', selector: '#outcome', property: 'text', expected: 'After' }],
   };
 
+  it('recovers an unavailable browser target on the seventh silent round before locking tools', async () => {
+    llm.supportsTools = true;
+    const results = [];
+    for (let i = 0; i < 6; i++) {
+      llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_browser', { action: 'snapshot', selector: `#form-${i}` }, `inspect-${i}`));
+      results.push({ ok: true, matched: 1, elements: [{ selector: `#form-${i}` }] });
+    }
+    results.push({ ...browserEvidence, ok: false, checks: [], code: 'target_unavailable' },
+      { ok: true, matched: 1, elements: [{ selector: '#submit' }] }, browserEvidence);
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_browser', { ...browserArgs,
+      steps: [{ action: 'click', selector: '#old' }, browserArgs.steps[1]] }, 'missing'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_browser', { action: 'snapshot' }, 'inspect-current'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_browser', browserArgs, 'corrected'))
+      .mockImplementation(() => mockStopStream('Verified the rendered form.'));
+    const events = parseSse((await app.invoke('POST', '/api/chat', {
+      body: { taskCwd: workspaceRoot, messages: [{ role: 'user', content: 'Verify the rendered form in the browser.' }] },
+      onEvent(event) {
+        if (event.type === 'client_tool_pending') void app.invoke('POST', '/api/client-tool-result', {
+          body: { callId: event.callId, result: results.shift() },
+        });
+      },
+    })).chunks);
+    expect(llm.create.mock.calls[7][0].tool_choice?.function.name).toBe('fauna_browser');
+    expect(events.find(e => e.type === 'task_result')).toMatchObject({ status: 'DONE', verification: { browser: { ok: true } } });
+  });
+
   it('switches repeated layout failures to inspection and still requires a passing journey', async () => {
     llm.supportsTools = true;
     const args = { ...browserArgs, steps: [browserArgs.steps[0],
