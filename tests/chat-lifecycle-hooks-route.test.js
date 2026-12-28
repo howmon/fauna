@@ -340,13 +340,52 @@ describe('POST /api/chat lifecycle hooks', () => {
     }
   });
 
-  it('discards partial tool arguments on a lost provider connection before dispatch', async () => {
+  it('retries a provider abort before headers without a turn ID and preserves the request', async () => {
+    llm.create.mockRejectedValueOnce(new DOMException('The operation was aborted', 'AbortError'))
+      .mockImplementation(() => mockStopStream('Reconnected.'));
+    const res = await app.invoke('POST', '/api/chat', { body: {
+      messages: [{ role: 'user', content: 'Explain the missing receipt descriptions.' }],
+    } });
+    expect(llm.create).toHaveBeenCalledTimes(2);
+    expect(llm.create.mock.calls[1][0].messages).toContainEqual(expect.objectContaining({
+      role: 'user', content: 'Explain the missing receipt descriptions.',
+    }));
+    const events = parseSse(res.chunks);
+    expect(events.filter(e => e.type === 'notice' && e.message.includes('Reconnecting'))).toHaveLength(1);
+    expect(events.some(e => e.type === 'content' && e.content.includes('Reconnected.'))).toBe(true);
+  });
+
+  it('stops after two provider abort retries and reports the interruption', async () => {
+    llm.create.mockRejectedValue(new Error('The operation was aborted'));
+    const res = await app.invoke('POST', '/api/chat', { body: {
+      messages: [{ role: 'user', content: 'Explain the receipt.' }],
+    } });
+    expect(llm.create).toHaveBeenCalledTimes(3);
+    expect(parseSse(res.chunks)).toContainEqual(expect.objectContaining({
+      type: 'error', error: expect.stringContaining('Provider request interrupted after two retries'),
+    }));
+  }, 10000);
+
+  it('does not retry an abort after streaming visible text', async () => {
+    llm.create.mockImplementation(() => (async function* () {
+      yield { choices: [{ delta: { content: 'Partial answer' } }] };
+      throw new Error('The operation was aborted');
+    })());
+    const res = await app.invoke('POST', '/api/chat', { body: {
+      messages: [{ role: 'user', content: 'Explain the receipt.' }], noTools: true,
+    } });
+    expect(parseSse(res.chunks)).toContainEqual(expect.objectContaining({ type: 'content', content: 'Partial answer' }));
+    expect(llm.create).toHaveBeenCalledOnce();
+  });
+
+  it.each(['ECONNRESET', 'AbortError'])('discards partial tool arguments on a lost provider connection before dispatch: %s', async code => {
     const runStore = createRunStore({ configDir: workspaceRoot });
     registerChatRoute(app, { ...makeDeps(workspaceRoot), runStore });
     llm.supportsTools = true;
     llm.create.mockResolvedValueOnce((async function* () {
       yield { choices: [{ delta: { tool_calls: [{ index: 0, id: 'partial', function: { name: 'fauna_write_file', arguments: '{"path":' } }] } }] };
-      throw Object.assign(new Error('socket closed'), { code: 'ECONNRESET' });
+      if (code === 'AbortError') throw new Error('Connection error', { cause: new DOMException('Interrupted', 'AbortError') });
+      throw Object.assign(new Error('socket closed'), { code });
     })()).mockImplementation(() => mockStopStream('Connected again.'));
     const res = await app.invoke('POST', '/api/chat', { body: { conversationId: 'network', turnId: 'n',
       runId: 'lost', messages: [{ role: 'user', content: 'Summarize this report.' }] } });

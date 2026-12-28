@@ -4289,21 +4289,31 @@ export function registerChatRoute(app, {
           } });
         }
 
-        let stream;
-        try {
-          stream = await client.chat.completions.create(params, { signal: upstreamAbort.signal });
-        } catch (apiErr) {
-          if (upstreamAbort.signal.aborted) { continueLoop = false; break; }
-          // Auto-recover: if max_tokens is unsupported, switch to max_completion_tokens
-          if (apiErr.message?.includes('max_tokens') && params.max_tokens) {
+        const retryConnection = async error => {
+          if (runStore?.isShuttingDown?.() || interruptRequested || upstreamAbort.signal.aborted) return false;
+          if (!await retryProviderConnection(error, networkRetries++, upstreamAbort.signal, send, { durable: !!durableRun?.turnId })) return false;
+          // The outer loop consumed any one-shot choice before opening the stream.
+          if (!steerPending && !interruptRequested && params.tool_choice?.function?.name) forceToolChoice = params.tool_choice.function.name;
+          return true;
+        };
+        const openStream = async () => {
+          try {
+            return await client.chat.completions.create(params, { signal: upstreamAbort.signal });
+          } catch (apiErr) {
+            if (upstreamAbort.signal.aborted || !apiErr.message?.includes('max_tokens') || !params.max_tokens) throw apiErr;
             params.max_completion_tokens = params.max_tokens;
             delete params.max_tokens;
-            stream = await client.chat.completions.create(params, { signal: upstreamAbort.signal });
-          } else if (durableRun?.turnId && await retryProviderConnection(apiErr, networkRetries++, upstreamAbort.signal, send)) {
-            continue;
-          } else {
-            throw apiErr;
+            return client.chat.completions.create(params, { signal: upstreamAbort.signal });
           }
+        };
+        let stream;
+        try {
+          stream = await openStream();
+        } catch (error) {
+          if (upstreamAbort.signal.aborted) break;
+          if (runStore?.isShuttingDown?.()) return;
+          if (await retryConnection(error)) continue;
+          throw error;
         }
 
         if (runStore?.isShuttingDown?.()) return;
@@ -4428,9 +4438,10 @@ export function registerChatRoute(app, {
             }
           }
         } catch (error) {
-          if (!runStore?.isShuttingDown?.() && durableRun?.turnId && !emittedTextThisIteration && !finishReason
-            && await retryProviderConnection(error, networkRetries++, upstreamAbort.signal, send)) continue;
-          throw error;
+          if (!interruptRequested) {
+            if (!emittedTextThisIteration && !finishReason && await retryConnection(error)) continue;
+            throw error;
+          }
         } finally {
           activeModelIterator = null;
         }
