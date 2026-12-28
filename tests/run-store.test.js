@@ -68,6 +68,16 @@ describe('run store', () => {
     expect(store.resolvePause('approval', pause.id, { decision: 'allow' })).toBeNull();
   });
 
+  it('reports a verified package after runner exit without claiming the whole task completed', () => {
+    const { store, configDir } = makeStore();
+    store.create({ id: 'built', runnerPid: 99999999 });
+    store.update('built', { appBuild: { app: '/project/dist/mac-arm64/Test.app' } });
+    const next = createRunStore({ configDir });
+    next.recoverInterruptedChats();
+    expect(next.get('built').status).toBe('failed');
+    expect(next.events('built').find(e => e.type === 'error').data.error).toContain('/project/dist/mac-arm64/Test.app');
+  });
+
   it('recovers only abandoned chats, preserving uncertain actions past the first event page', () => {
     const { store, configDir } = makeStore();
     store.create({ id: 'live', runnerPid: process.pid });

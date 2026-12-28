@@ -3,6 +3,16 @@ import { latestUserText, profileRequest } from '../server/lib/request-profiler.j
 import { computeToolFlags, filterToolSchemas } from '../server/prompts/context-gating.js';
 
 describe('request profiler', () => {
+  it('treats a branch pull and package as execution, not a request to edit code', () => {
+    const profile = content => profileRequest({ projectScoped: true, messages: [{ role: 'user', content }] });
+    const goal = 'pull in the most recent from fature/ArchV3 branch and build .app';
+    expect(profile(goal)).toMatchObject({ taskKind: 'engineering', turnIntent: 'execute', mode: 'mutating',
+      appBuild: { branch: 'fature/ArchV3' } });
+    for (const text of [`How do I ${goal}?`, `${goal} and run tests`, `${goal}, plan only`, 'Build a new app']) {
+      expect(profile(text)).not.toHaveProperty('appBuild');
+    }
+  });
+
   it('keeps uncertain project turns open without demanding edits for questions', () => {
     const profile = content => profileRequest({ projectScoped: true, messages: [{ role: 'user', content }] });
     expect(profile('Two instead of one please.')).toMatchObject({ mode: 'mixed', turnIntent: 'answer' });

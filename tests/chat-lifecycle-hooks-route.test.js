@@ -3944,8 +3944,20 @@ describe('POST /api/chat lifecycle hooks', () => {
 
   it('lets a silent fetch, merge and build plan reach its final artifact check and finish', async () => {
     llm.supportsTools = true;
-    const shell = vi.spyOn(shellRunner, 'runShell').mockResolvedValue({
-      ok: true, exitCode: 0, stdout: 'ok', stderr: '', cwd: workspaceRoot,
+    const git = (...args) => execFileSync('git', args, { cwd: workspaceRoot });
+    git('init', '-q');
+    write(path.join(workspaceRoot, 'package.json'), JSON.stringify({ scripts: { build: 'electron-builder', test: 'vitest run' } }));
+    git('add', 'package.json');
+    git('-c', 'user.name=Fixture', '-c', 'user.email=test@example.invalid', 'commit', '--no-gpg-sign', '-qm', 'baseline');
+    const shell = vi.spyOn(shellRunner, 'runShell').mockImplementation(async ({ command }) => {
+      if (command.startsWith('git fetch')) git('fetch', '-q', '.', 'HEAD:refs/remotes/origin/feature/ArchV2');
+      if (command === 'SKIP_NOTARIZE=1 npm run build') {
+        const contents = path.join(workspaceRoot, 'dist/mac-arm64/Fauna.app/Contents');
+        write(path.join(contents, 'Resources/app.asar'), 'archive');
+        write(path.join(contents, 'MacOS/Fauna'), 'binary');
+        fs.chmodSync(path.join(contents, 'MacOS/Fauna'), 0o755);
+      }
+      return { ok: true, exitCode: 0, stdout: 'ok', stderr: '', cwd: workspaceRoot };
     });
     const steps = [
       ['Fetch branch', 'git fetch origin feature/ArchV2'],
@@ -3971,8 +3983,63 @@ describe('POST /api/chat lifecycle hooks', () => {
     const events = parseSse(res.chunks);
     expect(shell).toHaveBeenCalledTimes(4);
     expect(events.findLast(e => e.type === 'plan_update').items.map(i => i.status)).toEqual(steps.map(() => 'completed'));
+    expect(events.find(e => e.type === 'task_result')?.verification?.appBuild).toMatchObject({
+      branch: 'feature/ArchV2', commit: git('rev-parse', 'HEAD').toString().trim(),
+    });
     expect(events.filter(e => e.finish_reason === 'loop_stopped' || e.status === 'BLOCKED')).toEqual([]);
     expect(events).toContainEqual(expect.objectContaining({ type: 'content', content: 'The app was built and checked.' }));
+  });
+
+  it.each(['stale', 'wrong-branch', 'current', 'configured-qa'])('checks a local pull and packaging command against actual output: %s', async state => {
+    llm.supportsTools = true;
+    const git = (...args) => execFileSync('git', args, { cwd: workspaceRoot });
+    git('init', '-q');
+    git('remote', 'add', 'origin', '.');
+    const contents = path.join(workspaceRoot, 'dist/mac-arm64/Test.app/Contents');
+    write(path.join(contents, 'Resources/app.asar'), 'previous');
+    write(path.join(contents, 'MacOS/Test'), 'binary');
+    fs.chmodSync(path.join(contents, 'MacOS/Test'), 0o755);
+    write(path.join(workspaceRoot, 'package.json'), JSON.stringify({
+      devDependencies: { 'electron-builder': '*' }, scripts: { test: 'exit 1', build: 'node package.cjs' },
+    }));
+    write(path.join(workspaceRoot, 'package.cjs'), state === 'stale' ? 'process.exit(0)' :
+      `require('fs').writeFileSync('dist/mac-arm64/Test.app/Contents/Resources/app.asar', 'fresh bundle')`);
+    git('add', 'package.json', 'package.cjs');
+    const commit = () => git('-c', 'user.name=Fixture', '-c', 'user.email=test@example.invalid', 'commit', '--no-gpg-sign', '--allow-empty', '-qm', 'fixture');
+    commit();
+    git('branch', 'fature/ArchV3');
+    if (state === 'wrong-branch') commit();
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_shell_exec', {
+      command: 'set -e\ngit fetch origin fature/ArchV3\nSKIP_NOTARIZE=1 npm run build',
+    }, 'package')).mockImplementation(() => mockStopStream('DONE: Built the app.'));
+    const runStore = createRunStore({ configDir: workspaceRoot });
+    registerChatRoute(app, { ...makeDeps(workspaceRoot), runStore });
+    const goal = 'pull in the most recent from fature/ArchV3 branch and build .app';
+    const res = await app.invoke('POST', '/api/chat', { body: { taskCwd: workspaceRoot, conversationId: 'app-build', runId: 'build',
+      qa: state === 'configured-qa' ? { command: 'node --check package.cjs' } : undefined,
+      messages: [{ role: 'user', content: goal }],
+    } });
+    const events = parseSse(res.chunks);
+    expect(events.find(e => e.type === 'tool_activity_result' && e.callId === 'package')).toMatchObject({ status: 'completed' });
+    const outcome = events.find(e => e.type === 'task_result');
+    if (state === 'current' || state === 'configured-qa') {
+      expect(outcome).toMatchObject({ status: 'DONE', verification: { appBuild: { branch: 'fature/ArchV3' } } });
+      expect(events.some(e => e.name === 'autonomous_qa_gate')).toBe(state === 'configured-qa');
+      if (state === 'current') {
+        runStore.update('build', { status: 'failed', interruption: { reason: 'runner_exited', unsettled: [] } });
+        llm.create.mockReset().mockImplementation(() => mockStopStream('DONE: The previously built app was rechecked.'));
+        const resumed = await app.invoke('POST', '/api/chat', { body: {
+          taskCwd: workspaceRoot, conversationId: 'app-build', runId: 'resume-build',
+          messages: [{ role: 'user', content: goal }, { role: 'user', content: 'continue' }],
+        } });
+        expect(llm.create).toHaveBeenCalledOnce();
+        expect(parseSse(resumed.chunks).find(e => e.type === 'task_result')).toMatchObject({
+          status: 'DONE', verification: { appBuild: outcome.verification.appBuild },
+        });
+      }
+    } else {
+      expect(outcome).toMatchObject({ status: 'BLOCKED' });
+    }
   });
 
   it('does not reuse a local build for a subsequent default build', async () => {

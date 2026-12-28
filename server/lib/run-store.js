@@ -308,9 +308,11 @@ export function createRunStore({ configDir }) {
         continue;
       }
       update(run.id, { interruption });
-      append(run.id, 'error', { type: 'error', code: 'run_interrupted', error: unsettled.length
+      const priorBuild = run.appBuild?.app
+        ? `Packaging was verified before interruption: ${run.appBuild.app}. Recheck the bundle before rebuilding. ` : '';
+      append(run.id, 'error', { type: 'error', code: 'run_interrupted', error: priorBuild + (unsettled.length
         ? 'Run interrupted. Check the outcome of pending tools in Runs before retrying.'
-        : 'Run interrupted before completion.' });
+        : 'Run interrupted before completion.') });
       setStatus(run.id, 'failed', { interruption });
     }
   }

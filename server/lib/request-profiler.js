@@ -1,5 +1,7 @@
 import { buildTaskRequirements, contextualDisplayDefect, contextualDisplayInvestigation, contextualHttpReport, explicitlyReadOnly, featureIntent, inspectionOnly, isImplementationIntent, isProjectChange, orchestrationApproval, projectUiTask, requestText, resumeAfterToolFailure, submissionFailure } from './task-requirements.js';
 
+import { appBuildRequest } from './app-build.js';
+
 const STATUS_RE = /^(?:status|progress|where (?:are we|did we get to)|what(?:'s| is) (?:running|left|the status))\??$/i;
 const CANCEL_RE = /^(?:cancel|stop|abort|never mind|nevermind)(?:\s+(?:it|that|the task))?[.!]?$/i;
 const CONTINUE_RE = /^(?:continue|resume|keep going|go on|proceed|finish it|do the rest)[.!]?$/i;
@@ -56,7 +58,8 @@ export function profileRequest({ messages = [], previousTask = null, noTools = f
   const text = httpReport || (resumed && !resumed.readOnly && isImplementationIntent(resumed.intent) ? resumed.intent : latest);
   const feature = featureIntent(messages, stored);
   const uiTask = projectScoped && !noTools && !httpReport && !EXTERNAL_WRITE_RE.test(text) && projectUiTask(messages, stored);
-  const projectChange = uiTask === 'implement' || isProjectChange(text) || (projectScoped && isImplementationIntent(text)
+  const appBuild = projectScoped && !noTools && !explicitlyReadOnly(text) && appBuildRequest(text);
+  const projectChange = appBuild || uiTask === 'implement' || isProjectChange(text) || (projectScoped && isImplementationIntent(text)
     && !explicitlyReadOnly(text) && classifyTaskKind(text) === 'conversation'
     && !EXTERNAL_WRITE_RE.test(text));
   const displayDefect = !noTools && contextualDisplayDefect(messages, stored);
@@ -94,6 +97,7 @@ export function profileRequest({ messages = [], previousTask = null, noTools = f
 
   return Object.freeze({
     turnIntent,
+    ...(appBuild ? { appBuild } : {}),
     ...(uiTask && !investigation && !displayDefect ? { uiTask } : {}),
     ...(feature ? { feature } : {}),
     ...(investigation?.prepareForm ? { prepareForm: true } : {}),

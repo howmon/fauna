@@ -40,6 +40,7 @@ import { browserApi, browserReadSchema, isBrowserRead, traceSourceCandidates } f
 import { buildRunCheckpoint, formatRunCheckpoint } from '../lib/run-checkpoint.js';
 import { recoveryFingerprint } from '../lib/run-store.js';
 import { chatWake, retryProviderConnection } from '../lib/chat-wake.js';
+import { appBuildRequest, appBundles, currentAppBuild, isElectronProject, isPackagingCommand, verifyAppBuild } from '../lib/app-build.js';
 import { pinOutput, releasePinnedOutputs, stashOutput } from '../lib/tool-output-cache.js';
 import { runShell, formatShellResultForLLM, isUnboundedRecursiveSearch, annotateRegistryBlock } from '../lib/shell-runner.js';
 import { experiment } from '../lib/experiments.js';
@@ -1252,6 +1253,7 @@ export function registerChatRoute(app, {
     const changedVerificationFiles = new Set();
     let verificationRevision = 0;
     const deploymentReports = [];
+    let appReceipt = null;
     const timedOutValidations = new Map();
     const successfulValidations = new Map();
     let taskCoverage = null;
@@ -1497,6 +1499,7 @@ export function registerChatRoute(app, {
         if (durableRunId) runStore.update(durableRunId, { taskCoverage: taskCoverage.snapshot() });
       }
       if (obj?.type === 'task_result') {
+        if (appReceipt) obj = { ...obj, verification: { ...obj.verification, appBuild: appReceipt } };
         if (deploymentReports.length) obj = { ...obj, verification: { ...obj.verification, deploymentReports: [...deploymentReports] } };
         if (obj.status === 'BLOCKED') blockedResult = obj;
         const proof = obj.verification;
@@ -3559,7 +3562,29 @@ export function registerChatRoute(app, {
       if (uiVerification) allMessages.push({ role: 'system', content:
         'Verify the preceding UI request against current files and the running UI where available. Check even if an earlier response said no changes were made. Do not edit. Distinguish source findings from live behavior.' });
       // Isolated tool-free requests classify text; implementation words in their input are data.
-      const projectImplementation = projectToolsAvailable && ['conversation', 'engineering'].includes(requestProfile.taskKind)
+      const buildGoal = requestProfile.appBuild || (taskRequirements.state.continuation && appBuildRequest(taskRequirements.intent));
+      const appBuild = projectToolsAvailable && !taskRequirements.readOnly && !isOrchestratorTurn
+        && buildGoal && isElectronProject(verificationProjectRoot) ? buildGoal : null;
+      let buildRemote = null;
+      let buildSourceEdited = false;
+      if (appBuild) {
+        const previousBuild = previousRun?.appBuild?.root === verificationProjectRoot
+          && previousRun.taskContext?.goal === taskRequirements.state.goal && previousRun.appBuild;
+        if (previousBuild?.commit && previousRun.interruption && taskRequirements.state.continuation
+          && previousBuild.branch === appBuild.branch && previousRun.agentName === (agentName || null)
+          && !previousRun.interruption.unsettled?.length && shellEnabled && catalogPolicyAllows('fauna_shell_exec')
+          && await currentAppBuild(verificationProjectRoot, previousBuild)) {
+          appReceipt = previousBuild;
+          validationToolUsed = true;
+          if (durableRunId) runStore.update(durableRunId, { appBuild: appReceipt });
+        }
+        allMessages.push({ role: 'system', content: 'Requested outcome: package the existing Electron app, not a source change. ' +
+          (appBuild.branch ? 'Fetch the requested remote branch and fast-forward safely before packaging. Verify HEAD matches its remote tracking ref. ' : '') +
+          'Use a standalone project build command. Verify the executable and app.asar under dist. Do not investigate unrelated tests, edit source, install the app or publish. Report the bundle path and distinguish signing from packaging.' +
+          (appReceipt ? ` The interrupted build was already verified and rechecked against local state: ${JSON.stringify(appReceipt)}. Do not repeat the pull or build. Report the existing result, not a new remote check.`
+            : previousBuild ? ` Previous run recorded this bundle: ${JSON.stringify(previousBuild.app)}. Inspect current state before acting; prior output is not proof of a fresh build.` : '') });
+      }
+      const projectImplementation = !appBuild && projectToolsAvailable && ['conversation', 'engineering'].includes(requestProfile.taskKind)
         && isImplementationIntent(taskRequirements.intent);
       const _writeIntentTurn = !resumedWork?.changed && !(isolateContext && noTools) && !taskRequirements.readOnly && !_inlineMediaTurn && (uiImplementation || projectImplementation || /\b(?:fix|fixes|fixed|implement|(?:finish|complete)\s+(?:[\w-]+\s+){0,8}implementation|resolve|repair|patch|update|change|modify|edit|write|create|add|remove|delete|hide|replace|refactor|migrate|install|extract|port|integrate|copy|move|bring|seed|seeding|populate|insert|build\s+out|make\s+(?:all|the|this)|proceed|resume(?:\s+(?:the|this))?\s+(?:implementation|seeding|migration|update|work)|rewrite|rebuild|regenerate|generate|scaffold|produce|draft|assemble|compose|render(?:\s+out)?)\b/i.test(
         registryRepair ? '' : (!isDelegation ? taskRequirements.intent : _lastUserQuery) || '',
@@ -3567,7 +3592,7 @@ export function registerChatRoute(app, {
       const _mustExecuteZeroToolIntent = /\b(?:seed|seeding|populate|insert)\b|\bresume(?:\s+(?:the|this))?\s+(?:implementation|seeding|migration|update|work)\b/i.test(
         (!isDelegation ? taskRequirements.intent : _lastUserQuery) || '',
       );
-      const requiresImplementation = !statusOnlyTurn && !isOrchestratorTurn && !isDelegation
+      const requiresImplementation = !appBuild && !statusOnlyTurn && !isOrchestratorTurn && !isDelegation
         && (displayDefect || (_writeIntentTurn && (uiImplementation || projectImplementation || _mustExecuteZeroToolIntent
           || (isImplementationIntent(taskRequirements.intent) && requestProfile.taskKind === 'engineering'))));
       let uiChangeDetected = displayDefect || (!smartAgentV2 && (_writeIntentTurn || autonomousMode) && isUiChange(_lastUserQuery));
@@ -3670,6 +3695,10 @@ export function registerChatRoute(app, {
         'fauna_workspace_search', 'fauna_semantic_search', 'fauna_shell_exec',
       ]);
       const invalidateVerification = (files = []) => {
+        if (appReceipt) {
+          appReceipt = null;
+          if (durableRunId) runStore.update(durableRunId, { appBuild: null });
+        }
         browserRepair = null;
         defect.edit(files);
         for (const key of toolCallsSeen.keys()) {
@@ -3775,7 +3804,7 @@ export function registerChatRoute(app, {
       };
       const toolCallsSeen = new Map(); // deduplicate identical calls
       let requiresUserActionThisTurn = null;
-      let taskActionSucceeded = false;
+      let taskActionSucceeded = !!appReceipt;
       let resumedActionBlocked = false;
       if (failedSubmission && !noTools && !isCLI && !isProjectSearch && !isOrchestratorTurn) {
         addCatalogTools(['fauna_grep', 'fauna_read_file']);
@@ -4326,7 +4355,7 @@ export function registerChatRoute(app, {
         let reasoningStart = null;
         let emittedTextThisIteration = false;
         // A rejected candidate must never reach SSE, durable replay or the widget renderer.
-        const holdAnswer = !!(approval || (requiresImplementation && !noTools) || autonomousMode || taskCoverage?.hasItems() || coverageRejection || planRejection
+        const holdAnswer = !!(appBuild || approval || (requiresImplementation && !noTools) || autonomousMode || taskCoverage?.hasItems() || coverageRejection || planRejection
           || taskPlan?.items.some(item => item.dependsOn?.length)
           || browserVerificationRequired || codeMutationUsed || continuedText
           || (params.tools?.length && !statusOnlyTurn && !isOrchestratorTurn));
@@ -4587,6 +4616,10 @@ export function registerChatRoute(app, {
             const stepId = activeStepId();
             const executedTests = toolName === 'fauna_test_results' && !args.output;
             const runsCommand = toolName === 'fauna_shell_exec' || executedTests;
+            const buildShell = appBuild && toolName === 'fauna_shell_exec' && typeof args.command === 'string'
+              && path.resolve(args.cwd || verificationProjectRoot) === verificationProjectRoot;
+            const packaging = buildShell && isPackagingCommand(args.command);
+            let beforeBuild;
             const focusedTest = runsCommand && (scenario || defect.incident || taskCoverage?.hasItems()) && shellEnabled && isFocusedTestCommand(args.command)
               && testIdentity(verificationProjectRoot, args.cwd, args.command);
             const rejectedScenarioCommand = investigation && runsCommand && (!scenarioTestsAllowed || !focusedTest);
@@ -4642,6 +4675,7 @@ export function registerChatRoute(app, {
               });
             }, 1000);
             try {
+              if (packaging) beforeBuild = appBundles(verificationProjectRoot);
               const finishMove = toolName === 'fauna_shell_exec' && taskCoverage?.captureDocumentMove(args.command, args.cwd || verificationProjectRoot);
               if (taskCoverage?.hasItems()
                 && (validationCommand || (runsCommand && !finishMove && /\.mdx?\b/.test(args.command))
@@ -5393,7 +5427,9 @@ export function registerChatRoute(app, {
                   const requirements = deriveValidationRequirements({ observedEffect, explicitBrowser: browserVerificationForced });
                   validationState.require(requirements.qa);
                   validationState.require(requirements.browser);
-                  uiChangeDetected ||= requirements.browser.status === 'required';
+                  const pulledSources = buildShell && /(?:^|\n|&&)\s*git\s+(?:pull|merge|switch|checkout)\s/.test(args.command);
+                  if (appBuild && !pulledSources && !packaging) buildSourceEdited = true;
+                  if (!pulledSources) uiChangeDetected ||= requirements.browser.status === 'required';
                   browserVerification = null;
                   updateBrowserRequirement();
                   persistBrowserVerification();
@@ -5403,6 +5439,28 @@ export function registerChatRoute(app, {
                 }
               } else if (smartAgentV2 && !toolFailed && ['external_write', 'ui_interaction'].includes(observedEffect.effect)) {
                 mutatingToolUsed = true;
+              }
+              if (appBuild && FILE_MUTATION_TOOLS.has(toolName) && !toolFailed) buildSourceEdited = true;
+              if (buildShell && !toolFailed) {
+                const sync = args.command.match(/(?:^|\n|&&)\s*git\s+(?:fetch|pull)\s+(?:--ff-only\s+)?([\w.-]+)(?:\s|$)/);
+                if (sync) buildRemote = sync[1];
+                if (packaging) {
+                  try {
+                    appReceipt = await verifyAppBuild(verificationProjectRoot, appBuild, beforeBuild, buildRemote);
+                  } catch (error) {
+                    appReceipt = null;
+                    console.warn('[chat] Bundle verification failed:', error.message);
+                  }
+                  if (durableRunId) runStore.update(durableRunId, { appBuild: appReceipt });
+                  if (appReceipt) {
+                    validationToolUsed = true;
+                    mutatingToolUsed = true;
+                    roundAdvanced = true;
+                    allMessages.push({ role: 'system', content: `Fresh app bundle verified: ${JSON.stringify(appReceipt)}. Finish the plan and report the result. This is not signature, notarization or test evidence.` });
+                  } else {
+                    allMessages.push({ role: 'system', content: 'The build command exited successfully but no unique fresh app bundle matching the requested revision was verified. Inspect the actual output directory and branch. Do not claim a successful build or rerun a completed operation blindly.' });
+                  }
+                }
               }
               if (durableRunId && smartAgentV2) {
                 runStore.append(durableRunId, 'tool.effect', {
@@ -5744,16 +5802,17 @@ export function registerChatRoute(app, {
               : ['fauna_apply_patch', 'fauna_write_file'].find(name => mcpTools?.some(tool => tool.function?.name === name))) : null;
           if (toolsLockedForFinalResponse) continue;
           const hasPlan = !!taskPlan?.items?.length;
-          const checksReady = codeMutationUsed && validationToolUsed && !failedValidations.size
+          const checksReady = (codeMutationUsed || appReceipt) && validationToolUsed && !failedValidations.size
             && !coverageRejection && !planRejection && !planFailures.size
             && (!browserVerificationRequired || passedBrowserVerification(browserVerification))
             && (hasPlan ? taskPlan.items.every(item => ['completed', 'cancelled'].includes(item.status))
-              : passedBrowserVerification(browserVerification))
+              : appReceipt || passedBrowserVerification(browserVerification))
             && (!taskCoverage?.hasItems() || taskCoverage.report().complete);
           const readyKey = checksReady ? `${verificationRevision}:${hasPlan}` : null;
-          const repeatedCompletion = checksReady && readyRevision === readyKey && repeatedPass && !roundAdvanced;
+          const repeatedCompletion = checksReady && readyRevision === readyKey && !roundAdvanced
+            && (repeatedPass || (appReceipt && !qaCommand && !buildSourceEdited && silentBursts >= 2));
           if (checksReady && readyRevision !== readyKey) {
-            const summary = hasPlan ? 'The checklist is complete and current checks passed.' : 'Post-edit validation and browser checks passed.';
+            const summary = hasPlan ? 'The checklist is complete and current checks passed.' : appReceipt ? 'The app bundle is ready.' : 'Post-edit validation and browser checks passed.';
             allMessages.push({ role: 'system', content: `${summary} Report the verified outcome now unless a requested result is still missing. Do not rerun identical tests, browser journeys or plan updates for evidence.` });
           }
           readyRevision = readyKey;
@@ -5861,7 +5920,7 @@ export function registerChatRoute(app, {
           const halfStopNudgeCount = recovery.count('ACTION_REQUIRED');
           const completionRequested = !/^\s*(?:TASK_FAILED|BLOCKED|NEEDS-INPUT)\s*:/i.test(assistantText || '')
             && !requiredInputActionFromText(assistantText);
-          const needsAction = promisedAt === toolCallCount || (taskRequirements.state.retry && !toolCallCount)
+          const needsAction = promisedAt === toolCallCount || (taskRequirements.state.retry && !toolCallCount && !appReceipt)
             || endsWithForwardPromise(assistantText);
           const failedValidation = failedValidations.values().next().value;
           const scenarioStalled = scenario && projectHasSources && !requiresUserActionThisTurn && !browserAccessBlocked && !toolsLockedForFinalResponse
@@ -5886,7 +5945,11 @@ export function registerChatRoute(app, {
             browserVerificationRequired = true;
             persistBrowserVerification();
           }
-          const verificationCommand = qaCommand || ((codeMutationUsed || (autonomousMode && (_projectRecord?.rootPath || taskCwd)))
+          if (appReceipt && !await currentAppBuild(verificationProjectRoot, appReceipt)) {
+            appReceipt = null;
+            if (durableRunId) runStore.update(durableRunId, { appBuild: null });
+          }
+          const verificationCommand = qaCommand || ((!appReceipt || buildSourceEdited) && (codeMutationUsed || (autonomousMode && (_projectRecord?.rootPath || taskCwd)))
             ? detectAutoVerifyCommand(verificationCwd) : null);
           if (!assistantText.trim() && pendingCalls.length === 0 && !streamUsage && !finishReason) {
             if (noOutputStreamRetries < 1) {
@@ -6182,6 +6245,8 @@ export function registerChatRoute(app, {
               ? 'Inspect the current application state without repeating the update. Report any uncertainty. Do not make a file edit for a data operation.'
               : EDIT_ACTION);
             // keep continueLoop = true
+          } else if (completionRequested && appBuild && !appReceipt && !failedValidation) {
+            retry('APP_BUILD', 'The requested build is unverified. Check the requested branch and produce a fresh Electron .app with an executable and app.asar under dist, or report the precise blocker. Do not edit unrelated source.');
           } else if (completionRequested && (planRejection || pendingPlanItems.length)) {
             const items = taskPlan?.items || [];
             if (recovery.count('PLAN') < 2) {
@@ -6214,7 +6279,7 @@ export function registerChatRoute(app, {
               continueLoop = false;
             }
           } else if (completionRequested && verificationCommand && !qaRan
-            && (codeMutationUsed || (autonomousMode && /^\s*(?:DONE|TASK_COMPLETE)\s*:/i.test(assistantText || '')))) {
+            && (codeMutationUsed || (appReceipt && qaCommand) || (autonomousMode && /^\s*(?:DONE|TASK_COMPLETE)\s*:/i.test(assistantText || '')))) {
             const name = 'autonomous_qa_gate';
             const callId = 'verification-' + efficiency.modelRounds;
             const checkCwd = qaCommand ? verificationProjectRoot : verificationCwd;
@@ -6710,7 +6775,7 @@ export function registerChatRoute(app, {
             } else {
               if (!autonomousMode && holdAnswer) sendContent(assistantText);
               if (!autonomousMode && (browserVerificationRequired || (extensionRoot && uiChangeDetected)
-                || taskCoverage?.hasItems() || coverageRejection || detectedFinalMarker === 'BLOCKED' || codeMutationUsed)) {
+                || taskCoverage?.hasItems() || coverageRejection || detectedFinalMarker === 'BLOCKED' || codeMutationUsed || appReceipt)) {
                 send({ type: 'task_result',
                   status: requiresUserActionThisTurn ? 'NEEDS-INPUT' : completionRequested ? 'DONE' : 'BLOCKED',
                   content: assistantText,
