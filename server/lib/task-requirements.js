@@ -55,7 +55,7 @@ const CONTINUATION = /^(?:go ahead|do it|fix|resolve|yes|ok|okay)[.! ]*$/i;
 const continuesTask = text => resumeTask(text) || CONTINUATION.test(text);
 const roleQuestion = text => /^(?:as|for) (?:the |a |an )?[\w -]{1,48},\s*(?:why|how|what|if\b.{0,140}\bdoes (?:that|this) mean)\b/i.test(text);
 const READ_ONLY_FOLLOWUP = /^(?:(?:please|can you|could you|would you)\s+)?(?:show|explain|describe|summarize|list|inspect|check|test|verify|debug|compare|review|what|why|how)\b/i;
-const TASK_START = /^(?:(?:please|can you|could you|would you)\s+)?(?:implement|fix|resolve|repair|build|create|write|rewrite|generate|refactor|migrate|install|remove|replace|upgrade|delete|add|update|change|modify|edit|extract|integrate|make)\b/i;
+const TASK_START = /^(?:(?:please|can you|could you|would you)\s+)?(?:implement|fix|resolve|repair|build|create|write|rewrite|generate|regenerate|scaffold|produce|draft|apply|refactor|migrate|install|remove|replace|upgrade|delete|add|update|change|modify|edit|extract|integrate|make)\b/i;
 const TASK_REFINEMENT = /^(?:please\s+)?(?:(?:attach|send|save|put|find|locate|redo|regenerate)\s+(?:it|them|that|those|this)(?:\s|[.!?]|$)|do\s+it\s+again\b|use\s+(?:(?:the|my|this|that)\s+)?(?:downloads?|documents|desktop|project)\s+folder\b|(?:fix|resolve|address|finish)\s+(?:the\s+)?remaining\b|(?:update|publish)\s+the\s+(?:pr|pull request|review)\b)/i;
 
 const LOCAL_PAGE = /https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?=[:/?#\s]|$)[^\s<>"'`]*/gi;
@@ -195,8 +195,7 @@ export function asksAboutPriorTurns(messages) {
 }
 
 function capabilityQuestion(text) {
-  return /^(?:does|is|are|has|can(?!\s+(?:you|we|i)\b))\s+\S/i.test(text)
-    || /(?:^|[,;.!?]\s+)(?:any\s*way\s+(?:we|i)\s+(?:can|could)|(?:should|would|could)\s+(?:we|i))\s+\S/i.test(text);
+  return /^(?:does|is|are|has|can(?!\s+(?:you|we|i)\b))\s+\S/i.test(text);
 }
 
 export function isProjectChange(text) {
@@ -230,17 +229,21 @@ export function isImplementationIntent(text) {
   return (TASK_START.test(String(text || '')) && !READ_ONLY_FOLLOWUP.test(String(text || ''))) || isLocalDisplayDefect(text);
 }
 
-function textOf(message) {
+export function textOf(message) {
   if (!isUserRequest(message)) return '';
   const text = typeof message.content === 'string' ? message.content
     : Array.isArray(message.content) ? message.content.filter(part => part?.type === 'text' && typeof part.text === 'string')
       .map(part => part.text).join('\n') : '';
-  return requestText(text);
+  return requestText(text, message.requestLength);
 }
 
-export function requestText(text) {
-  // The renderer appends evidence and routing instructions, not user directives.
-  return text.split(/\n\n(?:```\n\/\/ (?:Browser page: |Browser selection from |Figma file: |File: |URL: )[^\n]*\n\/\/ Ref: |\[(?:System context gathered automatically\]|Resolved live browser tab context|Same browser tab\(s\) as the previous turn|Browser-extension tab attached))/i, 1)[0]
+export function requestText(text, requestLength) {
+  if (Number.isSafeInteger(requestLength) && requestLength >= 0 && requestLength <= text.length) {
+    return text.slice(0, requestLength).trim();
+  }
+  // Compatibility with saved conversations from before the authored-text boundary.
+  return text.replace(/^\[Resolved live browser tab context[^\]]*\]\s*/i, '')
+    .split(/\n\n(?:```\n\/\/ (?:Browser page: |Browser selection from |Figma file: |File: |URL: )[^\n]*\n\/\/ Ref: |\[(?:System context gathered automatically\]|Resolved live browser tab context|Same browser tab\(s\) as the previous turn|Browser-extension tab attached))/i, 1)[0]
     .replace(/\n\n\[Current date and time:[^\]]*\]\s*$/i, '')
     .replace(/\n\n\[Remaining todos from the active plan:\n[\s\S]*?\nContinue working through these unless the user asks for something different\.\]\s*$/, '').trim();
 }
@@ -317,7 +320,9 @@ export function buildTaskRequirements(messages = [], stored = null, pendingTask 
     }
   }
   const retained = [...requests.values()];
-  const latest = messages.slice().reverse().map(textOf).find(Boolean) || '';
+  const latestMessage = messages.findLast(isUserRequest);
+  const latest = textOf(latestMessage);
+  if (latestMessage && !latest && !resumeSignIn) retained.length = 0;
   const approval = approvalKind(latest);
   let retry = false;
   let historyOnly = false;
@@ -353,7 +358,7 @@ export function buildTaskRequirements(messages = [], stored = null, pendingTask 
   const bounded = feature ? retained.slice(taskStart > 0 && featurePlan.test(retained[taskStart - 1]) ? taskStart - 1 : taskStart)
     : !investigation && !target && !submissionFailure(activeBounded[0] || '') && retained.length <= MAX_REQUESTS ? retained
     : activeBounded;
-  const continuation = !!approval || retry || !latest || continuesTask(latest) || resumesPhases(latest, activeBounded[0]);
+  const continuation = !!approval || retry || !latestMessage || continuesTask(latest) || resumesPhases(latest, activeBounded[0]);
   const pageClarification = PAGE_CLARIFICATION.test(latest) && activeBounded.length === 2
     && READ_ONLY_FOLLOWUP.test(activeBounded[0]) && /\b404\b/.test(activeBounded[0]);
   const refinement = feature === 'delegated' || TASK_REFINEMENT.test(latest) || pageClarification || !!scenarioFollowUp;

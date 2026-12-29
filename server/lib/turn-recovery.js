@@ -23,6 +23,19 @@ export function selectOutcome(intent, format) {
     ...(intent === 'deliver' && ['pdf', 'md', 'txt'].includes(format) ? { format } : {}) };
 }
 
+// A capability is not an obligation. Only a requested change can justify
+// mutation recovery; observed effects independently require verification.
+export function completionContract({ changeRequested, delivery, changed, uncertain,
+  browserRequired, checksRequired, planned, actionTaken }) {
+  const needsChecks = !!(changed || uncertain || browserRequired || checksRequired);
+  const needsAction = !!(changeRequested || delivery || planned);
+  return {
+    answerOnly: !needsAction && !needsChecks && !actionTaken,
+    recoverChange: !!changeRequested && !actionTaken && !changed && !uncertain && !delivery,
+    needsChecks,
+  };
+}
+
 export function projectCapabilitiesFor(intent, { writable, shell, allows }) {
   if (!Object.hasOwn(projectTools, intent)) return [];
   const group = intent === 'implement' && !writable ? 'inspect' : intent;

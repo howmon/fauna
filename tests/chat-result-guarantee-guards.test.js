@@ -11,9 +11,7 @@
 //      the model said "I'll build a 30-page docx" / "Building it now" and
 //      then only issued read/inspection tool calls, never producing the
 //      promised artifact.
-//   3. Write-intent verb coverage: the original `_writeIntentTurn` regex
-//      missed "rewrite", "rebuild", "regenerate", "generate", so the
-//      inspection-only nudge never engaged for these very common intents.
+//   3. Requested changes and mentions of possible changes must stay distinct.
 //
 // These tests grep the compiled source for the guard scaffolding rather than
 // exporting internals, matching the pattern already used by
@@ -22,6 +20,8 @@
 import fs from 'fs';
 import path from 'path';
 import { describe, expect, it } from 'vitest';
+import { buildTaskRequirements, isImplementationIntent } from '../server/lib/task-requirements.js';
+import { DATA_MUTATION_RE } from '../server/lib/request-profiler.js';
 
 const root = path.resolve(import.meta.dirname, '..');
 const chatSource = fs.readFileSync(path.join(root, 'server/routes/chat.js'), 'utf8');
@@ -73,31 +73,16 @@ describe('chat.js result-guarantee guards', () => {
     expect(chatSource).toMatch(/declaredWorkNudgeFired\s*=\s*true;[\s\S]{0,120}forceToolChoice\s*=\s*'fauna_write_file'/);
   });
 
-  it('write-intent regex covers artifact creation, data seeding, and explicit resume work', () => {
-    // Extract the exact regex source for _writeIntentTurn and construct it.
-    const m = chatSource.match(/const\s+_writeIntentTurn\s*=[^\n]*?\s*(\/[^\n]+\/i)\.test\(/);
-    expect(m, 'could not locate _writeIntentTurn regex').toBeTruthy();
-    // eslint-disable-next-line no-new-func
-    const re = new Function('return ' + m[1])();
-    // Original verbs still match.
-    expect(re.test('please fix the login bug')).toBe(true);
-    expect(re.test('proceed')).toBe(true);
-    expect(re.test('Finish the model dropdown implementation')).toBe(true);
-    expect(re.test('find the sidebar implementation')).toBe(false);
-    // New verbs from the 30-page-docx transcript must match.
-    expect(re.test('rewrite the report as a 30-page docx')).toBe(true);
-    expect(re.test('rebuild the pipeline')).toBe(true);
-    expect(re.test('regenerate the summary')).toBe(true);
-    expect(re.test('generate a design brief')).toBe(true);
-    expect(re.test('scaffold the new module')).toBe(true);
-    expect(re.test('produce a full PDF report')).toBe(true);
-    expect(re.test('draft the outline for me')).toBe(true);
-    expect(re.test('seed five properties and tenant users')).toBe(true);
-    expect(re.test('resume seeding the properties')).toBe(true);
-    expect(re.test('populate the test database')).toBe(true);
-    // Non-intent messages still miss.
-    expect(re.test('what does this codebase do?')).toBe(false);
-    expect(re.test('where are we?')).toBe(false);
+  it('distinguishes direct requests and resumed work from discussion of the same changes', () => {
+    for (const text of ['please fix the login bug', 'Finish the model dropdown implementation',
+      'rewrite the report as a 30-page docx', 'rebuild the pipeline', 'regenerate the summary',
+      'generate a design brief', 'scaffold the new module', 'produce a full PDF report', 'draft the outline for me',
+      'seed five properties and tenant users', 'resume seeding the properties', 'populate the test database']) {
+      const { intent } = buildTaskRequirements([text, 'proceed'].map(content => ({ role: 'user', content })));
+      expect(isImplementationIntent(intent) || DATA_MUTATION_RE.test(intent), text).toBe(true);
+      const discussion = `The proposal says "${text}". Thoughts?`;
+      expect(isImplementationIntent(discussion) || DATA_MUTATION_RE.test(discussion), text).toBe(false);
+    }
   });
 
   it('does not accept narrated implementation progress with zero tool calls', () => {

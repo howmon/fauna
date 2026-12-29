@@ -1,16 +1,17 @@
-import { buildTaskRequirements, contextualDisplayDefect, contextualDisplayInvestigation, contextualHttpReport, explicitlyReadOnly, featureIntent, inspectionOnly, isImplementationIntent, isProjectChange, isStatusQuestion, orchestrationApproval, projectUiTask, requestText, resumeAfterToolFailure, sourceAssessment, submissionFailure } from './task-requirements.js';
+import { buildTaskRequirements, contextualDisplayDefect, contextualDisplayInvestigation, contextualHttpReport, explicitlyReadOnly, featureIntent, inspectionOnly, isImplementationIntent, isProjectChange, isStatusQuestion, orchestrationApproval, projectUiTask, textOf, resumeAfterToolFailure, sourceAssessment, submissionFailure } from './task-requirements.js';
+import { isUserRequest } from './message-provenance.js';
 
 import { appBuildRequest } from './app-build.js';
 
 const CANCEL_RE = /^(?:cancel|stop|abort|never mind|nevermind)(?:\s+(?:it|that|the task))?[.!]?$/i;
 const CONTINUE_RE = /^(?:continue|resume|keep going|go on|proceed|finish it|do the rest)[.!]?$/i;
-const DATA_MUTATION_RE = /^(?:please\s+)?(?:(?:resume|continue)\s+(?:seeding|populating|inserting)\b|(?:seed|populate|insert)\s+\S)/i;
+export const DATA_MUTATION_RE = /^(?:please\s+)?(?:(?:resume|continue)\s+(?:seeding|populating|inserting)\b|(?:seed|populate|insert)\s+\S)/i;
 const RESEARCH_RE = /\b(news|research|latest|today|current events?|sources?|citations?|look up|web search|find online|search the web)\b/i;
 const LITERATURE_RE = /\b(?:literature review|research papers?|scholarly|peer.reviewed|arxiv|alphaxiv|openalex|(?:find|compare|review|search for) (?:\w+ ){0,3}papers|(?:novel|experimental|state.of.the.art) (?:\w+ ){0,3}(?:approach|algorithm|method|technique|strategy|solution|prototype)s?)\b/i;
 const BROWSER_RE = /\b(browser|navigate|click|fill (?:in|out)|sign in|log in|web ?page|website|screenshot|playwright)\b|https?:\/\//i;
 const MANAGEMENT_RE = /\b(settings?|permissions?|models?|agents?|projects?|backlog|work ?items?|notifications?)\b/i;
 const ENGINEERING_RE = /\b(implement|fix|debug|refactor|code|test|build|edit|write|create|delete|rename|install|file|function|class|component|endpoint|repository|repo)\b|\.(?:[cm]?[jt]sx?|py|rb|go|rs|java|swift|css|html|json|ya?ml|toml|sql)\b/i;
-const MUTATION_RE = /\b(implement|fix|change|edit|write|create|delete|remove|rename|install|update|add|apply|submit|send|publish|deploy|click|fill|type)\b/i;
+const ACTION_RE = /^(?:(?:please|can you|could you|would you)\s+)?(?:rename|submit|send|publish|deploy|click|fill|type)\b/i;
 const LIVE_RE = /\b(live|right now|real[- ]?time|currently)\b/i;
 const TODAY_RE = /\b(today|latest|current|news)\b/i;
 const RECENT_RE = /\b(recent|newest|this (?:week|month|year)|last \d+ (?:hours?|days?|weeks?))\b/i;
@@ -37,7 +38,7 @@ function classifyTurnIntent(text, previousTask) {
   if (CANCEL_RE.test(text)) return 'cancel';
   if (/^(?:where did we get to|what(?:'s| is) running)\??$/i.test(text)) return 'status';
   if (CONTINUE_RE.test(text)) return previousTask ? 'continue' : 'answer';
-  return DATA_MUTATION_RE.test(text) || MUTATION_RE.test(text) ? 'execute' : 'answer';
+  return DATA_MUTATION_RE.test(text) || isImplementationIntent(text) || ACTION_RE.test(text) ? 'execute' : 'answer';
 }
 
 function classifyTaskKind(text, previousTask, turnIntent) {
@@ -57,7 +58,7 @@ function inlineDraft(text) {
 
 export function profileRequest({ messages = [], previousTask = null, noTools = false, stored = null, projectScoped = false } = {}) {
   const httpReport = contextualHttpReport(messages, stored);
-  const latest = requestText(latestUserText(messages));
+  const latest = textOf(messages.findLast(isUserRequest));
   const drafting = !projectScoped && inlineDraft(latest);
   const resumed = projectScoped && (resumeAfterToolFailure(latest) || orchestrationApproval(messages)) && buildTaskRequirements(messages, stored);
   const text = httpReport || (resumed && (sourceAssessment(resumed.intent) || (!resumed.readOnly && isImplementationIntent(resumed.intent))) ? resumed.intent : latest);

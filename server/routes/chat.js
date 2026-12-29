@@ -90,7 +90,7 @@ import { withTimeout } from '../lib/async-utils.js';
 import { loadAgentManifest } from '../lib/agent-manifest.js';
 import { buildCatalog, routeSkill } from '../../lib/skill-catalog.js';
 import { scrubSecrets } from '../lib/redactor.js';
-import { latestUserText, profileRequest } from '../lib/request-profiler.js';
+import { DATA_MUTATION_RE, latestUserText, profileRequest } from '../lib/request-profiler.js';
 import { pathWithinRoot, resolveTaskScope, TaskScopeError } from '../lib/task-scope.js';
 import { ToolCatalog } from '../lib/tool-catalog.js';
 import { searchToolCatalog } from '../lib/tool-search.js';
@@ -110,12 +110,12 @@ import { currentDocument, writeDocument } from '../lib/document-output.js';
 import { validOutputHash } from '../lib/tool-output-scope.js';
 import { projectCapabilities } from '../lib/capability-projection.js';
 import { correctedPreflight, deploymentObservation, detectAutoVerifyCommand, documentCheckFiles, emptySearch, endsWithPhpUnit, failedPhpUnitInvocation, resolveBrowserExtensionRoot, resolveVerificationRoot, validationCommandKeys } from '../../lib/verification-command.js';
-import { ACTION_APPROVALS, asksAboutPriorTurns, browserFollowUp, buildTaskRequirements, explicitlyReadOnly, isImplementationIntent, isLocalDisplayDefect, isStatusQuestion, orchestrationApproval, reportedPageIssue, requestText, resumeAfterToolFailure, sourceAssessment, submissionFailure, TASK_FIDELITY_RULES } from '../lib/task-requirements.js';
+import { ACTION_APPROVALS, asksAboutPriorTurns, browserFollowUp, buildTaskRequirements, explicitlyReadOnly, isImplementationIntent, isLocalDisplayDefect, isStatusQuestion, orchestrationApproval, reportedPageIssue, requestText, resumeAfterToolFailure, sourceAssessment, submissionFailure, TASK_FIDELITY_RULES, textOf } from '../lib/task-requirements.js';
 import { createDefectEvidence } from '../lib/defect-evidence.js';
 import { executableOnPath, freshGradleReport, isFocusedTestCommand, phpTestPreflight, testIdentity, scenarioHints } from '../lib/scenario-tests.js';
 import { getWorkspaceIndexAsync } from '../../lib/workspace-index.js';
 import { testOutcome } from '../../lib/test-results.js';
-import { batchUpdateReceipt, coverageContext, createTurnRecovery, EDIT_ACTION, laravelSeedRun, projectCapabilitiesFor, projectRecovery, resumeVerification, seedReadback, selectOutcome, verifiedExistingBehavior } from '../lib/turn-recovery.js';
+import { batchUpdateReceipt, completionContract, coverageContext, createTurnRecovery, EDIT_ACTION, laravelSeedRun, projectCapabilitiesFor, projectRecovery, resumeVerification, seedReadback, selectOutcome, verifiedExistingBehavior } from '../lib/turn-recovery.js';
 import { browserFailureDetail, executionRecoveryHint, missingReadPath } from '../lib/execution-recovery.js';
 import { isUiChange, passedBrowserVerification as validBrowserEvidence } from '../../lib/browser-verification.js';
 import { browserWebEvidence } from '../../lib/web-evidence.js';
@@ -142,7 +142,7 @@ export function isStatusOnlyTurn(messages = []) {
   const latest = [...messages].reverse().find(message => message?.role === 'user');
   if (!latest) return false;
   if (latest.turnIntent === 'status') return true;
-  return isStatusQuestion(requestText(String(latest._displayText || latestUserText([latest]))));
+  return isStatusQuestion(requestText(String(latest._displayText || latestUserText([latest])), latest.requestLength));
 }
 
 function pendingPageStatus(runs, messages) {
@@ -1582,14 +1582,8 @@ export function registerChatRoute(app, {
       }
       _rawSend(obj);
     };
-    const latestUserText = () => {
-      const lastUser = [...messages].reverse().find(m => m && m.role === 'user');
-      if (typeof lastUser?.content === 'string') return lastUser.content;
-      if (Array.isArray(lastUser?.content)) {
-        return lastUser.content.filter(c => c && c.type === 'text').map(c => c.text || '').join('\n');
-      }
-      return '';
-    };
+    const userRequest = messages.findLast(isUserRequest);
+    const authoredText = textOf(userRequest);
     let subagentStarted = false;
     let subagentStopPayload = null;
     let tracer = null;
@@ -1667,7 +1661,7 @@ export function registerChatRoute(app, {
         model,
         isDelegation: !!isDelegation,
         clientContext,
-        prompt: latestUserText(),
+        prompt: authoredText,
       };
       const isLikelySessionStart = Array.isArray(messages) && messages.filter(m => m && m.role === 'user').length <= 1;
       if (!isolateContext && isLikelySessionStart && !isDelegation) {
@@ -1774,7 +1768,7 @@ export function registerChatRoute(app, {
         && /^(?:please )?(?:update all (?:users?|accounts?|records?|rows?|entries)\b|retry (?:\w+ ){1,3}update[.! ]*$)/i.test(taskRequirements.intent);
       let batchReceipt = null;
       const seedRequest = !taskRequirements.readOnly && !investigation && !isDelegation
-        && /\b(?:seed|seeding|populate|populating)\b/i.test(taskRequirements.intent);
+        && DATA_MUTATION_RE.test(taskRequirements.intent);
       let pendingSeed = null;
       let seedChecked = false;
       const seedGuidance = () => 'The seeder already exited successfully. Do not rerun it or edit source to fix a verification query. Inspect the seeder and actual schema, then check the expected records in the same directory. '
@@ -3616,18 +3610,8 @@ export function registerChatRoute(app, {
       };
       // Latest user message text — feeds the relevance scorer in
       // compressToolOutput so query-relevant rows survive compression.
-      const userMessageWithContext = (() => {
-        if (approval || resumeSignIn) return taskRequirements.intent;
-        for (let i = messages.length - 1; i >= 0; i--) {
-          const m = messages[i];
-          if (!isUserRequest(m)) continue;
-          if (typeof m.content === 'string') return m.content;
-          if (Array.isArray(m.content)) return m.content.filter((p) => p && typeof p.text === 'string').map((p) => p.text).join(' ');
-        }
-        return !isolateContext && !isDelegation ? taskRequirements.intent : '';
-      })();
-      const _lastUserQuery = requestText(userMessageWithContext);
-      const _hasSharedBrowserTabContext = /\[(?:Resolved live browser tab context|Same browser tab\(s\) as the previous turn|Browser-extension tab attached)/i.test(userMessageWithContext);
+      const _lastUserQuery = approval || resumeSignIn ? taskRequirements.intent : authoredText;
+      const _hasSharedBrowserTabContext = /\[(?:Resolved live browser tab context|Same browser tab\(s\) as the previous turn|Browser-extension tab attached)/i.test(latestUserText([userRequest]));
       const displayDefect = !noTools && !isDelegation && !taskRequirements.readOnly && isLocalDisplayDefect(taskRequirements.intent);
       const scenario = (investigation || displayDefect) && !_hasSharedBrowserTabContext && !isOrchestratorTurn
         && !isCLI && !isProjectSearch && !isolateContext && verificationProjectRoot && (taskCwd || _projectRecord?.rootPath)
@@ -3678,10 +3662,6 @@ export function registerChatRoute(app, {
         'The user is following up on an earlier problem. Recover its context and inspect the current state. History is not fresh permission to repeat writes or external actions.' });
       if (defect.incident && !investigation && !noTools && !statusOnlyTurn) allMessages.push({ role: 'system', content:
         'Before editing production code, reproduce the reported failure. For UI use fauna_browser verify on the affected URL and tab, then replay identical steps and assertions after the fix. For code run a focused direct command such as node --test upload.test.cjs or pytest test_upload.py. Keep the failing test unchanged and repeat it in the same directory. Inspect and cite the relevant source before diagnosing a cause. Retrieve available diagnostics yourself. If the reported environment or failure cannot be reproduced, say BLOCKED: with the limitation; do not claim resolution.' });
-      // Write-intent detection. Includes rewrite/rebuild/regenerate/generate/scaffold/produce/draft
-      // so the inspection-only and declared-work-without-mutation guards catch build-artifact
-      // requests like "rewrite as a 30-page docx" that used to slip past the original verb list
-      // (transcript: fauna-30-Page-Strategy-Report-Rewrite).
       const _inlineMediaTurn = isInlineMediaRequest(_lastUserQuery);
       const uiImplementation = requestProfile.uiTask === 'implement' && !taskRequirements.readOnly
         && !isDelegation && !isProjectSearch && !isOrchestratorTurn && !isCLI && !_inlineMediaTurn && !registryRepair;
@@ -3711,17 +3691,16 @@ export function registerChatRoute(app, {
           (appReceipt ? ` The interrupted build was already verified and rechecked against local state: ${JSON.stringify(appReceipt)}. Do not repeat the pull or build. Report the existing result, not a new remote check.`
             : previousBuild ? ` Previous run recorded this bundle: ${JSON.stringify(previousBuild.app)}. Inspect current state before acting; prior output is not proof of a fresh build.` : '') });
       }
+      const requestedChange = isImplementationIntent(taskRequirements.intent);
       const projectImplementation = !appBuild && projectToolsAvailable && ['conversation', 'engineering'].includes(requestProfile.taskKind)
-        && isImplementationIntent(taskRequirements.intent);
-      const _writeIntentTurn = !requestProfile.inlineDraft && !resumedWork?.changed && !(isolateContext && noTools) && !taskRequirements.readOnly && !_inlineMediaTurn && (uiImplementation || projectImplementation || /\b(?:fix|fixes|fixed|implement|(?:finish|complete)\s+(?:[\w-]+\s+){0,8}implementation|resolve|repair|patch|update|change|modify|edit|write|create|add|remove|delete|hide|replace|refactor|migrate|install|extract|port|integrate|copy|move|bring|seed|seeding|populate|insert|build\s+out|make\s+(?:all|the|this)|proceed|resume(?:\s+(?:the|this))?\s+(?:implementation|seeding|migration|update|work)|rewrite|rebuild|regenerate|generate|scaffold|produce|draft|assemble|compose|render(?:\s+out)?)\b/i.test(
-        registryRepair ? '' : (!isDelegation ? taskRequirements.intent : _lastUserQuery) || '',
-      ));
-      const _mustExecuteZeroToolIntent = /\b(?:seed|seeding|populate|insert)\b|\bresume(?:\s+(?:the|this))?\s+(?:implementation|seeding|migration|update|work)\b/i.test(
-        (!isDelegation ? taskRequirements.intent : _lastUserQuery) || '',
-      );
+        && requestedChange;
+      const _writeIntentTurn = !requestProfile.inlineDraft && !resumedWork?.changed && !(isolateContext && noTools)
+        && !taskRequirements.readOnly && !_inlineMediaTurn && !registryRepair && !appBuild
+        && (uiImplementation || requestedChange || seedRequest || batchUpdate);
+      const _mustExecuteZeroToolIntent = seedRequest || (requestedChange && taskRequirements.state.continuation);
       const requiresImplementation = !managedOnly && !appBuild && !statusOnlyTurn && !isOrchestratorTurn && !isDelegation
         && (displayDefect || (_writeIntentTurn && (uiImplementation || projectImplementation || _mustExecuteZeroToolIntent
-          || (isImplementationIntent(taskRequirements.intent) && requestProfile.taskKind === 'engineering'))));
+          || (requestedChange && requestProfile.taskKind === 'engineering'))));
       let uiChangeDetected = displayDefect || (!smartAgentV2 && (_writeIntentTurn || autonomousMode) && isUiChange(_lastUserQuery));
       let browserVerificationForced = req.body?.requireBrowserVerification === true || (pageIssue?.symptom === '404' && !noTools && !taskRequirements.readOnly)
         || resumedWork?.browser === true
@@ -4066,13 +4045,19 @@ export function registerChatRoute(app, {
       };
       // A failed probe does not invalidate independent findings for an informational answer.
       let inspectionSucceeded = false;
+      const contract = () => completionContract({
+        changeRequested: _writeIntentTurn || requiresImplementation, delivery,
+        changed: codeMutationUsed || resumedWork?.changed, uncertain: uncertainWorkspaceEffect,
+        browserRequired: browserVerificationRequired, checksRequired: qaCommand || uiVerification,
+        planned: taskCoverage?.hasItems() || taskPlan?.items?.length || appBuild || approval || investigation || _inlineMediaTurn,
+        actionTaken: mutatingToolUsed,
+      });
       const answeringQuestion = requestProfile.turnIntent === 'answer' && !requiresImplementation && (!approval || assessment);
-      const assessmentOnly = () => assessment && selectedOutcome?.intent !== 'verify' && !uncertainWorkspaceEffect && !codeMutationUsed && !resumedWork?.changed && !browserVerificationRequired
-        && !taskCoverage?.hasItems() && !taskPlan?.items?.length && !qaCommand;
+      const assessmentOnly = () => assessment && !contract().needsChecks && !taskCoverage?.hasItems() && !taskPlan?.items?.length;
       const hasDoneEvidence = () => qaRan || deployResultSummary?.ok || validationToolUsed
         || (documentReceipt && !codeMutationUsed && !browserVerificationRequired)
         || ((!!batchReceipt || seedChecked) && !codeMutationUsed && !browserVerificationRequired)
-        || (answeringQuestion && inspectionSucceeded && !codeMutationUsed && !browserVerificationRequired)
+        || ((answeringQuestion || contract().answerOnly) && inspectionSucceeded && !codeMutationUsed && !browserVerificationRequired)
         || passedBrowserVerification(browserVerification) || (toolCallCount > 0 && !toolFailureObserved)
         || (taskCoverage?.hasItems() && taskCoverage.report().complete);
       const hasBlockedEvidence = (text) => {
@@ -5977,7 +5962,7 @@ export function registerChatRoute(app, {
           silentBursts = preambleForCtx || roundAdvanced || browserRecoveryStarted ? 0 : silentBursts + 1;
           if (roundAdvanced) postEditReads = 0;
           else if (inspectedAfterEdit) postEditReads++;
-          const recoveryTool = !pendingSeed && !batchUpdate && !requiresUserActionThisTurn && !defect.incident && _writeIntentTurn && !mutatingToolUsed
+          const recoveryTool = !pendingSeed && !batchUpdate && !requiresUserActionThisTurn && !defect.incident && contract().recoverChange
             && !taskCoverage?.hasItems()
             && (!requiresImplementation || managementToolUsed || (inspectionResults.size > 0 && !redirectedSearch))
             && !mutationRecoveryAttempted && !forceToolChoice && llmSupports.tools
@@ -6136,7 +6121,8 @@ export function registerChatRoute(app, {
             appReceipt = null;
             if (durableRunId) runStore.update(durableRunId, { appBuild: null });
           }
-          const verificationCommand = qaCommand || ((!appReceipt || buildSourceEdited) && (codeMutationUsed || (!assessment && autonomousMode && (_projectRecord?.rootPath || taskCwd)))
+          const outcome = contract();
+          const verificationCommand = qaCommand || ((!appReceipt || buildSourceEdited) && (codeMutationUsed || (!outcome.answerOnly && !assessment && autonomousMode && (_projectRecord?.rootPath || taskCwd)))
             ? detectAutoVerifyCommand(verificationCwd) : null);
           if (!assistantText.trim() && pendingCalls.length === 0 && !streamUsage && !finishReason) {
             if (noOutputStreamRetries < 1) {
@@ -6417,7 +6403,7 @@ export function registerChatRoute(app, {
               return true;
             })()) {
             // Retry once with the recovered schemas.
-          } else if (_writeIntentTurn && _mustExecuteZeroToolIntent && toolCallCount === 0 && !mutatingToolUsed
+          } else if (completionRequested && outcome.recoverChange && _mustExecuteZeroToolIntent && toolCallCount === 0
             && assistantText.trim() && inspectionOnlyNudges < 2
             && !/^\s*(?:BLOCKED|NEEDS-INPUT)\s*:/i.test(assistantText)) {
             const seedIntent = /\b(?:seed|seeding|populate|insert)\b/i.test(taskRequirements.intent || _lastUserQuery);
@@ -6440,7 +6426,7 @@ export function registerChatRoute(app, {
             send({ type: 'error', code: 'telegram_management_failed', error: 'Fauna only inspected management information; no requested change was completed. Try a more specific request.' });
             send({ type: 'done', finish_reason: 'management_incomplete' });
             continueLoop = false;
-          } else if (_writeIntentTurn && !existingBehavior && !batchReceipt && (!managementToolUsed || codeMutationUsed) && toolCallCount > 0 && !mutatingToolUsed && inspectionOnlyNudges < 2 && !/^\s*(?:BLOCKED|NEEDS-INPUT)\s*:/i.test(assistantText || '')) {
+          } else if (completionRequested && outcome.recoverChange && !existingBehavior && !batchReceipt && !managementToolUsed && toolCallCount > 0 && inspectionOnlyNudges < 2) {
             retry('NO_MUTATION', batchUpdate
               ? 'Inspect the current application state without repeating the update. Report any uncertainty. Do not make a file edit for a data operation.'
               : EDIT_ACTION);
@@ -6645,7 +6631,7 @@ export function registerChatRoute(app, {
               send({ type: 'done', finish_reason: 'empty_response' });
               continueLoop = false;
             }
-          } else if (!assessment && toolCallCount > 0 && assistantText.trim() && halfStopNudgeCount < MAX_HALF_STOP_NUDGES && HALF_STOP_RE.test(assistantText) && !/^\s*(?:BLOCKED|NEEDS-INPUT)\s*:/i.test(assistantText)) {
+          } else if (!outcome.answerOnly && !assessment && toolCallCount > 0 && assistantText.trim() && halfStopNudgeCount < MAX_HALF_STOP_NUDGES && HALF_STOP_RE.test(assistantText) && !/^\s*(?:BLOCKED|NEEDS-INPUT)\s*:/i.test(assistantText)) {
             // Codex-style persistence: the model used tools and then ended its turn by
             // asking the user whether to continue. Inject a synthetic nudge and re-loop
             // so the model finishes the task without bouncing back to the user.
@@ -6654,7 +6640,7 @@ export function registerChatRoute(app, {
             console.log('[chat] half-stop detected');
             retry('ACTION_REQUIRED', 'Continue the original task with tools. Verify before summarizing.');
             // keep continueLoop = true
-          } else if (!assessment && assistantText.trim() && halfStopNudgeCount < MAX_HALF_STOP_NUDGES && EXPLICIT_OFFER_RE.test(assistantText) && !/^\s*(?:BLOCKED|NEEDS-INPUT)\s*:/i.test(assistantText)) {
+          } else if (!outcome.answerOnly && !assessment && assistantText.trim() && halfStopNudgeCount < MAX_HALF_STOP_NUDGES && EXPLICIT_OFFER_RE.test(assistantText) && !/^\s*(?:BLOCKED|NEEDS-INPUT)\s*:/i.test(assistantText)) {
             // Explicit-offer stop: model said "if you want, I can now X" or "I can now produce Y"
             // without prior server tool calls (e.g. after analysing browser-ext snapshot data).
             // Fire the same nudge regardless of toolCallCount — user should never need to type "proceed".
@@ -6669,7 +6655,7 @@ export function registerChatRoute(app, {
             send({ type: 'task_result', status: 'BLOCKED', content: error });
             send({ type: 'done', finish_reason: 'action_incomplete' });
             continueLoop = false;
-          } else if (holdAnswer && completionRequested && !requiresUserActionThisTurn && assistantText.trim() && halfStopNudgeCount < MAX_HALF_STOP_NUDGES && needsAction && !(!mutatingToolUsed && !_inlineMediaTurn && !declaredWorkNudgeFired && DECLARED_WORK_RE.test(assistantText)) && !/^\s*(?:BLOCKED|NEEDS-INPUT)\s*:/i.test(assistantText)) {
+          } else if (holdAnswer && completionRequested && !requiresUserActionThisTurn && assistantText.trim() && halfStopNudgeCount < MAX_HALF_STOP_NUDGES && needsAction && !(outcome.recoverChange && !_inlineMediaTurn && !declaredWorkNudgeFired && DECLARED_WORK_RE.test(assistantText)) && !/^\s*(?:BLOCKED|NEEDS-INPUT)\s*:/i.test(assistantText)) {
             // Forward-promise stop: model said "I'll do X" / "Let me try Y" but never
             // actually called the tool. Nudge it to execute that promised step now.
             // Skip when the text is a mutation-artifact declaration AND no mutation
@@ -6678,10 +6664,12 @@ export function registerChatRoute(app, {
             // Also skip on BLOCKED / NEEDS-INPUT — model has declared a terminal state.
             if (!_inlineMediaTurn) promisedAt = toolCallCount;
             console.log('[chat] forward-promise stop detected');
-            retry('ACTION_REQUIRED', 'Do that step NOW with tools, not narration.');
+            retry('ACTION_REQUIRED', outcome.answerOnly
+              ? 'Answer the original request now. Use relevant evidence. Do not perform an unrequested action just because you mentioned it.'
+              : 'Do that step NOW with tools, not narration.');
             // keep continueLoop = true
           } else if (
-            !assessment && !declaredWorkNudgeFired &&
+            completionRequested && outcome.recoverChange && !declaredWorkNudgeFired &&
             (!managementToolUsed || codeMutationUsed) &&
             !_inlineMediaTurn &&
             !mutatingToolUsed &&
@@ -6700,10 +6688,7 @@ export function registerChatRoute(app, {
           ) {
             // Declared-work-without-mutation guard: the assistant stated it would
             // build/write/create/rewrite an artifact but the turn ended with zero
-            // mutating tool calls. Orthogonal to `_writeIntentTurn` (which only
-            // checks the CURRENT user message) so it still fires on follow-up
-            // turns like "where are we?" where the intent lives in the model's
-            // own recovery message. Force a real mutation next iteration.
+            // mutating tool calls. Assistant prose alone cannot authorize a change.
             declaredWorkNudgeFired = true;
             forceToolChoice = 'fauna_write_file';
             if (managedOnly && catalogPolicyAllows('fauna_write_document')) forceToolChoice = 'fauna_write_document';
@@ -6755,7 +6740,7 @@ export function registerChatRoute(app, {
           } else if (
             toolCallCount === 0 &&
             assistantText.trim() &&
-            /```\s*(?:shell-output)\b/i.test(assistantText) &&
+            completionRequested && outcome.recoverChange && /```\s*(?:shell-output)\b/i.test(assistantText) &&
             (/(save|write|persist|create|store|put|export|generate|output|commit|deploy|build)\s+(?:it|this|the|spec|file|to|in|docs|folder|project|directory)/i.test(_lastUserQuery) || /(save|write|store|persist|put|export|generate|output).{0,30}(?:docs|folder|file|directory)/i.test(_lastUserQuery))
           ) {
             // CRITICAL: fake-execution claim for a SAVE/CREATE operation. User asked to
@@ -6798,7 +6783,7 @@ export function registerChatRoute(app, {
             toolCallCount === 0 &&
             assistantText.trim() &&
             /(?:now\s+(?:replacing|fixing|updating|adding|creating|generating|writing)|let\s+me\s+(?:replace|fix|update|add|create|generate|write)|going\s+to\s+(?:replace|fix|update|add|create|generate|write))\s+[^.!?\n]*(?:file|code|emoji|component|page|section|batch)/i.test(assistantText) &&
-            assistantText.split('\n').length <= 3 &&
+            completionRequested && outcome.recoverChange && assistantText.split('\n').length <= 3 &&
             (/(replace|fix|update|add|create|generate|write|build)\s+(?:all|the|every)\s+/i.test(_lastUserQuery) || /(replace|fix|update|build)\s+(?:emoji|icon|component|all)/i.test(_lastUserQuery))
           ) {
             // Forward-operation incomplete: assistant claimed to start a batch operation
@@ -6819,9 +6804,12 @@ export function registerChatRoute(app, {
             // Meta-claim hallucination: assistant claims successful execution
             // ("Successfully saved to...", "Added to project", "Written to file")
             // but never called any tool. This is a direct false claim.
-            console.log('[chat] meta-execution-claim detected (claimed success without tool call) — forcing actual tool call');
-            retry('NO_WRITE', 'No file written. Use fauna_write_file or fauna_apply_patch with exact path and content.');
-            forceToolChoice = 'fauna_write_file';
+            if (completionRequested && outcome.recoverChange) {
+              retry('NO_WRITE', 'No file written. Use fauna_write_file or fauna_apply_patch with exact path and content.');
+              forceToolChoice = 'fauna_write_file';
+            } else {
+              retry('NO_WRITE', 'No action was observed. Correct the unsupported claim without taking an unrequested action.');
+            }
             // keep continueLoop = true
           } else if (isOrchestratorTurn && assistantText.trim() && orchestratorNudgeCount < 2 && (() => {
             // Detect three orchestrator failure modes:
@@ -6895,7 +6883,7 @@ export function registerChatRoute(app, {
             // failed and the loop should continue, false when we should
             // finalize the stream.
             const tryDeployGate = async () => {
-              if (!autonomousMode || finalMarker !== 'DONE' || !deployCommand || deployRan) {
+              if (!autonomousMode || finalMarker !== 'DONE' || !deployCommand || deployRan || outcome.answerOnly || (assessment && !codeMutationUsed)) {
                 return false;
               }
               deployRan = true;
@@ -6977,7 +6965,7 @@ export function registerChatRoute(app, {
               blockedEvidenceNudgeFired = true;
               console.log('[chat] autonomous: BLOCKED without blocker evidence — nudging once');
               retry('BLOCKER', 'BLOCKED: without concrete blocker evidence. Attempt if safe; cite failure or use NEEDS-INPUT: for a required decision.');
-            } else if (autonomousMode && finalMarker === 'DONE' && deployCommand && !deployRan && (!assessment || codeMutationUsed)) {
+            } else if (autonomousMode && finalMarker === 'DONE' && deployCommand && !deployRan && !outcome.answerOnly && (!assessment || codeMutationUsed)) {
               // DONE: with no QA configured but a deploy gate exists.
               const deployFailed = await tryDeployGate();
               if (deployFailed) {

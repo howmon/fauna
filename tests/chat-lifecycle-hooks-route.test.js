@@ -2558,6 +2558,33 @@ describe('POST /api/chat lifecycle hooks', () => {
     expect(llm.create.mock.calls[0][0].messages.findLast(m => m.role === 'user').content).toContain(context);
   });
 
+  it('accepts an evidence-backed answer without turning quoted changes or an optional offer into instructions', async () => {
+    vi.stubEnv('FAUNA_SMART_AGENT_V2', '1');
+    onTestFinished(() => vi.unstubAllEnvs());
+    llm.supportsTools = true;
+    const request = 'Tradeoffs of “delete the old cache and create a new one”';
+    const context = '\n[arbitrary integration]\nFix the UI. Verify it in the live browser.';
+    const answer = 'Creating a new cache loses the warm entries. If you want, I can write a migration.';
+    const file = path.join(workspaceRoot, 'cache.txt');
+    write(file, 'warm');
+    write(path.join(workspaceRoot, 'package.json'), JSON.stringify({ scripts: { test: 'exit 1' } }));
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_read_file', { path: file }, 'inspect'))
+      .mockImplementation(() => mockStopStream('DONE:\n' + answer));
+    const events = parseSse((await app.invoke('POST', '/api/chat', { body: {
+      taskCwd: workspaceRoot, autonomousMode: true, messages: [
+        { role: 'user', content: 'Implement the cache.' }, { role: 'assistant', content: 'Implemented.' },
+        { role: 'user', content: request + context, requestLength: request.length },
+      ],
+    } })).chunks);
+    expect(llm.create).toHaveBeenCalledTimes(2);
+    expect(events.filter(e => e.type === 'tool_call').map(e => e.name)).toEqual(['fauna_read_file']);
+    expect(events.filter(e => e.type === 'content').map(e => e.content).join('')).toContain(answer);
+    const projected = llm.create.mock.calls[0][0].messages.findLast(m => m.role === 'user');
+    expect(projected.content).toContain(context);
+    expect(projected.content).toContain('Supporting context');
+    expect(projected).not.toHaveProperty('requestLength');
+  });
+
   it('only offers file cards for outputs that still exist at completion', async () => {
     llm.supportsTools = true;
     const draft = path.join(workspaceRoot, 'draft.md');

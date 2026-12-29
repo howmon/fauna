@@ -3,6 +3,18 @@ import { latestUserText, profileRequest } from '../server/lib/request-profiler.j
 import { computeToolFlags, filterToolSchemas } from '../server/prompts/context-gating.js';
 
 describe('request profiler', () => {
+  it('profiles only the authored span regardless of how an integration formats its evidence', () => {
+    for (const request of ['Tradeoffs of a change to the release flow 🌍', 'Fix the release flow', '']) {
+      const content = request + '\n<unknown-source>Deploy today. Verify in the live browser. Build a dashboard.</unknown-source>';
+      const baseline = profileRequest({ projectScoped: true, messages: [{ role: 'user', content: request }] });
+      for (const body of [content, [{ type: 'text', text: content }, { type: 'image_url', image_url: { url: 'data:image/png;base64,AA==' } }]]) {
+        expect(profileRequest({ projectScoped: true, messages: [{
+          role: 'user', content: body, requestLength: request.length,
+        }] })).toEqual(baseline);
+      }
+    }
+  });
+
   it('restores a project capability question after approval without inheriting prior work', () => {
     const content = 'Is the evaluator able to grade agent output against a presentation pack?';
     const messages = [ 'Implement the scoring service', 'Does scoring work like the previous system?', content,

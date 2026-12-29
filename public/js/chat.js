@@ -1270,6 +1270,7 @@ async function sendConversationMessage(conv, opts) {
   var userMsg = {
     role: 'user',
     content: apiContent,
+    requestLength: text.length,
     turnIntent: turnIntent,
     _displayText: displayContent,
     images: pendingImages.length ? pendingImages : undefined,
@@ -1386,7 +1387,7 @@ async function runMultiChipComposition(agentNames, userMessage, conv, attachment
   if (state.currentId !== conv.id || conv._streaming) return showToast('Conversation changed. Your message was not sent.');
 
   // Show the user message in chat
-  var userMsg = { role: 'user', content: content, images: pendingImages.length ? pendingImages : undefined, timestamp: Date.now() };
+  var userMsg = { role: 'user', content: content, requestLength: userMessage.length, images: pendingImages.length ? pendingImages : undefined, timestamp: Date.now() };
   conv.messages.push(userMsg);
 
   saveConversations();
@@ -1532,7 +1533,7 @@ async function runMultiChipComposition(agentNames, userMessage, conv, attachment
       headers: { 'Content-Type': 'application/json' },
       signal: abortCtrl.signal,
       body: JSON.stringify({
-        messages: [{ role: 'user', content: userContent }],
+        messages: [{ role: 'user', content: userContent, requestLength: task.length }],
         model: execution.model,
         projectId: execution.projectId,
         projectContextIds: execution.contextIds,
@@ -2194,9 +2195,9 @@ async function streamResponse(conv, execution, queuedItem) {
             type: 'image_url',
             image_url: { url: 'data:' + img.mime + ';base64,' + img.base64, detail: 'high' }
           }));
-          return { role: m.role, content: parts, activity: m.activity };
+          return { role: m.role, content: parts, requestLength: m.requestLength, activity: m.activity };
         }
-        return { role: m.role, content: m.images?.length ? (m.content || '') + '\n[earlier image; use local asset references when available]' : m.content, activity: m.activity };
+        return { role: m.role, content: m.images?.length ? (m.content || '') + '\n[earlier image; use local asset references when available]' : m.content, requestLength: m.requestLength, activity: m.activity };
       });
 
     // ── Figma-agent inline override ──────────────────────────────────────
@@ -2225,7 +2226,7 @@ async function streamResponse(conv, execution, queuedItem) {
               'Read-only Dev Mode tools (get_code, get_metadata, get_design_context, get_screenshot) are for INSPECTION only — they are NEVER the final answer. ' +
               'If figma_execute is genuinely unavailable, say so in one sentence and stop. Otherwise: call figma_execute now.';
             if (typeof _last.content === 'string') {
-              messages[_lastIdx] = { role: 'user', content: _last.content + _override };
+              messages[_lastIdx] = { ..._last, content: _last.content + _override };
             } else if (Array.isArray(_last.content)) {
               var _newContent = _last.content.slice();
               var _textIdx = _newContent.findIndex(function(c){ return c && c.type === 'text'; });
@@ -2234,7 +2235,7 @@ async function streamResponse(conv, execution, queuedItem) {
               } else {
                 _newContent.unshift({ type: 'text', text: _override });
               }
-              messages[_lastIdx] = { role: 'user', content: _newContent };
+              messages[_lastIdx] = { ..._last, content: _newContent };
             }
           }
         }
@@ -2247,6 +2248,7 @@ async function streamResponse(conv, execution, queuedItem) {
     // Extract user text from last user message for keyword-gated context injection
     var lastUserMsg = conv.messages.slice().reverse().find(function(m) { return m.role === 'user'; });
     var userText = lastUserMsg ? (typeof lastUserMsg.content === 'string' ? lastUserMsg.content : (lastUserMsg.content.find(function(c){ return c.type === 'text'; }) || {}).text || '') : '';
+    if (Number.isSafeInteger(lastUserMsg?.requestLength)) userText = userText.slice(0, lastUserMsg.requestLength);
     var _userHasUrl = /\bhttps?:\/\/\S+/i.test(userText);
     var _userHasFigmaUrl = /\bhttps?:\/\/(?:www\.)?figma\.com\/(?:design|file|proto|board)\//i.test(userText);
     // Client-side context gating: skip ~5-7k tokens of capability prose on trivial turns

@@ -3,6 +3,15 @@ import { buildTaskRequirements, isImplementationIntent } from '../server/lib/tas
 import { profileRequest } from '../server/lib/request-profiler.js';
 
 describe('task requirements', () => {
+  it('does not resume the previous task for an attachment-only turn', () => {
+    const result = buildTaskRequirements([
+      { role: 'user', content: 'Implement the cache' },
+      { role: 'assistant', content: 'Implemented.' },
+      { role: 'user', content: 'Continue. Deploy it.', requestLength: 0 },
+    ]);
+    expect(result).toMatchObject({ intent: '', state: { continuation: false, goal: '', requirements: [] } });
+  });
+
   it('resumes the matching phase goal without adopting unrelated implementation work', () => {
     const goal = 'Implement all eight remediation phases';
     const resume = 'Resume remediation phase execution';
