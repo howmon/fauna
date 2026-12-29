@@ -807,8 +807,10 @@ describe('conversation viewport lifecycle', () => {
     try {
       const current = await fixture({ count: 30, existingPage: application ? await application.firstWindow() : undefined });
       page = current.page;
-      const source = Array.from({ length: 236 }, (_, index) =>
-        'Response line ' + index + ': ' + 'Full response text remains available. '.repeat(3)).join('\n\n');
+      const paragraphs = Array.from({ length: 236 }, (_, index) =>
+        'Response line ' + index + ': ' + 'Full response text remains available. '.repeat(3));
+      const example = '```json\n' + JSON.stringify([1, 2, 3, 4, 5, 6, 7, 8], null, 2) + '\n```';
+      const source = [paragraphs[0], '---', example, '---', ...paragraphs.slice(1)].join('\n\n');
       await page.evaluate(content => {
         const message = { role: 'assistant', content };
         getConv('one').messages.push(message);
@@ -824,6 +826,8 @@ describe('conversation viewport lifecycle', () => {
       }, source);
       await settle(page);
       expect(await page.locator('.long-response-content').isVisible()).toBe(false);
+      expect(await page.locator('.long-response-details').evaluate(el =>
+        el.parentElement.querySelectorAll(':scope > hr, :scope > .cot-block').length)).toBe(0);
       expect(await page.locator('.long-response-details').evaluate(disclosure => disclosure.getBoundingClientRect().height)).toBeLessThan(100);
       await page.locator('.long-response-action').click();
       await settle(page);
@@ -832,6 +836,7 @@ describe('conversation viewport lifecycle', () => {
       expect(await page.locator('.long-response-content').isVisible()).toBe(true);
       expect(await page.locator('.long-response-content').evaluate(content => content.getBoundingClientRect().height)).toBeGreaterThan(100);
       expect(await page.locator('.long-response-content').textContent()).toContain('Response line 235:');
+      expect(await page.locator('.long-response-content > hr + .cot-block + hr').count()).toBe(1);
       expect(await page.locator('.long-response-toggle').evaluate(button =>
         button.getAttribute('aria-controls') === button.parentElement.querySelector('.long-response-content').id)).toBe(true);
       await page.locator('.long-response-toggle').press('Space');
@@ -845,6 +850,7 @@ describe('conversation viewport lifecycle', () => {
       await settle(page);
       expect(await page.locator('.long-response-toggle').getAttribute('aria-expanded')).toBe('true');
       expect(await page.locator('.long-response-content').isVisible()).toBe(true);
+      expect(await page.locator('.long-response-content > hr').count()).toBe(2);
       expect(current.errors).toEqual([]);
     } finally {
       if (page) await page.close();

@@ -723,7 +723,8 @@ function wrapInActivityDetails(msgEl) {
           }).join('') + '</div>';
       }
     }
-    wrapGroupInCOT([pre], LANG_ICONS[lang] || 'ti-code', label);
+    var codeGroup = wrapGroupInCOT([pre], LANG_ICONS[lang] || 'ti-code', label);
+    if (lang !== 'shell-output') codeGroup.classList.add('response-code');
     if (urlsAbove) {
       // Insert the URL row immediately BEFORE the freshly wrapped details so
       // it's always visible without expanding the pill.
@@ -754,6 +755,7 @@ function wrapGroupInCOT(elements, icon, label) {
   details.appendChild(content);
   elements[0].parentNode.insertBefore(details, elements[0]);
   elements.forEach(function(el) { content.appendChild(el); });
+  return details;
 }
 
 // Compatibility aliases for older call sites/extensions.
@@ -765,7 +767,7 @@ function compactProcessClusters(msgEl) {
   if (!msgEl) return;
   var body = msgEl.querySelector('.msg-body');
   if (!body) return;
-  var selectors = '.cot-pill,.cot-block,.wf-block,.shell-exec-block,.figma-exec-block,.ba-block';
+  var selectors = '.cot-pill,.cot-block:not(.response-code),.wf-block,.shell-exec-block,.figma-exec-block,.ba-block';
   var containers = [body].concat(Array.from(body.querySelectorAll('.prose,.cot-block-content')));
   containers.forEach(function(container) {
     if (!container || container.closest('.process-cluster')) return;
@@ -830,8 +832,9 @@ function compactLongAssistantMessage(msgEl, sourceText) {
   ].join(',');
   var children = Array.from(body.children || []);
   var movable = children.filter(function(child) {
-    if (!child || !child.textContent || !child.textContent.trim()) return false;
-    return !(child.matches && child.matches(preserveSelector));
+    // Dividers and fenced examples belong with the prose, not the activity timeline.
+    if (child.matches('hr, .response-code')) return true;
+    return !!child.textContent.trim() && !child.matches(preserveSelector);
   });
   if (!movable.length) return;
 
