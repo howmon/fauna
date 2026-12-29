@@ -13,6 +13,21 @@ const stylesSource = fs.readFileSync(path.join(root, 'public/css/styles.css'), '
 const markdownSource = fs.readFileSync(path.join(root, 'public/js/markdown.js'), 'utf8');
 
 describe('assistant activity timeline', () => {
+  it('reports an empty stream without mislabeling interactive or cancelled turns', () => {
+    const finalize = chatSource.slice(chatSource.indexOf('buffer = _canonicalAssistantContent(buffer);'),
+      chatSource.indexOf('// Always save the AI message'));
+    const context = { buffer: '', conv: {}, _canonicalAssistantContent: text => text, _taskOutcome: null,
+      _streamErrorCode: null, _taskResultContent: '', _activityEntries: [], _streamWidgets: [] };
+    for (const conv of [{ _cancelled: true }, { _waitingForUserAction: { kind: 'interactive' } }]) {
+      const paused = { ...context, conv };
+      vm.runInNewContext(finalize, paused);
+      expect(paused.buffer).toBe('');
+    }
+    vm.runInNewContext(finalize, context);
+    expect(context.buffer).toContain('without an answer');
+    expect(context._taskOutcome).toMatchObject({ status: 'BLOCKED', code: 'empty_stream' });
+  });
+
   it('retains late command failures after the live output view fills up', () => {
     const entry = { output: '' };
     const context = { _currentActivityEntry: entry, _activityEntryByCallId: { late: entry },

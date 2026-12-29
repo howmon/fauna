@@ -30,6 +30,26 @@ function loadExportHarness() {
 }
 
 describe('conversation transcript export', () => {
+  it('keeps pre-stream errors visible and exports diagnostics without consuming SSE conflicts', async () => {
+    const source = fs.readFileSync(path.join(process.cwd(), 'public/js/chat.js'), 'utf8');
+    const failure = vm.runInNewContext(source.slice(source.indexOf('async function chatResponseFailure'),
+      source.indexOf('async function streamResponse')) + '\nchatResponseFailure');
+    const result = await failure(Response.json({ code: 'scope_selection_required',
+      error: 'Choose a destination before creating or modifying files', unrelated: 'private' }, { status: 400 }));
+    const bundle = loadExportHarness()({ id: 'rejected', messages: [
+      { role: 'assistant', content: result.content, taskOutcome: result.outcome },
+    ] });
+    expect(bundle.messages[0].content).toContain('HTTP 400');
+    expect(bundle.messages[0].content).toContain('Choose a destination');
+    expect(bundle.messages[0].taskOutcome).toEqual({ status: 'BLOCKED', code: 'scope_selection_required', httpStatus: 400 });
+    expect(JSON.stringify(bundle)).not.toContain('private');
+    const conflict = new Response('data: {"type":"error","code":"duplicate_run"}\n\n',
+      { status: 409, headers: { 'Content-Type': 'text/event-stream; charset=utf-8' } });
+    expect(await failure(conflict)).toBeNull();
+    expect(conflict.bodyUsed).toBe(false);
+    expect((await failure(new Response(null, { status: 204 }))).outcome.status).toBe('BLOCKED');
+  });
+
   it('filters runtime controls, reindexes messages, and excludes global debug logs', () => {
     const build = loadExportHarness();
     const bundle = build({

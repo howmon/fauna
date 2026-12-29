@@ -194,15 +194,20 @@ export function asksAboutPriorTurns(messages) {
     && /^(?:why did (?:it|this|that|you|we)|what|how come (?:it|this|that|you|we)) (?:take|took|need|needed|require|required|waste|wasted|spend|spent) (?:so long|so much time|(?:so many|several|\w+) (?:turns?|attempts?|retries|rounds?|minutes?))(?: to (?:do|finish|complete)(?: (?:it|this|that))?)?[.!? ]*$/i.test(request);
 }
 
+function capabilityQuestion(text) {
+  return /^(?:does|is|are|has|can(?!\s+(?:you|we|i)\b))\s+\S/i.test(text);
+}
+
 export function isProjectChange(text) {
   if (explicitlyReadOnly(text)) return false;
   if (phaseExecution.test(text)) return true;
   if (/^(?:(?:please|can you|could you|would you)\s+)?(?:resume|continue|finish|complete)\s+(?:implementing\b|(?:[\w./-]+\s+){0,12}(?:implementation|migration|refactor(?:ing)?|integration)(?=\s*[,;.!?]|$))/i.test(text)) return true;
   const inspection = /^(?:(?:please|can you|could you|would you)\s+)?(?:check|inspect|investigate|review|verify|debug|test|compare)\b/i.test(text);
-  if (inspection || READ_ONLY_FOLLOWUP.test(text) || roleQuestion(text)) {
+  if (inspection || READ_ONLY_FOLLOWUP.test(text) || roleQuestion(text) || capabilityQuestion(text)) {
     // "Check and fix" is a directive; "How do I add and remove roles?" is not.
     const boundary = inspection ? /[.!?;,]\s+|\n+|\b(?:and|then)\s+/i
-      : /[.!?;]\s+|\n+|\b(?:and|then|,)\s+(?=(?:please|can you|could you|would you)\s+)/i;
+      : capabilityQuestion(text) ? /[.!?;,]\s+|\n+|\bthen\s+|\band\s+(?=please\b)/i
+        : /[.!?;]\s+|\n+|\b(?:and|then|,)\s+(?=(?:please|can you|could you|would you)\s+)/i;
     return text.split(boundary).slice(1).some(clause => TASK_START.test(clause.trim()) || /^(?:please )?(?:patch|rebuild|scaffold)\b/i.test(clause.trim()));
   }
   return /^(?:(?:please|can you|could you|would you)\s+)?make\s+(?:it|this|that|them|everything|(?:all |the |our )?(?:app|application|services?|endpoints?|platform|system))(?:\s+all)?\s+(?:api[- ](?:backed|first|driven)|backed by (?:an? |the )?apis?|use (?:an? |the )?apis?)\b/i.test(text)
@@ -210,7 +215,13 @@ export function isProjectChange(text) {
 }
 
 export function inspectionOnly(text) {
-  return (roleQuestion(text) || READ_ONLY_FOLLOWUP.test(text)) && !isProjectChange(text);
+  return (roleQuestion(text) || READ_ONLY_FOLLOWUP.test(text) || capabilityQuestion(text)) && !isProjectChange(text);
+}
+
+export function sourceAssessment(text) {
+  return (capabilityQuestion(text) || /^(?:please\s+)?(?:compare|explain|describe|summarize|what|how|why)\b/i.test(text))
+    && !isProjectChange(text)
+    && !/\b(?:run|execute|rerun|verify|validate|test|benchmark|deploy|build|install|fix|implement|patch|submit|save|export|send|publish)\b/i.test(text);
 }
 
 export function isImplementationIntent(text) {
@@ -327,7 +338,7 @@ export function buildTaskRequirements(messages = [], stored = null, pendingTask 
   let taskStart = 0;
   for (let index = 0; index < retained.length; index++) {
     const request = retained[index];
-    if (!TASK_REFINEMENT.test(request) && (isImplementationIntent(request) || READ_ONLY_FOLLOWUP.test(request)
+    if (!TASK_REFINEMENT.test(request) && (isImplementationIntent(request) || READ_ONLY_FOLLOWUP.test(request) || capabilityQuestion(request)
       || displayMismatch(request) || submissionFailure(request) || (localPage(request) && /\b404\b/.test(request)))) taskStart = index;
   }
   const feature = featureIntent(messages, stored);

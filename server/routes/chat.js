@@ -108,7 +108,7 @@ import { buildDesignTaskContext } from '../../design-prompts.js';
 import { formatImageAssetContext, persistConversationImageAssets } from '../lib/attachment-assets.js';
 import { projectCapabilities } from '../lib/capability-projection.js';
 import { correctedPreflight, deploymentObservation, detectAutoVerifyCommand, documentCheckFiles, emptySearch, endsWithPhpUnit, failedPhpUnitInvocation, resolveBrowserExtensionRoot, resolveVerificationRoot, validationCommandKeys } from '../../lib/verification-command.js';
-import { ACTION_APPROVALS, asksAboutPriorTurns, browserFollowUp, buildTaskRequirements, explicitlyReadOnly, isImplementationIntent, isLocalDisplayDefect, isStatusQuestion, orchestrationApproval, reportedPageIssue, requestText, resumeAfterToolFailure, submissionFailure, TASK_FIDELITY_RULES } from '../lib/task-requirements.js';
+import { ACTION_APPROVALS, asksAboutPriorTurns, browserFollowUp, buildTaskRequirements, explicitlyReadOnly, isImplementationIntent, isLocalDisplayDefect, isStatusQuestion, orchestrationApproval, reportedPageIssue, requestText, resumeAfterToolFailure, sourceAssessment, submissionFailure, TASK_FIDELITY_RULES } from '../lib/task-requirements.js';
 import { createDefectEvidence } from '../lib/defect-evidence.js';
 import { executableOnPath, freshGradleReport, isFocusedTestCommand, phpTestPreflight, testIdentity, scenarioHints } from '../lib/scenario-tests.js';
 import { getWorkspaceIndexAsync } from '../../lib/workspace-index.js';
@@ -1771,9 +1771,25 @@ export function registerChatRoute(app, {
         && !statusOnlyTurn && !isCLI && !noTools && !isProjectSearch;
       const inspectNetwork = httpDiagnosis && !/\b(?:logs? only|only (?:check |read )?(?:the )?(?:storage )?logs?|(?:do not|don't|no|without).{0,24}browser)\b/i.test(taskRequirements.intent);
       const reportedUrl = httpDiagnosis && (taskRequirements.state.submissionTarget || taskRequirements.intent.match(/https?:\/\/[^\s?#]+/i)?.[0]);
-      const resumedWork = taskRequirements.state.continuation && previousRun?.taskContext?.goal === taskRequirements.state.goal
+      const assessment = !!(taskCwd || projectId) && !isDelegation && !bodyHeadlessTask && !isProjectSearch && !investigation && !httpDiagnosis
+        && taskRequirements.readOnly && sourceAssessment(taskRequirements.intent) && !req.body.requireBrowserVerification;
+      let resumedWork = taskRequirements.state.continuation && (previousRun?.taskContext?.goal === taskRequirements.state.goal
+        || (assessment && approval && previousRun?.taskContext?.intent === taskRequirements.intent))
         ? unfinished : null;
-      if (projectChat && (approval || resumeAfterToolFailure(taskRequirements.state.currentRequest)) && !taskRequirements.readOnly
+      // Older pauses marked every workspace write as code, even when the effect ledger recorded only documentation.
+      if (assessment && resumedWork?.changed && resumedWork.actionLimit && !previousRun.taskContext.continuation) {
+        const events = runStore.events(previousRun.id, { limit: 5000 });
+        const effects = events.filter(event => event.type === 'tool.effect').map(event => event.data.observedEffect);
+        if (events.length < 5000 && effects.some(effect => effect?.effect === 'workspace_write')
+          && effects.every(effect => effect?.effect === 'none' || (effect?.effect === 'workspace_write'
+            && deriveValidationRequirements({ observedEffect: effect }).qa.reason === 'documentation_only'))) {
+          resumedWork = { ...resumedWork, changed: false };
+        }
+      }
+      if (assessment && taskRequirements.state.continuation) {
+        requestProfile = profileRequest({ messages: [{ role: 'user', content: taskRequirements.intent }], noTools, projectScoped: !!(taskCwd || projectId) });
+        if (durableRunId) runStore.update(durableRunId, { requestProfile });
+      } else if (projectChat && (approval || resumeAfterToolFailure(taskRequirements.state.currentRequest)) && !taskRequirements.readOnly
         && isImplementationIntent(taskRequirements.intent)) {
         // Older runs may have classified the unfinished implementation as conversation.
         requestProfile = profileRequest({ messages: [{ role: 'user', content: taskRequirements.intent }], projectScoped: true });
@@ -3480,6 +3496,8 @@ export function registerChatRoute(app, {
       let qaRan = false;
       let qaResultSummary = null;
       let codeMutationUsed = false;
+      let validationRetries = 0;
+      let assessmentCorrectionUsed = false;
       const failedValidations = new Map();
       const preflightRetries = new Map();
       const planFailures = new Map();
@@ -3635,7 +3653,7 @@ export function registerChatRoute(app, {
       }
       const projectImplementation = !appBuild && projectToolsAvailable && ['conversation', 'engineering'].includes(requestProfile.taskKind)
         && isImplementationIntent(taskRequirements.intent);
-      const _writeIntentTurn = !resumedWork?.changed && !(isolateContext && noTools) && !taskRequirements.readOnly && !_inlineMediaTurn && (uiImplementation || projectImplementation || /\b(?:fix|fixes|fixed|implement|(?:finish|complete)\s+(?:[\w-]+\s+){0,8}implementation|resolve|repair|patch|update|change|modify|edit|write|create|add|remove|delete|hide|replace|refactor|migrate|install|extract|port|integrate|copy|move|bring|seed|seeding|populate|insert|build\s+out|make\s+(?:all|the|this)|proceed|resume(?:\s+(?:the|this))?\s+(?:implementation|seeding|migration|update|work)|rewrite|rebuild|regenerate|generate|scaffold|produce|draft|assemble|compose|render(?:\s+out)?)\b/i.test(
+      const _writeIntentTurn = !requestProfile.inlineDraft && !resumedWork?.changed && !(isolateContext && noTools) && !taskRequirements.readOnly && !_inlineMediaTurn && (uiImplementation || projectImplementation || /\b(?:fix|fixes|fixed|implement|(?:finish|complete)\s+(?:[\w-]+\s+){0,8}implementation|resolve|repair|patch|update|change|modify|edit|write|create|add|remove|delete|hide|replace|refactor|migrate|install|extract|port|integrate|copy|move|bring|seed|seeding|populate|insert|build\s+out|make\s+(?:all|the|this)|proceed|resume(?:\s+(?:the|this))?\s+(?:implementation|seeding|migration|update|work)|rewrite|rebuild|regenerate|generate|scaffold|produce|draft|assemble|compose|render(?:\s+out)?)\b/i.test(
         registryRepair ? '' : (!isDelegation ? taskRequirements.intent : _lastUserQuery) || '',
       ));
       const _mustExecuteZeroToolIntent = /\b(?:seed|seeding|populate|insert)\b|\bresume(?:\s+(?:the|this))?\s+(?:implementation|seeding|migration|update|work)\b/i.test(
@@ -3750,7 +3768,7 @@ export function registerChatRoute(app, {
           if (FILE_OBSERVATION_TOOLS.has(name)) toolCallsSeen.delete(key);
         }
       };
-      const invalidateVerification = (files = []) => {
+      const invalidateVerification = (files = [], requiresQA = true) => {
         if (appReceipt) {
           appReceipt = null;
           if (durableRunId) runStore.update(durableRunId, { appBuild: null });
@@ -3768,7 +3786,8 @@ export function registerChatRoute(app, {
           persistTaskCoverage();
         }
         if (projectId && workItemId) setWorkItemVerification(projectId, workItemId, null);
-        codeMutationUsed = true;
+        codeMutationUsed ||= requiresQA;
+        validationRetries = 0;
         validationToolUsed = false;
         qaRan = false;
         qaResultSummary = null;
@@ -3880,7 +3899,9 @@ export function registerChatRoute(app, {
         && ['fauna_read_file', 'fauna_file_search', 'fauna_grep'].includes(resumedWork.pendingTool)) {
         addCatalogTools([resumedWork.pendingTool]);
       }
-      if (approval) allMessages.push({ role: 'system', content:
+      if (assessment) allMessages.push({ role: 'system', content:
+        'Answer the capability or comparison question from relevant source evidence. Do not create a report file, install dependencies or run unrelated suites. Distinguish source findings from live verification. If an optional probe fails, disclose the limitation and deliver the supported findings without repeating equivalent checks.' });
+      else if (approval) allMessages.push({ role: 'system', content:
         'Action budget extended. Resume the unfinished task with the next relevant tool now. Do not repeat completed edits. Existing permissions and verification requirements still apply.' });
       if (autonomousMode) {
         console.log('[chat] autonomousMode=on (projectId=' + (projectId || 'none') + ') caps: tools=unlimited continues=' + MAX_CONTINUES + ' halfStop=' + MAX_HALF_STOP_NUDGES);
@@ -3979,7 +4000,9 @@ export function registerChatRoute(app, {
       };
       // A failed probe does not invalidate independent findings for an informational answer.
       let inspectionSucceeded = false;
-      const answeringQuestion = requestProfile.turnIntent === 'answer' && !requiresImplementation && !approval;
+      const answeringQuestion = requestProfile.turnIntent === 'answer' && !requiresImplementation && (!approval || assessment);
+      const assessmentOnly = () => assessment && !codeMutationUsed && !resumedWork?.changed && !browserVerificationRequired
+        && !taskCoverage?.hasItems() && !taskPlan?.items?.length && !qaCommand;
       const hasDoneEvidence = () => qaRan || deployResultSummary?.ok || validationToolUsed
         || ((!!batchReceipt || seedChecked) && !codeMutationUsed && !browserVerificationRequired)
         || (answeringQuestion && inspectionSucceeded && !codeMutationUsed && !browserVerificationRequired)
@@ -5335,6 +5358,9 @@ export function registerChatRoute(app, {
                     ? '\n[Host] Isolated assertion failed. Compare the values against the report; this is not live verification.'
                     : '\n[Host] The command failed without a matching assertion. Inspect the runner error or truncated output. Do not claim reproduction or a passing check.';
                 }
+                if (validationCommand && toolFailed && assessmentOnly() && inspectionSucceeded) {
+                  toolContent += '\n[Host] This optional check failed. Answer from the inspected sources now, state the limitation and do not claim tests passed. Do not install dependencies or substitute another suite.';
+                }
                 if (((requiresImplementation && codeMutationUsed) || (resumedWork?.changed && projectImplementation && !taskRequirements.readOnly))
                   && !toolFailed && !postHooks.blocked
                   && (toolName === 'fauna_read_file' || (runsCommand && !validationCommand && _isReadOnlyShellCommand(args.command)))) {
@@ -5491,8 +5517,8 @@ export function registerChatRoute(app, {
                   mutatingToolUsed = true;
                   runtimeVerificationUsed = false;
                   verificationCwd = resolveVerificationRoot(verificationProjectRoot, [...changedVerificationFiles]);
-                  invalidateVerification(observedEffect.changedFiles);
                   const requirements = deriveValidationRequirements({ observedEffect, explicitBrowser: browserVerificationForced });
+                  invalidateVerification(observedEffect.changedFiles, requirements.qa.status === 'required');
                   validationState.require(requirements.qa);
                   validationState.require(requirements.browser);
                   const pulledSources = buildShell && /(?:^|\n|&&)\s*git\s+(?:pull|merge|switch|checkout)\s/.test(args.command);
@@ -5990,7 +6016,9 @@ export function registerChatRoute(app, {
             && !requiredInputActionFromText(assistantText);
           const needsAction = promisedAt === toolCallCount || (taskRequirements.state.retry && !toolCallCount && !appReceipt)
             || endsWithForwardPromise(assistantText);
-          const failedValidation = failedValidations.values().next().value;
+          const optionalFailure = assessmentOnly() && inspectionSucceeded && failedValidations.size > 0;
+          const validationClaim = optionalFailure && /\b(?:all (?:the )?(?:tests|checks)|the (?:test suite|suite)|pytest|unittest)\s+(?:(?:all|have|has|are|is)\s+)*(?:pass(?:ed|ing)?|green|successful)\b/i.test(visible);
+          const failedValidation = optionalFailure ? null : failedValidations.values().next().value;
           const scenarioStalled = scenario && projectHasSources && !requiresUserActionThisTurn && !browserAccessBlocked && !toolsLockedForFinalResponse
             && params.tools?.length && !codeMutationUsed && !scenarioCheckAttempted
             && (investigation?.recreate || (investigation && (!sourceInspected || /^BLOCKED:/im.test(visible)))
@@ -6017,7 +6045,7 @@ export function registerChatRoute(app, {
             appReceipt = null;
             if (durableRunId) runStore.update(durableRunId, { appBuild: null });
           }
-          const verificationCommand = qaCommand || ((!appReceipt || buildSourceEdited) && (codeMutationUsed || (autonomousMode && (_projectRecord?.rootPath || taskCwd)))
+          const verificationCommand = qaCommand || ((!appReceipt || buildSourceEdited) && (codeMutationUsed || (!assessment && autonomousMode && (_projectRecord?.rootPath || taskCwd)))
             ? detectAutoVerifyCommand(verificationCwd) : null);
           if (!assistantText.trim() && pendingCalls.length === 0 && !streamUsage && !finishReason) {
             if (noOutputStreamRetries < 1) {
@@ -6435,14 +6463,24 @@ export function registerChatRoute(app, {
                 retry('QA_FAIL', 'Completion verification FAILED. Fix and retry or report BLOCKED: with actual error.', details);
               }
             }
+          } else if (optionalFailure && (validationClaim || /^BLOCKED\s*:/i.test(visible)) && !assessmentCorrectionUsed) {
+            assessmentCorrectionUsed = true;
+            retry('ASSESSMENT', 'Report the supported source findings and the failed optional check. Do not claim the suite passed or run more commands.');
+          } else if (validationClaim) {
+            const error = 'The optional check failed. A passing test result could not be confirmed.';
+            send({ type: 'error', code: 'unsupported_validation_claim', error });
+            send({ type: 'task_result', status: 'BLOCKED', content: error });
+            send({ type: 'done', finish_reason: 'verification_missing' });
+            continueLoop = false;
           } else if (completionRequested && (failedValidation || (!validationToolUsed
             && (needsValidation || (_writeIntentTurn && !managementMutationUsed && mutatingToolUsed && !seedChecked))))
-            && recovery.count('VALIDATE') < 2) {
+            && validationRetries < 2) {
+            validationRetries++;
             retry('VALIDATE', failedValidation
               ? 'The check failed: ' + failedValidation + '. Fix and rerun or report BLOCKED: with cause.'
               : 'You made a concrete change, but you have not validated it. Run a focused check now.');
             // keep continueLoop = true
-          } else if (completionRequested && needsValidation && (failedValidation || !validationToolUsed) && recovery.count('VALIDATE') >= 2) {
+          } else if (completionRequested && needsValidation && (failedValidation || !validationToolUsed) && validationRetries >= 2) {
             const error = failedValidation ? 'Completion blocked: check failed: ' + failedValidation
               : 'Completion blocked: code changed but no successful post-edit validation was run. Configure a verification command or run the relevant project checks.';
             qaResultSummary = { ok: false, error };
@@ -6501,7 +6539,7 @@ export function registerChatRoute(app, {
               send({ type: 'done', finish_reason: 'empty_response' });
               continueLoop = false;
             }
-          } else if (toolCallCount > 0 && assistantText.trim() && halfStopNudgeCount < MAX_HALF_STOP_NUDGES && HALF_STOP_RE.test(assistantText) && !/^\s*(?:BLOCKED|NEEDS-INPUT)\s*:/i.test(assistantText)) {
+          } else if (!assessment && toolCallCount > 0 && assistantText.trim() && halfStopNudgeCount < MAX_HALF_STOP_NUDGES && HALF_STOP_RE.test(assistantText) && !/^\s*(?:BLOCKED|NEEDS-INPUT)\s*:/i.test(assistantText)) {
             // Codex-style persistence: the model used tools and then ended its turn by
             // asking the user whether to continue. Inject a synthetic nudge and re-loop
             // so the model finishes the task without bouncing back to the user.
@@ -6510,7 +6548,7 @@ export function registerChatRoute(app, {
             console.log('[chat] half-stop detected');
             retry('ACTION_REQUIRED', 'Continue the original task with tools. Verify before summarizing.');
             // keep continueLoop = true
-          } else if (assistantText.trim() && halfStopNudgeCount < MAX_HALF_STOP_NUDGES && EXPLICIT_OFFER_RE.test(assistantText) && !/^\s*(?:BLOCKED|NEEDS-INPUT)\s*:/i.test(assistantText)) {
+          } else if (!assessment && assistantText.trim() && halfStopNudgeCount < MAX_HALF_STOP_NUDGES && EXPLICIT_OFFER_RE.test(assistantText) && !/^\s*(?:BLOCKED|NEEDS-INPUT)\s*:/i.test(assistantText)) {
             // Explicit-offer stop: model said "if you want, I can now X" or "I can now produce Y"
             // without prior server tool calls (e.g. after analysing browser-ext snapshot data).
             // Fire the same nudge regardless of toolCallCount — user should never need to type "proceed".
@@ -6738,6 +6776,9 @@ export function registerChatRoute(app, {
               requiresUserActionThisTurn = pause ? { ...modelRequiredInput, pauseId: pause.id } : modelRequiredInput;
               send({ type: 'requires_user_action', action: requiresUserActionThisTurn });
             }
+            if (optionalFailure && completionRequested && !requiresUserActionThisTurn) {
+              assistantText += '\n\nAn optional check failed. These findings are based on inspection, not a passing test. See Activity for details.';
+            }
             const finalMarker = autonomousMode
               ? (requiresUserActionThisTurn ? 'NEEDS-INPUT' : detectedFinalMarker) : null;
 
@@ -6828,7 +6869,7 @@ export function registerChatRoute(app, {
               blockedEvidenceNudgeFired = true;
               console.log('[chat] autonomous: BLOCKED without blocker evidence — nudging once');
               retry('BLOCKER', 'BLOCKED: without concrete blocker evidence. Attempt if safe; cite failure or use NEEDS-INPUT: for a required decision.');
-            } else if (autonomousMode && finalMarker === 'DONE' && deployCommand && !deployRan) {
+            } else if (autonomousMode && finalMarker === 'DONE' && deployCommand && !deployRan && (!assessment || codeMutationUsed)) {
               // DONE: with no QA configured but a deploy gate exists.
               const deployFailed = await tryDeployGate();
               if (deployFailed) {

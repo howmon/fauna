@@ -502,6 +502,27 @@ describe('POST /api/chat lifecycle hooks', () => {
     expect(runStore.get('resume-upload').status).toBe('completed');
   });
 
+  it('drafts an illustrated letter in packaged chat without a destination and retains the image on retry', async () => {
+    vi.stubEnv('FAUNA_SMART_AGENT_V2', '1');
+    llm.vision = true;
+    onTestFinished(() => { vi.unstubAllEnvs(); llm.vision = false; });
+    registerChatRoute(app, { ...makeDeps(workspaceRoot), workspaceRoot: path.join(workspaceRoot, 'app.asar') });
+    const request = 'Create an end of contract letter for Alex, ending Dec 30, 2026. Please include a thank you for their service';
+    const answer = 'Dear Alex, your contract ends December 30, 2026. Thank you for your service.';
+    llm.create.mockResolvedValueOnce(mockStopStream('')).mockImplementation(() => mockStopStream(answer));
+    const res = await app.invoke('POST', '/api/chat', { body: { conversationId: 'letter',
+      messages: [{ role: 'user', turnIntent: 'execute', content: request, images: [{ mime: 'image/png', base64: 'aGk=' }] }] } });
+    expect(res.statusCode).toBe(200);
+    expect(parseSse(res.chunks)).toContainEqual(expect.objectContaining({ type: 'content', content: answer }));
+    expect(llm.create).toHaveBeenCalledTimes(2);
+    for (const [params] of llm.create.mock.calls) {
+      expect(JSON.stringify(params.messages)).toContain('data:image/png;base64,aGk=');
+    }
+    const file = await app.invoke('POST', '/api/chat', { body: {
+      messages: [{ role: 'user', content: 'Write a letter and save it to letter.md' }] } });
+    expect(file.body.code).toBe('scope_selection_required');
+  });
+
   it('fails visibly instead of saving a blank success after repeated metadata-only replies', async () => {
     llm.supportsTools = true;
     const runStore = createRunStore({ configDir: workspaceRoot });
@@ -2439,6 +2460,84 @@ describe('POST /api/chat lifecycle hooks', () => {
     } })).chunks);
     expect(events.some(event => event.type === 'content' || event.checkStatus)).toBe(false);
     expect(events).toContainEqual(expect.objectContaining({ type: 'done', finish_reason: 'implementation_incomplete' }));
+  });
+
+  it.each(['direct', 'approved', 'legacy pause', 'explicit test', 'code edit', 'no evidence', 'false pass'])('scopes failed checks to the requested assessment: %s', async kind => {
+    vi.stubEnv('FAUNA_SMART_AGENT_V2', '1');
+    onTestFinished(() => vi.unstubAllEnvs());
+    llm.supportsTools = true;
+    const project = path.join(workspaceRoot, 'project');
+    const file = path.join(project, 'resolver.py');
+    write(file, 'def resolve(): return "custom grader"');
+    const runStore = createRunStore({ configDir: workspaceRoot });
+    const actionLimiter = new SessionActionLimiter({ maxActions: 2 });
+    const approved = kind === 'approved' || kind === 'legacy pause';
+    registerChatRoute(app, { ...makeDeps(workspaceRoot), runStore, ...(approved ? { actionLimiter } : {}) });
+    const question = 'Is the platform able to evaluate agent output against presentation packs?';
+    const messages = [{ role: 'user', content: 'Does scoring work like the other platform?' },
+      { role: 'user', content: kind === 'explicit test' ? question + ' Run the Python tests.' : question }];
+    if (approved) {
+      llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_read_file', { path: file }, 'read'))
+        .mockResolvedValueOnce(mockToolCallStream('fauna_write_file', { path: path.join(project, 'assessment.md'), content: '# Assessment\n' }, 'report'))
+        .mockResolvedValueOnce(mockToolCallStream('fauna_read_file', { path: path.join(project, 'assessment.md') }, 'review'))
+        .mockResolvedValueOnce(mockStopStream('Waiting for approval.'));
+      const paused = await app.invoke('POST', '/api/chat', { body: {
+        taskCwd: project, conversationId: 'assessment', runId: 'first', messages,
+      } });
+      const action = parseSse(paused.chunks).find(e => e.type === 'requires_user_action').action;
+      const first = runStore.get('first');
+      expect(first.unfinished.changed).toBe(false);
+      if (kind === 'legacy pause') {
+        runStore.update('first', { unfinished: { ...first.unfinished, changed: true },
+          taskContext: { ...first.taskContext, goal: messages[0].content, requirements: messages.map(m => m.content) } });
+      }
+      messages.splice(0, messages.length, { role: 'user', content: action.options.find(o => o.id === 'allow-more').response });
+      llm.create.mockReset();
+    }
+    if (kind !== 'no evidence') llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_read_file', { path: file }, 'source'));
+    if (kind === 'direct' || kind === 'code edit') llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_write_file', {
+      path: kind === 'direct' ? path.join(project, 'assessment.md') : file, content: '# Assessment\n',
+    }, 'report'));
+    const execute = vi.spyOn(shellRunner, 'runShell').mockResolvedValue({
+      ok: false, exitCode: 5, stdout: '', stderr: 'Ran 0 tests\nNO TESTS RAN', cwd: workspaceRoot,
+    });
+    const answer = kind === 'false pass' ? 'DONE: All tests passed.' : 'DONE: The resolver selects a custom grader. No built-in integration was found.';
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_shell_exec', {
+      command: 'python3 -m unittest discover -s tests -p test_grading_resolver.py',
+    }, 'probe')).mockImplementation(() => mockStopStream(answer));
+    const events = parseSse((await app.invoke('POST', '/api/chat', { body: {
+      autonomousMode: true, taskCwd: project, conversationId: 'assessment', runId: 'assessment', messages,
+    } })).chunks);
+    expect(events.find(e => e.type === 'tool_activity_result' && e.callId === 'probe')).toMatchObject({ status: 'failed' });
+    const optional = kind === 'direct' || approved;
+    expect(events.find(e => e.type === 'task_result')?.status).toBe(optional ? 'DONE' : 'BLOCKED');
+    const content = events.filter(e => e.type === 'content').map(e => e.content).join('');
+    if (optional) {
+      expect(content).toContain(answer);
+      expect(content).toContain('optional check failed');
+      expect(execute).toHaveBeenCalledTimes(1);
+      expect(llm.create).toHaveBeenCalledTimes(kind === 'direct' ? 4 : 3);
+    } else expect(content).not.toContain(answer);
+  });
+
+  it('does not renew required validation retries for unrelated successful inspections', async () => {
+    vi.stubEnv('FAUNA_SMART_AGENT_V2', '1');
+    onTestFinished(() => vi.unstubAllEnvs());
+    llm.supportsTools = true;
+    vi.spyOn(shellRunner, 'runShell').mockResolvedValue({ ok: false, exitCode: 1, stdout: '', stderr: 'failed', cwd: workspaceRoot });
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_shell_exec', { command: 'python3 -m pytest' }, 'suite'));
+    for (let i = 0; i < 3; i++) {
+      const file = path.join(workspaceRoot, `note-${i}.txt`);
+      write(file, `Unrelated note ${i}`);
+      llm.create.mockResolvedValueOnce(mockStopStream('All tests passed.'))
+        .mockResolvedValueOnce(mockToolCallStream('fauna_read_file', { path: file }, 'note-' + i));
+    }
+    llm.create.mockImplementation(() => mockStopStream('All tests passed.'));
+    const events = parseSse((await app.invoke('POST', '/api/chat', { body: {
+      taskCwd: workspaceRoot, messages: [{ role: 'user', content: 'Run the Python tests.' }],
+    } })).chunks);
+    expect(events).toContainEqual(expect.objectContaining({ type: 'task_result', status: 'BLOCKED' }));
+    expect(llm.create).toHaveBeenCalledTimes(6);
   });
 
   it.each(['search', 'query', 'failed only'])('keeps independent inspection evidence after a failed probe: %s', async strategy => {

@@ -10,6 +10,8 @@ Streaming AI with real shell, browser, Figma, file editing, voice, video, and a 
 
 ## Features
 
+In a standalone chat, ask Fauna to draft a letter or memo directly in the conversation without selecting a folder. Explicit file writes still require a destination. Chat rejections and empty replies show an error rather than a blank message. Exported transcripts include the failure code and HTTP status when available.
+
 **Chat recovery.** Reopening a desktop chat reconnects to its saved run instead of submitting the prompt again. General settings let you opt into recovery after updates or after updates and Quit, and prevent idle sleep while plugged in or always during chat. Both options default to off. Automatic restart is limited to compatible, checkpointed turns before any potentially mutating action. Check **Runs** for interrupted work and pending permissions. Local execution pauses during sleep and stops when Fauna quits. See [recovery scope and limitations](docs/engineering/persistent-agent-runtime.md).
 
 **Models** — GitHub Copilot, OpenAI, Anthropic, Google. Plus any OpenAI-compatible `/v1` (Ollama, LM Studio, llama.cpp, vLLM, NVIDIA NIM, Groq, Together, Fireworks, DeepInfra, Mistral, DeepSeek, OpenRouter). Switch mid-conversation; per-conversation system prompts and thinking budgets.
@@ -120,7 +122,9 @@ The initial release uses interval-based scheduling, not RRULE/timezone windows; 
 
 **Test-backed completion** — Chat coding changes and Kanban runs execute existing project tests before accepting completion. Kanban uses `card.verifyCommand`, then `project.qa.command`, then detected tests (`test:ci`, `test:unit`, `test`, installed Vitest, or pytest). Chat uses project/task QA or the same detected tests. Tests run outside watch mode with `CI=1`; output and exit codes appear in the activity stream. Later file edits invalidate a pass. Failures are fed back for repair and rechecking; repeated failures block completion. Kanban cards without a verifier, or with a failed/crashed verifier, stay in Review rather than automatically becoming Done. Humans can still override ordinary board status; Factory completion requires its independent proof. Documentation-only and conversational turns do not need tests.
 
-Diagnostic shell output discarded to `/dev/null` or forwarded between file descriptors (for example `2>/dev/null` or `2>&1`) does not count as a code edit or trigger automatic project tests. Actual project-file writes still invalidate verification and require a fresh check, including commands that also discard diagnostic output.
+Project comparisons and capability questions can be answered from inspected sources, including after an action-limit pause. A failed optional test stays visible in Activity and is disclosed with the answer. It does not invalidate independent source findings. Explicit test requests, configured QA and code changes still require verification.
+
+Diagnostic shell output discarded to `/dev/null` or forwarded between file descriptors (for example `2>/dev/null` or `2>&1`) does not count as a code edit or trigger automatic project tests. Code changes still invalidate verification and require a fresh check, including commands that also discard diagnostic output.
 
 Status questions, including named topics such as “where are we in the security fixes”, use recorded progress without resuming implementation or starting QA. A later “continue” resumes the original task without adding progress questions to its requirements. Failed plan checks include the original working directory and a bounded, redacted command so recovery does not depend on retrieving an expired call ID. When a completed plan keeps repeating checks, Fauna requests a final answer without tools and applies the normal completion checks to that answer.
 

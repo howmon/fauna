@@ -1,4 +1,4 @@
-import { buildTaskRequirements, contextualDisplayDefect, contextualDisplayInvestigation, contextualHttpReport, explicitlyReadOnly, featureIntent, inspectionOnly, isImplementationIntent, isProjectChange, isStatusQuestion, orchestrationApproval, projectUiTask, requestText, resumeAfterToolFailure, submissionFailure } from './task-requirements.js';
+import { buildTaskRequirements, contextualDisplayDefect, contextualDisplayInvestigation, contextualHttpReport, explicitlyReadOnly, featureIntent, inspectionOnly, isImplementationIntent, isProjectChange, isStatusQuestion, orchestrationApproval, projectUiTask, requestText, resumeAfterToolFailure, sourceAssessment, submissionFailure } from './task-requirements.js';
 
 import { appBuildRequest } from './app-build.js';
 
@@ -50,11 +50,17 @@ function classifyTaskKind(text, previousTask, turnIntent) {
   return 'conversation';
 }
 
+function inlineDraft(text) {
+  return /^(?:(?:can|could|would) you\s+)?(?:please\s+)?(?:create|write|draft|compose|generate|prepare|rewrite)\s+(?:[\w'-]+\s+){0,9}(?:letter|memo|email|message|speech|poem|essay|story|announcement|reply|paragraph)\b/i.test(text)
+    && !/\b(?:save|export|download|attach|send|publish|submit|implement|install|deploy|file|folder|directory|repository|code|script|component|function|class|generator|api|pdf|docx?|markdown|html|word document)\b|\.\w{1,5}\b|[\\/]/i.test(text);
+}
+
 export function profileRequest({ messages = [], previousTask = null, noTools = false, stored = null, projectScoped = false } = {}) {
   const httpReport = contextualHttpReport(messages, stored);
   const latest = requestText(latestUserText(messages));
+  const drafting = !projectScoped && inlineDraft(latest);
   const resumed = projectScoped && (resumeAfterToolFailure(latest) || orchestrationApproval(messages)) && buildTaskRequirements(messages, stored);
-  const text = httpReport || (resumed && !resumed.readOnly && isImplementationIntent(resumed.intent) ? resumed.intent : latest);
+  const text = httpReport || (resumed && (sourceAssessment(resumed.intent) || (!resumed.readOnly && isImplementationIntent(resumed.intent))) ? resumed.intent : latest);
   const feature = featureIntent(messages, stored);
   const uiTask = projectScoped && !noTools && !httpReport && !EXTERNAL_WRITE_RE.test(text) && projectUiTask(messages, stored);
   const appBuild = projectScoped && !noTools && !explicitlyReadOnly(text) && appBuildRequest(text);
@@ -66,14 +72,15 @@ export function profileRequest({ messages = [], previousTask = null, noTools = f
   const experiment = !noTools && !investigation && !displayDefect && !httpReport &&
     /\b(?:experiments?|benchmark(?:s|ing)?)\b/i.test(text);
   const runExperiment = experiment && /^(?:please\s+)?(?:run|perform|conduct|benchmark)\b/i.test(text);
-  const turnIntent = isStatusQuestion(latest) ? 'status'
+  const turnIntent = drafting ? 'answer' : isStatusQuestion(latest) ? 'status'
     : explicitlyReadOnly(text) || (inspectionOnly(text) && !investigation && !runExperiment) ? 'answer' : feature ? (feature === 'plan' ? 'answer' : 'execute')
     : investigation ? (investigation.prepareForm ? 'execute' : 'answer') : displayDefect || runExperiment || projectChange ? 'execute' : httpReport ? 'answer' : classifyTurnIntent(text, previousTask);
   const localOnly = /\b(?:offline|local only|no (?:web|internet|external|research)|without (?:the )?(?:web|internet|external)|do not search|don't search)\b/i.test(text);
   const literature = !noTools && !displayDefect && !httpReport && !investigation && LITERATURE_RE.test(text) && !localOnly;
-  const taskKind = feature || uiTask || projectChange || displayDefect || httpReport || investigation || runExperiment || submissionFailure(text) ? 'engineering'
+  const taskKind = drafting ? 'conversation' : feature || uiTask || projectChange || displayDefect || httpReport || investigation || runExperiment || submissionFailure(text) ? 'engineering'
     : literature ? (turnIntent === 'execute' && ENGINEERING_RE.test(text) ? 'engineering' : 'research')
-      : classifyTaskKind(text, previousTask, turnIntent);
+      : projectScoped && sourceAssessment(text) && !BROWSER_RE.test(text) && !RESEARCH_RE.test(text) ? 'conversation'
+        : classifyTaskKind(text, previousTask, turnIntent);
   const mutating = turnIntent === 'execute';
   const freshness = LIVE_RE.test(text) ? 'live'
     : TODAY_RE.test(text) ? 'today'
@@ -97,6 +104,7 @@ export function profileRequest({ messages = [], previousTask = null, noTools = f
 
   return Object.freeze({
     turnIntent,
+    ...(drafting ? { inlineDraft: true } : {}),
     ...(appBuild ? { appBuild } : {}),
     ...(uiTask && !investigation && !displayDefect ? { uiTask } : {}),
     ...(feature ? { feature } : {}),

@@ -1622,6 +1622,27 @@ async function runMultiChipComposition(agentNames, userMessage, conv, attachment
   }
 }
 
+async function chatResponseFailure(response) {
+  var type = (response.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+  // Busy and duplicate-run rejections also carry queue instructions over SSE.
+  if (response.body && type === 'text/event-stream') return null;
+  var code = response.ok ? 'invalid_chat_response' : 'chat_http_error';
+  var message = response.ok ? 'Fauna received no chat stream.' : 'Chat request failed.';
+  if (type === 'application/json' && response.body) {
+    try {
+      var data = await response.json();
+      if (typeof data?.code === 'string' && /^[\w-]{1,64}$/.test(data.code)) code = data.code;
+      var detail = data?.error?.message || data?.error || data?.message;
+      if (typeof detail === 'string' && detail.trim()) message = detail.trim().slice(0, 500);
+    } catch (error) {
+      if (error.name !== 'SyntaxError') throw error;
+      message = 'Fauna received an invalid JSON response.';
+    }
+  }
+  return { content: 'Error (HTTP ' + response.status + '): ' + message,
+    outcome: { status: 'BLOCKED', code, httpStatus: response.status } };
+}
+
 async function streamResponse(conv, execution, queuedItem) {
   var convId = conv.id;
   if (getConv(convId) !== conv) return dbg('Skipped stream for removed conversation', 'warn');
@@ -1762,6 +1783,8 @@ async function streamResponse(conv, execution, queuedItem) {
   var _activityTickTimer = null;
   var _processDurationSeconds = null;
   var _taskOutcome = null;
+  var _streamErrorCode = null;
+  var _taskResultContent = '';
   if (isActive() && typeof resetDesignArtifactState === 'function') resetDesignArtifactState();
 
   function _clearStreamWatchdog() {
@@ -2428,6 +2451,14 @@ async function streamResponse(conv, execution, queuedItem) {
       return;
     }
     dbg('◀ fetch status=' + response.status, response.ok ? 'ok' : 'err');
+    var rejection = await chatResponseFailure(response);
+    if (rejection) {
+      if (!ownsRun() || conv._cancelled) return;
+      buffer = rejection.content;
+      _taskOutcome = rejection.outcome;
+      conv._activeRunId = null;
+      return;
+    }
 
     var reader  = response.body.getReader();
     var decoder = new TextDecoder();
@@ -2458,8 +2489,8 @@ async function streamResponse(conv, execution, queuedItem) {
           pendingRunEventId = Number(line.slice(3).trim()) || pendingRunEventId;
           continue;
         }
-        if (!line.startsWith('data: ')) continue;
-        var raw = line.slice(6);
+        if (!line.startsWith('data:')) continue;
+        var raw = line.slice(5).trimStart();
         if (raw === '[DONE]') continue;
         try {
           var evt = JSON.parse(raw);
@@ -2503,7 +2534,14 @@ async function streamResponse(conv, execution, queuedItem) {
           }
 
           if (evt.type === 'content')   { _clearToolStatuses(); buffer += evt.content; _syncPublicReasoningSummary(); if (_hasVisibleAssistantStreamContent()) _finalizeReasoningPhase(); tokenCount++; if (tokenCount === 1) dbg('first token received', 'ok'); if (tokenCount % 25 === 0) dbg('stream chunk: tokens=' + tokenCount + ' buffer=' + buffer.length + 'ch elapsed=' + (Date.now() - _streamStartedAt) + 'ms lastChunk=' + (evt.content || '').length + 'ch', 'info'); if (isActive() && typeof processDesignStreamChunk === 'function') processDesignStreamChunk(evt.content, buffer); scheduleRender(); }
-          if (evt.type === 'error')     { _stopReasoningTicker(); _clearToolStatuses(); dbg('SSE error: ' + evt.error, 'err'); buffer += '\n\n' + (evt.code === 'verification_failed' ? '> **Check incomplete:** ' : 'Error: ') + evt.error; scheduleRender(); }
+          if (evt.type === 'error') {
+            _streamErrorCode = evt.code || 'chat_stream_error';
+            buffer += '\n\n' + (evt.code === 'verification_failed' ? '> **Check incomplete:** ' : 'Error: ') + (evt.error || 'Chat request failed.');
+            _stopReasoningTicker();
+            _clearToolStatuses();
+            dbg('SSE error: ' + evt.error, 'err');
+            scheduleRender();
+          }
           if (evt.type === 'notice')    { dbg('notice: ' + (evt.message || ''), 'warn'); _showInlineNotice(evt.message || '', evt.action); }
           if (evt.type === 'reasoning') {
             if (!_reasoning) _reasoning = { startedAt: Date.now() };
@@ -2873,7 +2911,10 @@ async function streamResponse(conv, execution, queuedItem) {
             if (typeof saveConversations === 'function') saveConversations();
             dbg('conversation waiting for user action: ' + (conv._waitingForUserAction.kind || 'interactive'), 'info');
           }
-          if (evt.type === 'task_result') _taskOutcome = { status: evt.status, checkStatus: evt.checkStatus };
+          if (evt.type === 'task_result') {
+            _taskOutcome = { status: evt.status, checkStatus: evt.checkStatus };
+            _taskResultContent = typeof evt.content === 'string' ? evt.content : '';
+          }
           if (evt.type === 'file_edits_summary' && Array.isArray(evt.files) && evt.files.length > 0) {
             // Show the Keep / Undo / View all edits bar above the composer
             conv._fileEdits = evt.files;
@@ -2881,6 +2922,7 @@ async function streamResponse(conv, execution, queuedItem) {
             if (execution.projectId && execution.projectId === state.activeProjectId && typeof window.refreshProjectFileTree === 'function') window.refreshProjectFileTree();
           }
           if (evt.type === 'done') {
+            if (evt.finish_reason === 'empty_response') _streamErrorCode = 'empty_response';
             conv.lastRunId = evt.runId || conv._activeRunId || conv.lastRunId;
             conv._activeRunId = null;
             _syncPublicReasoningSummary();
@@ -3021,6 +3063,17 @@ async function streamResponse(conv, execution, queuedItem) {
       });
     }
     buffer = _canonicalAssistantContent(buffer);
+    if (_streamErrorCode) {
+      _taskOutcome = { ..._taskOutcome, status: 'BLOCKED', code: _streamErrorCode };
+      if (response && !response.ok) _taskOutcome.httpStatus = response.status;
+    }
+    if (!buffer.trim() && !conv._cancelled && !conv._waitingForUserAction && !_streamWidgets.length) {
+      if (_taskResultContent.trim()) buffer = _taskResultContent;
+      else if (!_activityEntries.length || _taskOutcome?.status === 'BLOCKED') {
+        buffer = 'Error: The chat stream ended without an answer. Retry the message to continue.';
+        _taskOutcome = { status: 'BLOCKED', code: _streamErrorCode || 'empty_stream' };
+      }
+    }
 
     // Always save the AI message regardless of which conv is active
     var aiMsg = { role: 'assistant', content: buffer, timestamp: Date.now(), turnId: conv._activeTurnId || null };

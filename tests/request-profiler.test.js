@@ -3,6 +3,16 @@ import { latestUserText, profileRequest } from '../server/lib/request-profiler.j
 import { computeToolFlags, filterToolSchemas } from '../server/prompts/context-gating.js';
 
 describe('request profiler', () => {
+  it('restores a project capability question after approval without inheriting prior work', () => {
+    const content = 'Is the evaluator able to grade agent output against a presentation pack?';
+    const messages = [ 'Implement the scoring service', 'Does scoring work like the previous system?', content,
+      '[Fauna orchestration approval: session] Continue the unfinished task without an action limit for this session.',
+    ].map(text => ({ role: 'user', content: text }));
+    expect(profileRequest({ projectScoped: true, messages })).toMatchObject({ text: content, taskKind: 'conversation', turnIntent: 'answer', toolsAllowed: true });
+    expect(profileRequest({ projectScoped: true, messages: [{ role: 'user', content: content + ' Implement it.' }] }))
+      .toMatchObject({ turnIntent: 'execute', taskKind: 'engineering' });
+  });
+
   it('treats a branch pull and package as execution, not a request to edit code', () => {
     const profile = content => profileRequest({ projectScoped: true, messages: [{ role: 'user', content }] });
     const goal = 'pull in the most recent from fature/ArchV3 branch and build .app';
