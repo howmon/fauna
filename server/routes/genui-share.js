@@ -269,5 +269,9 @@ export function registerGenUiShareRoutes(app, { faunaConfigDir, port, appDir } =
     _shares,
     _subscribers,
     _scheduleSnapshot,
+    _cancelSnapshot() {
+      clearTimeout(_saveTimer);
+      _saveTimer = null;
+    },
   };
 }

@@ -11,7 +11,6 @@ import path from 'node:path';
 import express from 'express';
 import { registerGenUiShareRoutes } from '../server/routes/genui-share.js';
 
-const _home = process.env.HOME || os.homedir();
 let _tmpCfg;
 let _server;
 let _baseUrl;
@@ -50,7 +49,7 @@ async function _del(url) {
 }
 
 beforeEach(async () => {
-  _tmpCfg = fs.mkdtempSync(path.join(_home, '.fauna-genui-share-test-'));
+  _tmpCfg = fs.mkdtempSync(path.join(os.tmpdir(), '.fauna-genui-share-test-'));
   const app = express();
   app.use(express.json({ limit: '5mb' }));
   _handles = registerGenUiShareRoutes(app, { faunaConfigDir: _tmpCfg, port: 0 });
@@ -65,7 +64,8 @@ beforeEach(async () => {
 
 afterEach(async () => {
   if (_server) await new Promise(r => _server.close(r));
-  try { fs.rmSync(_tmpCfg, { recursive: true, force: true }); } catch (_) {}
+  _handles._cancelSnapshot();
+  fs.rmSync(_tmpCfg, { recursive: true, force: true });
 });
 
 describe('POST /api/genui/share', () => {
@@ -223,7 +223,7 @@ describe('snapshot persistence', () => {
     await new Promise(r => _server.close(r));
     const app2 = express();
     app2.use(express.json({ limit: '5mb' }));
-    registerGenUiShareRoutes(app2, { faunaConfigDir: _tmpCfg });
+    _handles = registerGenUiShareRoutes(app2, { faunaConfigDir: _tmpCfg });
     await new Promise(resolve => {
       _server = app2.listen(0, '127.0.0.1', () => {
         _baseUrl = 'http://127.0.0.1:' + _server.address().port;

@@ -88,7 +88,7 @@ beforeEach(() => {
   });
 });
 afterEach(() => {
-  try { fs.rmSync(_tmpRoot, { recursive: true, force: true }); } catch (_) {}
+  fs.rmSync(_tmpRoot, { recursive: true, force: true });
 });
 afterAll(() => { fs.rmSync(_testHome, { recursive: true, force: true }); });
 

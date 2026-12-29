@@ -6,8 +6,9 @@ import path from 'path';
 import { resolveWorkspaceContext } from '../lib/workspace-context.js';
 
 describe('resolveWorkspaceContext', () => {
-  it('treats a Fauna project as a workspace', () => {
-    const root = fs.mkdtempSync(path.join(os.homedir(), 'fauna-ws-project-'));
+  it('treats a Fauna project as a workspace', ({ onTestFinished }) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'fauna-ws-project-'));
+    onTestFinished(() => fs.rmSync(root, { recursive: true, force: true }));
     fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({ scripts: { test: 'vitest', build: 'vite build' } }), 'utf8');
     const ctx = resolveWorkspaceContext({
       project: {
@@ -30,8 +31,9 @@ describe('resolveWorkspaceContext', () => {
     expect(ctx.validation.map(v => v.command)).toContain('npm run build');
   });
 
-  it('treats non-project conversations as document/global work contexts', () => {
-    const dir = fs.mkdtempSync(path.join(os.homedir(), 'fauna-ws-doc-'));
+  it('treats non-project conversations as document/global work contexts', ({ onTestFinished }) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fauna-ws-doc-'));
+    onTestFinished(() => fs.rmSync(dir, { recursive: true, force: true }));
     const doc = path.join(dir, 'brief.md');
     fs.writeFileSync(doc, '# Brief\n', 'utf8');
     const ctx = resolveWorkspaceContext({
