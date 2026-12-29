@@ -318,7 +318,7 @@ describe('chat.js result-guarantee guards', () => {
     // Wire the helper into the tool-result mutation tracker so figma-only
     // sessions no longer misfire, and browser sessions get proper mutation
     // credit for click/navigate/type.
-    expect(chatSource).toMatch(/if\s*\(\s*_isMutatingBrowserAction\(\s*toolName\s*,\s*args\s*\)\s*\)\s*\{\s*mutatingToolUsed\s*=\s*true/);
+    expect(chatSource).toMatch(/if\s*\(\s*_isMutatingBrowserAction\(\s*toolName\s*,\s*args\s*\)\s*\)\s*\{\s*otherMutationUsed\s*=\s*true/);
   });
 
   it('half-stop / forward-promise / widget-claim guards respect BLOCKED / NEEDS-INPUT sentinel', () => {

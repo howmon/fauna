@@ -1301,6 +1301,7 @@ export function registerChatRoute(app, {
     }
     let verificationCwd = verificationProjectRoot;
     const changedVerificationFiles = new Set();
+    const createdThisTurn = new Set();
     let verificationRevision = 0;
     const deploymentReports = [];
     let appReceipt = null;
@@ -3503,7 +3504,8 @@ export function registerChatRoute(app, {
       // (same 30-page docx transcript, indices 9 and 11). One retry only, with
       // tool_choice pinned to force a real mutation.
       let declaredWorkNudgeFired = false;
-      let mutatingToolUsed = false;
+      let otherMutationUsed = false;
+      const hasMutation = () => otherMutationUsed || changedVerificationFiles.size > 0;
       let validationToolUsed = false;
       let runtimeVerificationUsed = false;
       // Hand-authored-circuit verifier state. If the model emits an <svg> for a
@@ -4030,7 +4032,7 @@ export function registerChatRoute(app, {
         && /did not provide|not (?:available|exposed|exposing)|unavailable|only (?:read|search)|no (?:file[- ]?(?:edit|writ)|shell)|can(?:not|['’]t) (?:edit|write)/i.test(text);
       const requiredInputActionFromText = (text) => {
         const scopedClarification = taskRequirements.state.ambiguousFollowUp
-          && !mutatingToolUsed && /\?/.test(String(text || ''));
+          && !hasMutation() && /\?/.test(String(text || ''));
         if (finalStatusFromText(text) !== 'NEEDS-INPUT' && !scopedClarification) return null;
         const prompt = String(text || '')
           .replace(MARKER_RE, '')
@@ -4050,7 +4052,7 @@ export function registerChatRoute(app, {
         changed: codeMutationUsed || resumedWork?.changed, uncertain: uncertainWorkspaceEffect,
         browserRequired: browserVerificationRequired, checksRequired: qaCommand || uiVerification,
         planned: taskCoverage?.hasItems() || taskPlan?.items?.length || appBuild || approval || investigation || _inlineMediaTurn,
-        actionTaken: mutatingToolUsed,
+        actionTaken: hasMutation(),
       });
       const answeringQuestion = requestProfile.turnIntent === 'answer' && !requiresImplementation && (!approval || assessment);
       const assessmentOnly = () => assessment && !contract().needsChecks && !taskCoverage?.hasItems() && !taskPlan?.items?.length;
@@ -4438,7 +4440,7 @@ export function registerChatRoute(app, {
         efficiency.modelRounds++;
         if (durableRunId) runStore.append(durableRunId, 'prompt.projection', { round: efficiency.modelRounds, ...projection, ...requestSize });
         _traceModelSend(efficiency.modelRounds - 1, params.messages, params.tools);
-        if (canCheckpoint && !requiresUserActionThisTurn && !codeMutationUsed && !mutatingToolUsed && !blockedResult) {
+        if (canCheckpoint && !requiresUserActionThisTurn && !codeMutationUsed && !hasMutation() && !blockedResult) {
           const checkpoint = buildRunCheckpoint(runStore.get(durableRunId), {
             observations: checkpointObservations, outputs: checkpointOutputs,
             coverage: taskCoverage?.report({ shadow: true }),
@@ -5158,11 +5160,11 @@ export function registerChatRoute(app, {
               if (toolName === 'fauna_manage' && toolFailed) managementFailureMessage = activityResult.summary || 'Fauna management was not authorized.';
               if (toolName === 'fauna_manage' && !toolFailed && isTelegramManagementMutation(args.action)) {
                 managementMutationUsed = true;
-                mutatingToolUsed = true;
+                otherMutationUsed = true;
               }
               if (!toolFailed) {
                 if (MUTATING_TOOLS.has(toolName)) {
-                  mutatingToolUsed = true;
+                  if (!shouldObserveWorkspace) otherMutationUsed = true;
                   runtimeVerificationUsed = false;
                 }
                 if (!smartAgentV2 && FILE_MUTATION_TOOLS.has(toolName)) {
@@ -5194,7 +5196,7 @@ export function registerChatRoute(app, {
                     uiChangeDetected ||= isUiChange(args?.command, [args?.command || '']);
                     browserVerification = null;
                     persistBrowserVerification();
-                    mutatingToolUsed = true;
+                    otherMutationUsed = true;
                     runtimeVerificationUsed = false;
                     if (!changedVerificationFiles.size) {
                       const commandCwd = commandWorkingDirectory(args?.command, args?.cwd || verificationProjectRoot);
@@ -5206,7 +5208,7 @@ export function registerChatRoute(app, {
                   if (validationCommand && (endsWithPhpUnit(args.command) || documentCheckFiles(args.command) || !/[;|`]|(?:^|\s)#|\$\(/.test(args.command))) validationToolUsed = true;
                 }
                 if (_isMutatingBrowserAction(toolName, args)) {
-                  mutatingToolUsed = true;
+                  otherMutationUsed = true;
                   runtimeVerificationUsed = false;
                 }
                 if (_isRuntimeVerificationTool(toolName, args)) runtimeVerificationUsed = true;
@@ -5259,7 +5261,7 @@ export function registerChatRoute(app, {
                     if (toolFailed || /->whereIn\(/.test(args.command)) seedChecked = false;
                     if (!toolFailed && seedReadback(pendingSeed, args.command, observed)) {
                       seedChecked = true;
-                      mutatingToolUsed = true;
+                      otherMutationUsed = true;
                       toolContent += '\n[Host] Expected record counts observed. Report these separately from preservation checks; do not claim unchanged data without a baseline.';
                     }
                   }
@@ -5507,7 +5509,7 @@ export function registerChatRoute(app, {
               if (documentCall && !toolFailed) {
                 documentReceipt = JSON.parse(originalToolContent).result;
                 observedEffect = { effect: 'document_created', changedFiles: [documentReceipt.path] };
-                mutatingToolUsed = true;
+                otherMutationUsed = true;
                 if (durableRunId) runStore.update(durableRunId, { documentReceipt });
               }
               if (toolName === 'fauna_write_file' || toolName === 'fauna_write_files') {
@@ -5584,17 +5586,27 @@ export function registerChatRoute(app, {
                 const workspaceAfter = await snapshotWorkspace(taskScope.root).catch(() => null);
                 observedEffect = observeWorkspaceEffect(workspaceBefore, workspaceAfter);
                 if (observedEffect.effect === 'workspace_write') {
-                  for (const file of observedEffect.changedFiles) changedVerificationFiles.add(path.resolve(taskScope.root, file));
-                  mutatingToolUsed = true;
+                  // Only cancel a creation when complete observations prove the path
+                  // was absent before its first change and is absent again.
+                  for (const file of observedEffect.changedFiles) {
+                    const absolute = path.resolve(taskScope.root, file);
+                    if (!changedVerificationFiles.has(absolute) && !workspaceBefore.entries.has(file)) createdThisTurn.add(absolute);
+                    if (createdThisTurn.has(absolute) && !workspaceAfter.entries.has(file)) {
+                      changedVerificationFiles.delete(absolute);
+                      createdThisTurn.delete(absolute);
+                    } else changedVerificationFiles.add(absolute);
+                  }
                   runtimeVerificationUsed = false;
                   verificationCwd = resolveVerificationRoot(verificationProjectRoot, [...changedVerificationFiles]);
-                  const requirements = deriveValidationRequirements({ observedEffect, explicitBrowser: browserVerificationForced });
+                  const changedFiles = [...changedVerificationFiles].map(file => path.relative(taskScope.root, file));
+                  const requirements = deriveValidationRequirements({ observedEffect: { changedFiles }, explicitBrowser: browserVerificationForced });
+                  codeMutationUsed = requirements.qa.status === 'required';
                   invalidateVerification(observedEffect.changedFiles, requirements.qa.status === 'required');
                   validationState.require(requirements.qa);
                   validationState.require(requirements.browser);
                   const pulledSources = buildShell && /(?:^|\n|&&)\s*git\s+(?:pull|merge|switch|checkout)\s/.test(args.command);
                   if (appBuild && !pulledSources && !packaging) buildSourceEdited = true;
-                  if (!pulledSources) uiChangeDetected ||= requirements.browser.status === 'required';
+                  if (!pulledSources) uiChangeDetected = displayDefect || requirements.browser.status === 'required';
                   browserVerification = null;
                   updateBrowserRequirement();
                   persistBrowserVerification();
@@ -5604,7 +5616,7 @@ export function registerChatRoute(app, {
                   invalidateVerification([], false);
                 }
               } else if (smartAgentV2 && !toolFailed && ['external_write', 'ui_interaction'].includes(observedEffect.effect)) {
-                mutatingToolUsed = true;
+                otherMutationUsed = true;
               }
               if (appBuild && FILE_MUTATION_TOOLS.has(toolName) && !toolFailed) buildSourceEdited = true;
               if (buildShell && !toolFailed) {
@@ -5620,7 +5632,7 @@ export function registerChatRoute(app, {
                   if (durableRunId) runStore.update(durableRunId, { appBuild: appReceipt });
                   if (appReceipt) {
                     validationToolUsed = true;
-                    mutatingToolUsed = true;
+                    otherMutationUsed = true;
                     roundAdvanced = true;
                     allMessages.push({ role: 'system', content: `Fresh app bundle verified: ${JSON.stringify(appReceipt)}. Finish the plan and report the result. This is not signature, notarization or test evidence.` });
                   } else {
@@ -6103,7 +6115,7 @@ export function registerChatRoute(app, {
             && !statusOnlyTurn && !isOrchestratorTurn && !isProjectSearch && !isCLI && !toolsLockedForFinalResponse
             && params.tools?.length && /^BLOCKED\s*:/im.test(visible)
             && /\b(?:DOM|browser|form|evaluate|payload|network|4\d\d|5\d\d)\b/i.test(visible);
-          const pendingPlanItems = taskPlan && (approval || autonomousMode || mutatingToolUsed || resumedWork
+          const pendingPlanItems = taskPlan && (approval || autonomousMode || hasMutation() || resumedWork
             || taskPlan.items.some(item => item.dependsOn?.length))
             ? taskPlan.items.filter(item => !['completed', 'cancelled'].includes(item.status)) : [];
           const needsValidation = codeMutationUsed || uncertainWorkspaceEffect || resumedWork?.changed || failedValidation;
@@ -6563,7 +6575,7 @@ export function registerChatRoute(app, {
             send({ type: 'done', finish_reason: 'verification_missing' });
             continueLoop = false;
           } else if (completionRequested && (failedValidation || (!validationToolUsed
-            && (needsValidation || (_writeIntentTurn && !documentReceipt && !managementMutationUsed && mutatingToolUsed && !seedChecked))))
+            && (needsValidation || (_writeIntentTurn && !documentReceipt && !managementMutationUsed && hasMutation() && !seedChecked))))
             && validationRetries < 2) {
             validationRetries++;
             retry('VALIDATE', failedValidation
@@ -6606,7 +6618,7 @@ export function registerChatRoute(app, {
             }
           } else if (completionRequested && (autonomousMode || (requiresImplementation && !noTools) || (params.tools?.length && inspectionOnlyNudges > 0))
             && _writeIntentTurn && !existingBehavior && !batchReceipt
-            && (!managementToolUsed || codeMutationUsed) && !mutatingToolUsed) {
+            && (!managementToolUsed || codeMutationUsed) && !hasMutation()) {
             if (batchUpdate) {
               const error = 'The application did not return a checked batch outcome. Inspect current state before retrying; the write may already have happened.';
               send({ type: 'task_result', status: 'BLOCKED', content: error });
@@ -6672,7 +6684,7 @@ export function registerChatRoute(app, {
             completionRequested && outcome.recoverChange && !declaredWorkNudgeFired &&
             (!managementToolUsed || codeMutationUsed) &&
             !_inlineMediaTurn &&
-            !mutatingToolUsed &&
+            !hasMutation() &&
             assistantText.trim() &&
             !/^\s*(?:BLOCKED|NEEDS-INPUT)\s*:/i.test(assistantText) &&
             // Look ANYWHERE in the assistant text for a stated intent to build/write

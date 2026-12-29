@@ -31,6 +31,25 @@ import {
   resolveCredential,
 } from '../../credentials-store.js';
 
+function providerToolNames(tools) {
+  const names = new Map();
+  for (const { name } of tools) {
+    if (typeof name !== 'string' || !name) throw new Error('MCP server returned an unnamed tool');
+    if (/^[a-zA-Z0-9_-]{1,64}$/.test(name)) names.set(name, name);
+  }
+  const reserved = new Set(names.keys());
+  for (const { name } of tools) {
+    if (names.has(name)) continue;
+    const prefix = name.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 43);
+    const digest = createHash('sha256').update(name).digest('hex').slice(0, 16);
+    const alias = `mcp_${prefix}_${digest}`;
+    if (reserved.has(alias)) throw new Error(`Conflicting MCP tool alias: ${alias}`);
+    names.set(name, alias);
+    reserved.add(alias);
+  }
+  return names;
+}
+
 class HttpMcpClient {
   constructor(url, extraHeaders = {}) {
     this.url = url;
@@ -146,10 +165,13 @@ class HttpMcpClient {
       id: Date.now()
     }, { signal });
     if (toolsResp.error) throw new Error(toolsResp.error.message);
-    this.toolsCache = (toolsResp.result?.tools || []).map(t => ({
+    const tools = toolsResp.result?.tools || [];
+    const names = providerToolNames(tools);
+    this.originalNames = new Map([...names].map(([original, alias]) => [alias, original]));
+    this.toolsCache = tools.map(t => ({
       type: 'function',
       function: {
-        name: t.name,
+        name: names.get(t.name),
         description: t.description || '',
         parameters: t.inputSchema || { type: 'object', properties: {} }
       }
@@ -185,7 +207,7 @@ class HttpMcpClient {
     const r = await this._post({
       jsonrpc: '2.0',
       method: 'tools/call',
-      params: { name, arguments: args },
+      params: { name: this.originalNames.get(name), arguments: args },
       id: Date.now()
     });
     if (r.error) throw new Error(r.error.message);

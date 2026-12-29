@@ -2585,6 +2585,32 @@ describe('POST /api/chat lifecycle hooks', () => {
     expect(projected).not.toHaveProperty('requestLength');
   });
 
+  it.each(['temporary', 'existing', 'other edit'])('scopes verification after analysis cleanup: %s', async kind => {
+    vi.stubEnv('FAUNA_SMART_AGENT_V2', '1');
+    onTestFinished(() => vi.unstubAllEnvs());
+    llm.supportsTools = true;
+    const root = path.join(workspaceRoot, 'lookup');
+    const file = path.join(root, 'results.json');
+    write(path.join(root, 'source.js'), 'const value = 1;');
+    if (kind === 'existing') write(file, '[]');
+    if (kind === 'other edit') llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_write_file',
+      { path: path.join(root, 'source.js'), content: 'const value = 2;' }, 'edit'));
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_write_file', { path: file, content: '[42]' }, 'export'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_shell_exec', {
+        cwd: root, command: `node -e "const fs=require('fs');console.log(fs.readFileSync('results.json','utf8'));fs.unlinkSync('results.json')"`,
+      }, 'cleanup'))
+      .mockImplementation(() => mockStopStream('The matching record is 42.'));
+    const events = parseSse((await app.invoke('POST', '/api/chat', { body: {
+      taskCwd: root, messages: [{ role: 'user', content: 'Which record matches the catalog?' }],
+    } })).chunks);
+    expect(fs.existsSync(file)).toBe(false);
+    expect(JSON.stringify(llm.create.mock.calls[2][0].messages)).toContain('[42]');
+    if (kind === 'temporary') {
+      expect(llm.create).toHaveBeenCalledTimes(3);
+      expect(events.some(e => e.type === 'content' && e.content.includes('matching record'))).toBe(true);
+    } else expect(events.some(e => e.finish_reason === 'verification_missing')).toBe(true);
+  });
+
   it('only offers file cards for outputs that still exist at completion', async () => {
     llm.supportsTools = true;
     const draft = path.join(workspaceRoot, 'draft.md');

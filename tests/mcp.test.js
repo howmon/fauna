@@ -226,7 +226,9 @@ describe('custom MCP bridge', () => {
       expect(url).toBe('https://figma.example.test/mcp');
       const { id, method } = JSON.parse(opts.body);
       if (method === 'initialize') return Response.json({ jsonrpc: '2.0', id, result: {} });
-      if (method === 'tools/list') return Response.json({ jsonrpc: '2.0', id, result: { tools: [{ name: 'design_lookup' }] } });
+      if (method === 'tools/list') return Response.json({ jsonrpc: '2.0', id, result: {
+        tools: ['design_lookup', 'design.lookup', 'design/lookup', 'x'.repeat(100)].map(name => ({ name })),
+      } });
       if (method === 'tools/call') return Response.json({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: 'design' }] } });
       throw new Error('Unexpected request: ' + method);
     });
@@ -243,11 +245,17 @@ describe('custom MCP bridge', () => {
       }
       expect(fetchMock).not.toHaveBeenCalled();
       const tools = await bridge.getTools({ serverIds: ['figma'], autoStartEnabled: true, throwOnError: true });
-      expect(tools.map(t => t.function.name)).toEqual(['design_lookup']);
-      expect(await bridge.callTool('design_lookup', {}, { serverId: 'figma' })).toBe('design');
+      const names = tools.map(t => t.function.name);
+      expect(names[0]).toBe('design_lookup');
+      expect(new Set(names).size).toBe(4);
+      for (const [index, original] of ['design_lookup', 'design.lookup', 'design/lookup', 'x'.repeat(100)].entries()) {
+        expect(names[index]).toMatch(/^[A-Za-z0-9_-]{1,64}$/);
+        expect(await bridge.callTool(names[index], {}, { serverId: 'figma' })).toBe('design');
+        expect(JSON.parse(fetchMock.mock.calls.at(-1)[1].body).params.name).toBe(original);
+      }
       const calls = fetchMock.mock.calls.length;
       expect(await bridge.getTools({ cachedOnly: true, onProgress })).toEqual(tools);
-      expect((await bridge.getStatus({ includeTools: true, cachedOnly: true })).servers.find(s => s.id === 'figma').tools).toEqual(['design_lookup']);
+      expect((await bridge.getStatus({ includeTools: true, cachedOnly: true })).servers.find(s => s.id === 'figma').tools).toEqual(names);
       await expect(bridge.callTool('unknown', {})).rejects.toThrow('not found');
       await expect(bridge.callTool('design_lookup', {}, { serverId: 'music' })).rejects.toThrow('not found');
       expect(fetchMock).toHaveBeenCalledTimes(calls);
