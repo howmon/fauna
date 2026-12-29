@@ -2859,12 +2859,14 @@ function _genUiRenderElement(id, elements, store, depth) {
   // Generic display reactivity: the tree renders once, so a display element
   // whose props are bound to state (e.g. a Stat/Text/Progress/chart reading
   // {$state}/{$template}/{$cond}) would freeze at its initial value. For the
-  // whitelisted *display* types (no focusable inputs to clobber), re-resolve
-  // and repaint in place whenever state changes. Inputs manage their own
-  // two-way ($bindState) binding and are intentionally excluded.
+  // whitelisted display types, re-resolve and repaint whenever state changes.
+  // Inputs manage their own two-way ($bindState) binding and are excluded.
   if (rendered && _GENUI_REACTIVE_TYPES[el.type] &&
       (_genUiHasDynamic(el.props) || (rendered._guiChartPoints && props.selectionStatePath))) {
     var holder = rendered;
+    // Alert and List append spec children after their own display content.
+    // Keep that subtree mounted so typing preserves focus, IME and undo history.
+    var preserveChildren = children.length && (el.type === 'Alert' || el.type === 'List');
     var chartKey = rendered._guiChartPoints ? _guiChartRenderKey(props) : null;
     store.subscribe(function() {
       if (!holder || !holder.parentNode) return;
@@ -2876,11 +2878,8 @@ function _genUiRenderElement(id, elements, store, depth) {
         return;
       }
       if (holder._guiChartHideTooltip) holder._guiChartHideTooltip();
-      var kids2 = (el.children || []).map(function(cid) {
-        return _genUiRenderElement(cid, elements, store, depth + 1);
-      });
       var fresh;
-      try { fresh = renderer(el, p2, kids2, store); } catch (_) { return; }
+      try { fresh = renderer(el, p2, [], store); } catch (_) { return; }
       if (!fresh) return;
       if (fresh.style) {
         var s2 = parseInt(p2.span, 10);
@@ -2888,7 +2887,24 @@ function _genUiRenderElement(id, elements, store, depth) {
         var r2 = parseInt(p2.rowSpan, 10);
         if (isFinite(r2) && r2 > 1) fresh.style.gridRow = 'span ' + r2;
       }
-      holder.parentNode.replaceChild(fresh, holder);
+      if (preserveChildren) {
+        var nested = Array.from(holder.childNodes).slice(-children.length);
+        if (holder.tagName === fresh.tagName) {
+          while (holder.childNodes.length > children.length) holder.firstChild.remove();
+          holder.className = fresh.className;
+          holder.style.cssText = fresh.style.cssText;
+          while (fresh.firstChild) holder.insertBefore(fresh.firstChild, nested[0]);
+          return;
+        }
+        holder.parentNode.insertBefore(fresh, holder);
+        nested.forEach(function(child) {
+          if (fresh.moveBefore && fresh.isConnected) fresh.moveBefore(child, null);
+          else fresh.appendChild(child);
+        });
+        holder.remove();
+      } else {
+        holder.parentNode.replaceChild(fresh, holder);
+      }
       holder = fresh;
       if (chartKey !== null) chartKey = _guiChartRenderKey(p2);
     });

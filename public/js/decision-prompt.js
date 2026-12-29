@@ -129,9 +129,19 @@ function renderDecisionPrompt(action, conv) {
   var inputWrap = document.getElementById('input-wrap');
   if (!host || !inputWrap || !conv) return;
 
+  var current = host.firstElementChild;
+  var actionKey = JSON.stringify(action);
+  if (current && current._decisionConversation === conv && current._decisionKey === actionKey) {
+    var button = current.querySelector('button[type="submit"]');
+    button.disabled = !!conv._streaming;
+    if (!conv._streaming) button.removeAttribute('title');
+    return;
+  }
   var decision = _decisionPromptModel(action);
   var titleId = 'decision-prompt-title-' + String(decision.id).replace(/[^a-z0-9_-]/gi, '');
   var form = _decisionPromptEl('form', 'decision-prompt');
+  form._decisionConversation = conv;
+  form._decisionKey = actionKey;
   form.setAttribute('aria-labelledby', titleId);
 
   var header = _decisionPromptEl('div', 'decision-prompt-header');

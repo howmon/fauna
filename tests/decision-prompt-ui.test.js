@@ -16,6 +16,49 @@ const browserExecutablePath = [
 ].find(file => fs.existsSync(file));
 
 describe('decision prompt composer replacement', () => {
+  it('keeps the native editor and selection during live GenUI updates and decision refreshes', async context => {
+    if (!browserExecutablePath) { context.skip('No installed browser.'); return; }
+    const browser = await chromium.launch({ executablePath: browserExecutablePath, headless: true });
+    try {
+      const page = await browser.newPage();
+      await page.setContent('<div id="root"></div><div id="decision-prompt-host"></div><div id="input-wrap"><textarea id="msg-input"></textarea></div>');
+      await page.addScriptTag({ content: componentSource });
+      await page.addScriptTag({ path: path.join(process.cwd(), 'public/js/gen-ui.js') });
+      await page.evaluate(() => {
+        window.escHtml = text => String(text);
+        renderGenUI({ root: 'alert', state: { note: '' }, elements: {
+          alert: { type: 'Alert', props: { message: { $state: '/note' } }, children: ['list'] },
+          list: { type: 'List', props: { items: [{ $state: '/note' }] }, children: ['editor'] },
+          editor: { type: 'Textarea', props: { value: { $bindState: '/note' } } },
+        } }, document.getElementById('root'));
+        window.editor = document.querySelector('#root textarea');
+        editor.focus();
+      });
+      await page.keyboard.type('First line');
+      await page.keyboard.press('Enter');
+      await page.keyboard.type('Last');
+      await page.keyboard.press('ArrowLeft');
+      await page.keyboard.type('!');
+      expect(await page.evaluate(() => [document.activeElement === editor, editor.selectionStart,
+        editor.value, document.getElementById('root')._genUiState.get('/note'),
+        document.querySelector('.gui-alert-msg')?.textContent, document.querySelector('.gui-list li')?.textContent]))
+        .toEqual([true, 15, ...Array(4).fill('First line\nLas!t')]);
+      await page.evaluate(() => {
+        window.conv = { id: 'a', _streaming: true };
+        window.action = { kind: 'model-input', prompt: 'Which project?' };
+        renderDecisionPrompt(action, conv);
+      });
+      await page.keyboard.type('North');
+      await page.keyboard.press('ArrowLeft');
+      await page.evaluate(() => { conv._streaming = false; renderDecisionPrompt({ ...action }, conv); });
+      await page.keyboard.type('!');
+      expect(await page.locator('form textarea').inputValue()).toBe('Nort!h');
+      expect(await page.locator('form button[type=submit]').isEnabled()).toBe(true);
+      await page.evaluate(() => renderDecisionPrompt(action, { id: 'b' }));
+      expect(await page.locator('form textarea').inputValue()).toBe('');
+    } finally { await browser.close(); }
+  });
+
   it('distinguishes actual choices from status lists and returns answer text rather than question fragments', () => {
     const parse = vm.runInNewContext(componentSource + '\n_decisionQuestions');
     const report = 'The toolset cannot edit files.\n\n- Problem confirmed: too many rows.\n- Exact change identified: paginate.\n- Verification remains: check the UI.';
