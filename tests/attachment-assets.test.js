@@ -11,6 +11,20 @@ afterEach(() => {
 });
 
 describe('conversation image assets', () => {
+  it('keeps renderer data URLs available on follow-ups only in the originating conversation', () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'fauna-image-home-'));
+    roots.push(home);
+    const options = { home, conversationId: 'draft' };
+    const [asset] = persistConversationImageAssets([{ role: 'user', content: [
+      { type: 'image_url', image_url: { url: 'data:image/png;base64,aGk=' } },
+    ] }], options);
+    expect(fs.readFileSync(asset.absolutePath, 'utf8')).toBe('hi');
+    const history = [{ role: 'user', content: '[earlier image; use local asset references when available]' }];
+    expect(persistConversationImageAssets(history, options)[0].absolutePath).toBe(asset.absolutePath);
+    expect(persistConversationImageAssets([], options)).toEqual([]);
+    expect(persistConversationImageAssets(history, { home, conversationId: 'other' })).toEqual([]);
+  });
+
   it('copies an original local image into the active project', () => {
     const projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'fauna-image-project-'));
     const sourceRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'fauna-image-source-'));

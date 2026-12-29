@@ -15,8 +15,12 @@ export function normalizeOutputScope(scope) {
   return { projectId: scope.projectId, conversationId: scope.conversationId || null, runId: scope.runId };
 }
 
+export function validOutputHash(hash) {
+  return typeof hash === 'string' && /^[a-f0-9]{12}$/i.test(hash);
+}
+
 export function outputFileName(hash, scope, observation) {
-  if (typeof hash !== 'string' || !/^[a-f0-9]{12}$/i.test(hash)) {
+  if (!validOutputHash(hash)) {
     throw new TypeError('Expected a 12-character hexadecimal output hash.');
   }
   const normalized = normalizeOutputScope(scope);

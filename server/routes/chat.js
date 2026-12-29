@@ -106,6 +106,8 @@ import { normalizeInteractiveAuthCommand } from '../lib/interactive-auth.js';
 import { ChatTracer } from '../../lib/run-ledger.js';
 import { buildDesignTaskContext } from '../../design-prompts.js';
 import { formatImageAssetContext, persistConversationImageAssets } from '../lib/attachment-assets.js';
+import { currentDocument, writeDocument } from '../lib/document-output.js';
+import { validOutputHash } from '../lib/tool-output-scope.js';
 import { projectCapabilities } from '../lib/capability-projection.js';
 import { correctedPreflight, deploymentObservation, detectAutoVerifyCommand, documentCheckFiles, emptySearch, endsWithPhpUnit, failedPhpUnitInvocation, resolveBrowserExtensionRoot, resolveVerificationRoot, validationCommandKeys } from '../../lib/verification-command.js';
 import { ACTION_APPROVALS, asksAboutPriorTurns, browserFollowUp, buildTaskRequirements, explicitlyReadOnly, isImplementationIntent, isLocalDisplayDefect, isStatusQuestion, orchestrationApproval, reportedPageIssue, requestText, resumeAfterToolFailure, sourceAssessment, submissionFailure, TASK_FIDELITY_RULES } from '../lib/task-requirements.js';
@@ -113,7 +115,7 @@ import { createDefectEvidence } from '../lib/defect-evidence.js';
 import { executableOnPath, freshGradleReport, isFocusedTestCommand, phpTestPreflight, testIdentity, scenarioHints } from '../lib/scenario-tests.js';
 import { getWorkspaceIndexAsync } from '../../lib/workspace-index.js';
 import { testOutcome } from '../../lib/test-results.js';
-import { batchUpdateReceipt, coverageContext, createTurnRecovery, EDIT_ACTION, laravelSeedRun, projectCapabilitiesFor, projectRecovery, resumeVerification, seedReadback, verifiedExistingBehavior } from '../lib/turn-recovery.js';
+import { batchUpdateReceipt, coverageContext, createTurnRecovery, EDIT_ACTION, laravelSeedRun, projectCapabilitiesFor, projectRecovery, resumeVerification, seedReadback, selectOutcome, verifiedExistingBehavior } from '../lib/turn-recovery.js';
 import { browserFailureDetail, executionRecoveryHint, missingReadPath } from '../lib/execution-recovery.js';
 import { isUiChange, passedBrowserVerification as validBrowserEvidence } from '../../lib/browser-verification.js';
 import { browserWebEvidence } from '../../lib/web-evidence.js';
@@ -490,6 +492,9 @@ export function buildToolActivityDescriptor(toolName, args = {}) {
       files,
     };
   }
+  if (toolName === 'fauna_write_document') {
+    return { ...descriptor, kind: 'edit', label: `Create document: ${args.filename || 'untitled'}` };
+  }
   if (toolName === 'fauna_write_file') {
     const file = _activityDisplayPath(args.path);
     return {
@@ -608,6 +613,7 @@ export function buildToolActivityResult(toolName, args = {}, result) {
     };
   }
   if (toolName === 'fauna_read_file' && parsed) {
+    if (parsed.image) return { status: 'completed', summary: `${parsed.image.format} image, ${parsed.image.width} x ${parsed.image.height}`, paths: [parsed.path] };
     const start = Math.max(1, Number(args.startLine) || 1);
     const totalLines = Math.max(0, Number(parsed.totalLines) || 0);
     const requestedEnd = Number(args.endLine) > 0 ? Number(args.endLine) : totalLines;
@@ -649,6 +655,9 @@ export function buildToolActivityResult(toolName, args = {}, result) {
     return { status: 'completed', summary: `${count} file${count === 1 ? '' : 's'} patched` };
   }
   if (toolName === 'fauna_replace_string') return { status: 'completed', summary: 'Replacement applied' };
+  if (toolName === 'fauna_write_document') return parsed?.result?.sha256
+    ? { status: 'completed', summary: `Verified document (${parsed.result.bytes} bytes)` }
+    : { status: 'failed', summary: 'Document receipt missing' };
   if (toolName === 'fauna_write_file') return { status: 'completed', summary: 'File written' };
   if (toolName === 'fauna_write_files') {
     const count = Array.isArray(parsed?.results) ? parsed.results.length : (Array.isArray(args.files) ? args.files.length : 0);
@@ -866,6 +875,7 @@ export function registerChatRoute(app, {
   setActiveModel = () => {},
   getAvailableModels = null,
   getMainWindows = () => [],
+  getElectronBrowserWindow = () => null,
   registerBackgroundBrowser = () => {},
   sendNotification = (title, body) => { console.log(`[notification] ${title}: ${body}`); },
   callPlaywrightMcpTool,
@@ -1230,6 +1240,12 @@ export function registerChatRoute(app, {
     const projectChat = !!(taskCwd || _projectRecord?.rootPath) && !noTools && !isCLI && !isProjectSearch
       && !isDelegation && !statusOnlyTurn && !retrospective && requestProfile.toolsAllowed
       && !requestProfile.prepareForm && !explicitlyReadOnly(requestProfile.text);
+    // A guessed engineering task must not reject an unscoped chat before the
+    // model can select a deliverable. This fallback grants no workspace tools.
+    const managedOnly = smartAgentV2 && !taskCwd && !projectId && String(workspaceRoot).includes('.asar')
+      && !isCLI && !isDelegation && !bodyHeadlessTask && !isProjectSearch && !agentName && !inheritedTelegramPermissions
+      && requestProfile.taskKind === 'engineering' && requestProfile.mode !== 'read_only' && !requestProfile.prepareForm;
+    const managedTools = new Set(['fauna_write_document', 'fauna_tool_search', 'fauna_ask_user_decision']);
     let taskScope;
     try {
       taskScope = smartAgentV2
@@ -1237,7 +1253,7 @@ export function registerChatRoute(app, {
             explicitCwd: taskCwd,
             projectRoot: _projectRecord?.rootPath || null,
             conversationRoot: String(workspaceRoot).includes('.asar') ? null : workspaceRoot,
-            readOnly: !projectChat && (requestProfile.prepareForm || requestProfile.mode === 'read_only' || requestProfile.taskKind !== 'engineering'),
+            readOnly: managedOnly || (!projectChat && (requestProfile.prepareForm || requestProfile.mode === 'read_only' || requestProfile.taskKind !== 'engineering')),
             projectId,
             conversationId: actionSessionId,
           })
@@ -1709,6 +1725,7 @@ export function registerChatRoute(app, {
       if (!isolateContext && !isDelegation) {
         try {
           activeImageAssets = persistConversationImageAssets(messages, {
+            home: userHome || os.homedir(),
             projectRoot: _projectRecord?.rootPath || null,
             conversationId: req.body?.conversationId || null,
           });
@@ -3127,7 +3144,37 @@ export function registerChatRoute(app, {
         },
       };
       const selectedTools = new Map();
+      const documentHome = userHome || os.homedir();
+      const documentDirectory = path.join(documentHome, 'Documents', 'Fauna');
+      const documentsEnabled = !noTools && !isCLI && !isProjectSearch && !isDelegation && !bodyHeadlessTask
+        && !isOrchestratorTurn && !agentName && !inheritedTelegramPermissions && !isolateContext
+        && !explicitlyReadOnly(taskRequirements.intent) && !taskRequirements.state.historyOnly && !investigation
+        && !_projectRecord && !projectId && !taskCwd && req.body.agentPermissions?.fileWrite == null;
+      let documentReceipt = null;
+      let selectedOutcome = null;
+      let delivery = null;
+      function selectTurnOutcome(intent, format) {
+        selectedOutcome = selectOutcome(intent, format);
+        if (!selectedOutcome) return;
+        // Switching to inspection during recovery does not discharge an existing delivery obligation.
+        if (intent === 'deliver') delivery = selectOutcome(intent, format || delivery?.format);
+        if (durableRunId) runStore.append(durableRunId, 'outcome.selected', selectedOutcome);
+      }
+      let documentRetry = false;
+      if (documentsEnabled) {
+        selfToolContext.writeDocument = async args => {
+          if (!catalogPolicyAllows('fauna_write_document')) throw new Error('Document output is not allowed.');
+          if (delivery?.format && path.extname(String(args.filename)).toLowerCase() !== '.' + delivery.format) {
+            throw new Error(`The requested output format is ${delivery.format}.`);
+          }
+          if (args.imagePath && req.body.agentPermissions?.fileRead != null) throw new Error('Reading local images is restricted.');
+          return writeDocument(args, { directory: documentDirectory, home: documentHome, assets: activeImageAssets,
+            request: taskRequirements.state.currentRequest, signal: upstreamAbort.signal, BrowserWindow: getElectronBrowserWindow() });
+        };
+      }
       const catalogPolicyAllows = (name) => registeredBuiltins.has(name)
+        && (!managedOnly || managedTools.has(name))
+        && (name !== 'fauna_write_document' || documentsEnabled)
         && (name !== 'fauna_browser' || (browserEnabled && !projectBrowserDenied && !isOrchestratorTurn))
         && (name !== 'fauna_shell_exec' || shellEnabled)
         && filterToolsByPolicy(selfToolCatalog.definitions([name]), effectiveToolPolicy).length > 0;
@@ -3161,10 +3208,12 @@ export function registerChatRoute(app, {
         addCatalogTools(names);
         return names;
       };
-      selfToolContext.searchTools = (query, limit = 5, intent) => {
+      selfToolContext.searchTools = (query, limit = 5, intent, format) => {
         if (!intent) return activateCatalogTools(query, limit);
         const names = activateProjectTools(intent);
+        if (names.length) selectTurnOutcome(intent, format);
         return { status: names.length ? 'ok' : 'unavailable', catalogVersion: selfToolCatalog.version,
+          ...(names.length ? { outcome: selectedOutcome } : {}),
           tools: names.map(name => ({ name, effect: selfToolCatalog.byName.get(name).effect })) };
       };
       if (!isCLI && !noTools && !isProjectSearch) {
@@ -3202,6 +3251,8 @@ export function registerChatRoute(app, {
       }
 
       if (!experimentsAllowed && mcpTools) mcpTools = mcpTools.filter(tool => tool.function?.name !== 'fauna_experiment');
+      if (!documentsEnabled && mcpTools) mcpTools = mcpTools.filter(tool => tool.function?.name !== 'fauna_write_document');
+      if (managedOnly && mcpTools) mcpTools = mcpTools.filter(tool => managedTools.has(tool.function?.name));
       const registeredToolNames = new Set((mcpTools || []).map(tool => tool.function?.name || tool.name));
       const registeredBuiltins = new Set((mcpTools || []).filter(tool =>
         selfToolCatalog.byName.get(tool.function?.name)?.definition === tool).map(tool => tool.function.name));
@@ -3496,6 +3547,7 @@ export function registerChatRoute(app, {
       let qaRan = false;
       let qaResultSummary = null;
       let codeMutationUsed = false;
+      let uncertainWorkspaceEffect = false;
       let validationRetries = 0;
       let assessmentCorrectionUsed = false;
       const failedValidations = new Map();
@@ -3659,7 +3711,7 @@ export function registerChatRoute(app, {
       const _mustExecuteZeroToolIntent = /\b(?:seed|seeding|populate|insert)\b|\bresume(?:\s+(?:the|this))?\s+(?:implementation|seeding|migration|update|work)\b/i.test(
         (!isDelegation ? taskRequirements.intent : _lastUserQuery) || '',
       );
-      const requiresImplementation = !appBuild && !statusOnlyTurn && !isOrchestratorTurn && !isDelegation
+      const requiresImplementation = !managedOnly && !appBuild && !statusOnlyTurn && !isOrchestratorTurn && !isDelegation
         && (displayDefect || (_writeIntentTurn && (uiImplementation || projectImplementation || _mustExecuteZeroToolIntent
           || (isImplementationIntent(taskRequirements.intent) && requestProfile.taskKind === 'engineering'))));
       let uiChangeDetected = displayDefect || (!smartAgentV2 && (_writeIntentTurn || autonomousMode) && isUiChange(_lastUserQuery));
@@ -3899,6 +3951,10 @@ export function registerChatRoute(app, {
         && ['fauna_read_file', 'fauna_file_search', 'fauna_grep'].includes(resumedWork.pendingTool)) {
         addCatalogTools([resumedWork.pendingTool]);
       }
+      if (documentsEnabled && llmSupports.tools && catalogPolicyAllows('fauna_write_document')) allMessages.push({ role: 'system', content:
+        'Infer the requested outcome from the conversation, including the last substantive answer and any follow-up constraints. For prose, answer directly. For a finished document, use fauna_write_document with the complete content and any requested header image path. Do not ask for a folder, use offloaded hashes, write intermediate files or run code checks. Use the verified receipt as evidence. If the user changes the outcome, update the tool selection.' });
+      if (managedOnly) allMessages.push({ role: 'system', content:
+        'No project folder is selected. You can answer in chat or create a managed document. For workspace changes ask for the project destination; do not claim a change was made.' });
       if (assessment) allMessages.push({ role: 'system', content:
         'Answer the capability or comparison question from relevant source evidence. Do not create a report file, install dependencies or run unrelated suites. Distinguish source findings from live verification. If an optional probe fails, disclose the limitation and deliver the supported findings without repeating equivalent checks.' });
       else if (approval) allMessages.push({ role: 'system', content:
@@ -4001,9 +4057,10 @@ export function registerChatRoute(app, {
       // A failed probe does not invalidate independent findings for an informational answer.
       let inspectionSucceeded = false;
       const answeringQuestion = requestProfile.turnIntent === 'answer' && !requiresImplementation && (!approval || assessment);
-      const assessmentOnly = () => assessment && !codeMutationUsed && !resumedWork?.changed && !browserVerificationRequired
+      const assessmentOnly = () => assessment && selectedOutcome?.intent !== 'verify' && !uncertainWorkspaceEffect && !codeMutationUsed && !resumedWork?.changed && !browserVerificationRequired
         && !taskCoverage?.hasItems() && !taskPlan?.items?.length && !qaCommand;
       const hasDoneEvidence = () => qaRan || deployResultSummary?.ok || validationToolUsed
+        || (documentReceipt && !codeMutationUsed && !browserVerificationRequired)
         || ((!!batchReceipt || seedChecked) && !codeMutationUsed && !browserVerificationRequired)
         || (answeringQuestion && inspectionSucceeded && !codeMutationUsed && !browserVerificationRequired)
         || passedBrowserVerification(browserVerification) || (toolCallCount > 0 && !toolFailureObserved)
@@ -4731,7 +4788,14 @@ export function registerChatRoute(app, {
               || (FILE_MUTATION_TOOLS.has(toolName) ? 'workspace_write' : MUTATING_TOOLS.has(toolName) ? 'external_write' : 'none');
             let actionRecord = turnLedger?.reserve({ toolName, args, intendedEffect });
             if (actionRecord) actionRecord = turnLedger.start(actionRecord);
-            const shouldObserveWorkspace = smartAgentV2
+            const invalidExport = toolName === 'fauna_write_offloaded' && (!validOutputHash(args.hash) || !args.path);
+            let rejectedBeforeDispatch = false;
+            const documentCall = toolName === 'fauna_write_document';
+            if (documentCall) {
+              if (!delivery) selectTurnOutcome('deliver', path.extname(String(args.filename)).slice(1).toLowerCase());
+              documentReceipt = null;
+            }
+            const shouldObserveWorkspace = smartAgentV2 && !invalidExport && !documentCall
               && (runsCommand || intendedEffect === 'workspace_write')
               && !validationCommand
               && taskScope?.root;
@@ -4765,7 +4829,9 @@ export function registerChatRoute(app, {
 
               const files = (activity.files || []).map(file => typeof file === 'string' ? file : file.path || '');
               let preflight = null;
-              if (toolName === 'fauna_ask_user_decision') {
+              if (invalidExport) {
+                preflight = 'Export rejected before writing. Use only a real 12-character hexadecimal output hash and a destination. For new content use an available document or file writer.';
+              } else if (toolName === 'fauna_ask_user_decision') {
                 preflight = defect.handoff([args.title, args.prompt].join(' '), diagnosticOptions(params.tools));
               } else if (pendingSeed && runsCommand && /(?:\b(?:db:seed|migrate:(?:fresh|refresh|reset)|db:wipe)\b|--seed\b)/.test(args.command)) {
                 preflight = seedGuidance();
@@ -4806,6 +4872,7 @@ export function registerChatRoute(app, {
                 preflight = defect.beforeEdit(files);
               }
               if (preflight) {
+                rejectedBeforeDispatch = true;
                 result = JSON.stringify({ ok: false, error: preflight });
               } else if (isWidgetTool(toolName)) {
                 const parsed = parseWidgetToolName(toolName);
@@ -4930,6 +4997,9 @@ export function registerChatRoute(app, {
                   };
                 }
                 if (result === undefined) result = await executeSelfTool(toolName, args, selfToolCallContext);
+                if (toolName === 'fauna_write_offloaded' && typeof result === 'string') {
+                  rejectedBeforeDispatch = JSON.parse(result).code === 'export_not_started';
+                }
               }
               // Route to agent tool handler if available, otherwise Figma MCP
               else if (agentToolHandlers?.has(toolName)) {
@@ -5439,6 +5509,12 @@ export function registerChatRoute(app, {
               // Entity-card artifacts for files created via the write tools —
               // the client-side ```write-file render path never runs for a
               // function-tool write, so emit the card signal directly.
+              if (documentCall && !toolFailed) {
+                documentReceipt = JSON.parse(originalToolContent).result;
+                observedEffect = { effect: 'document_created', changedFiles: [documentReceipt.path] };
+                mutatingToolUsed = true;
+                if (durableRunId) runStore.update(durableRunId, { documentReceipt });
+              }
               if (toolName === 'fauna_write_file' || toolName === 'fauna_write_files') {
                 try {
                   const parsedWrite = JSON.parse(originalToolContent);
@@ -5509,7 +5585,7 @@ export function registerChatRoute(app, {
                 browserVerification = { ...browserVerification, ok: false };
               }
               if (toolName === 'fauna_manage' && toolFailed) managementFailed = true;
-              if (smartAgentV2 && shouldObserveWorkspace) {
+              if (smartAgentV2 && shouldObserveWorkspace && !rejectedBeforeDispatch) {
                 const workspaceAfter = await snapshotWorkspace(taskScope.root).catch(() => null);
                 observedEffect = observeWorkspaceEffect(workspaceBefore, workspaceAfter);
                 if (observedEffect.effect === 'workspace_write') {
@@ -5528,8 +5604,9 @@ export function registerChatRoute(app, {
                   updateBrowserRequirement();
                   persistBrowserVerification();
                 } else if (observedEffect.effect === 'unknown') {
+                  uncertainWorkspaceEffect = true;
                   validationState.require({ kind: 'qa', status: 'required', reason: observedEffect.reason || 'unknown_effect', affectedFiles: [] });
-                  invalidateVerification();
+                  invalidateVerification([], false);
                 }
               } else if (smartAgentV2 && !toolFailed && ['external_write', 'ui_interaction'].includes(observedEffect.effect)) {
                 mutatingToolUsed = true;
@@ -5598,6 +5675,10 @@ export function registerChatRoute(app, {
             if (runStore?.isShuttingDown?.()) return;
             if (upstreamAbort.signal.aborted) break;
             const toolName = tc.function.name;
+            if ((managedOnly && !managedTools.has(toolName)) || (toolName === 'fauna_write_document' && !catalogPolicyAllows(toolName))) {
+              allMessages.push({ role: 'tool', tool_call_id: tc.id, content: 'Tool unavailable in this scope. Do not claim a write. Ask for the project destination if a workspace change is needed.' });
+              continue;
+            }
             if (toolName === 'fauna_substep') efficiency.progressEvents++;
             if (toolName === 'fauna_manage') managementToolUsed = true;
             toolCallCount++;
@@ -6030,7 +6111,7 @@ export function registerChatRoute(app, {
           const pendingPlanItems = taskPlan && (approval || autonomousMode || mutatingToolUsed || resumedWork
             || taskPlan.items.some(item => item.dependsOn?.length))
             ? taskPlan.items.filter(item => !['completed', 'cancelled'].includes(item.status)) : [];
-          const needsValidation = codeMutationUsed || resumedWork?.changed || failedValidation;
+          const needsValidation = codeMutationUsed || uncertainWorkspaceEffect || resumedWork?.changed || failedValidation;
           const existingBehavior = requiresImplementation && !needsValidation && !defect.incident && !_mustExecuteZeroToolIntent
             && !managementToolUsed && taskCoverage?.hasItems() && verifiedExistingBehavior(taskCoverage.report());
           const defectIssue = holdAnswer && !requiresUserActionThisTurn && !statusOnlyTurn && !noTools
@@ -6101,6 +6182,19 @@ export function registerChatRoute(app, {
               sendContent(error);
               send({ type: 'task_result', status: 'BLOCKED', content: error });
               send({ type: 'done', finish_reason: 'browser_recheck_missing' });
+              continueLoop = false;
+            }
+          } else if (delivery && completionRequested && !requiresUserActionThisTurn
+            && (!documentReceipt || (delivery.format && documentReceipt.format !== delivery.format) || !await currentDocument(documentReceipt))) {
+            if (!documentRetry && catalogPolicyAllows('fauna_write_document')) {
+              documentRetry = true;
+              forceToolChoice = 'fauna_write_document';
+              retry('DOCUMENT', 'No current document was verified. Correct the writer inputs and produce the requested file, or explain the concrete error.');
+            } else {
+              const error = 'The requested document was not created or changed after verification. See Activity for the failed step.';
+              send({ type: 'error', code: 'document_unverified', error });
+              send({ type: 'task_result', status: 'BLOCKED', content: error });
+              send({ type: 'done', finish_reason: 'verification_missing' });
               continueLoop = false;
             }
           } else if (approval && !taskActionSucceeded && !isOrchestratorTurn
@@ -6473,15 +6567,17 @@ export function registerChatRoute(app, {
             send({ type: 'done', finish_reason: 'verification_missing' });
             continueLoop = false;
           } else if (completionRequested && (failedValidation || (!validationToolUsed
-            && (needsValidation || (_writeIntentTurn && !managementMutationUsed && mutatingToolUsed && !seedChecked))))
+            && (needsValidation || (_writeIntentTurn && !documentReceipt && !managementMutationUsed && mutatingToolUsed && !seedChecked))))
             && validationRetries < 2) {
             validationRetries++;
             retry('VALIDATE', failedValidation
               ? 'The check failed: ' + failedValidation + '. Fix and rerun or report BLOCKED: with cause.'
+              : uncertainWorkspaceEffect ? 'Workspace observation was incomplete. Check the intended target without repeating the action, then verify the result.'
               : 'You made a concrete change, but you have not validated it. Run a focused check now.');
             // keep continueLoop = true
           } else if (completionRequested && needsValidation && (failedValidation || !validationToolUsed) && validationRetries >= 2) {
             const error = failedValidation ? 'Completion blocked: check failed: ' + failedValidation
+              : uncertainWorkspaceEffect ? 'Fauna could not determine what changed in the workspace. No successful verification was recorded.'
               : 'Completion blocked: code changed but no successful post-edit validation was run. Configure a verification command or run the relevant project checks.';
             qaResultSummary = { ok: false, error };
             send({ type: 'error', error });
@@ -6600,6 +6696,7 @@ export function registerChatRoute(app, {
             // own recovery message. Force a real mutation next iteration.
             declaredWorkNudgeFired = true;
             forceToolChoice = 'fauna_write_file';
+            if (managedOnly && catalogPolicyAllows('fauna_write_document')) forceToolChoice = 'fauna_write_document';
             console.log('[chat] declared-work-without-mutation detected — forcing real mutation next iteration');
             // Coach the model toward the "generator script → shell exec" pattern
             // for large artifacts. A monolithic fauna_write_file call for a
@@ -6613,7 +6710,8 @@ export function registerChatRoute(app, {
             // python3 build_report.py) and it succeeded in a few seconds — this
             // nudge just reminds it to reuse that pattern when the guard
             // forces mutation.
-            retry('ARTIFACT', 'Write now using fauna_write_file. For large artifacts split into a small generator script then fauna_shell_exec.');
+            if (managedOnly) retry('ARTIFACT', 'Use the managed document writer for supported formats. Otherwise explain the missing destination.');
+            else retry('ARTIFACT', 'Write now using fauna_write_file. For large artifacts split into a small generator script then fauna_shell_exec.');
             // keep continueLoop = true
           } else if (
             enableDynamicWidgets &&
@@ -6882,6 +6980,9 @@ export function registerChatRoute(app, {
             } else if (autonomousMode && finalMarker === 'DONE' && await tryStopHookGate()) {
               // keep continueLoop = true
             } else {
+              if (documentReceipt && completionRequested && !requiresUserActionThisTurn) {
+                send({ type: 'artifact_created', path: documentReceipt.path, artType: artifactTypeForPath(documentReceipt.path) });
+              }
               if (!autonomousMode && holdAnswer) sendContent(assistantText);
               if (!autonomousMode && (browserVerificationRequired || (extensionRoot && uiChangeDetected)
                 || taskCoverage?.hasItems() || coverageRejection || detectedFinalMarker === 'BLOCKED' || codeMutationUsed || appReceipt)) {

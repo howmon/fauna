@@ -48,16 +48,18 @@ function imageBytes(image) {
   }
 }
 
-function assetRoot({ projectRoot, conversationId } = {}) {
+function assetRoot({ projectRoot, conversationId, home = os.homedir() } = {}) {
   if (projectRoot && path.isAbsolute(projectRoot)) {
     return path.join(projectRoot, '.fauna', 'assets', 'uploads');
   }
   return path.join(
-    os.homedir(),
+    home,
     '.config',
     'fauna',
     'assets',
-    safeSegment(conversationId, 'unscoped'),
+    conversationId && (safeSegment(conversationId) !== conversationId || ['.', '..', 'unscoped'].includes(conversationId))
+      ? `_${crypto.createHash('sha256').update(String(conversationId)).digest('hex')}`
+      : conversationId || 'unscoped',
   );
 }
 
@@ -67,8 +69,17 @@ export function persistConversationImageAssets(messages, options = {}) {
   const seen = new Set();
 
   for (const message of Array.isArray(messages) ? messages : []) {
-    if (message?.role !== 'user' || !Array.isArray(message.images)) continue;
-    for (const image of message.images) {
+    if (message?.role !== 'user') continue;
+    const images = Array.isArray(message.images) ? [...message.images] : [];
+    if (Array.isArray(message.content)) {
+      for (const part of message.content) {
+        if (part?.type !== 'image_url') continue;
+        const url = part.image_url?.url;
+        const match = typeof url === 'string' && /^data:(image\/[\w+.-]+);base64,/i.exec(url);
+        if (match && MIME_EXTENSIONS[match[1]]) images.push({ mime: match[1], base64: url.slice(match[0].length) });
+      }
+    }
+    for (const image of images) {
       const payload = imageBytes(image);
       if (!payload?.bytes?.length) continue;
       const hash = crypto.createHash('sha256').update(payload.bytes).digest('hex').slice(0, 12);
@@ -93,6 +104,18 @@ export function persistConversationImageAssets(messages, options = {}) {
         sourcePath: payload.sourcePath || null,
         sha256: hash,
       });
+    }
+  }
+  const hasEarlierImage = messages?.some(message => message?.role === 'user' && typeof message.content === 'string'
+    && message.content.includes('[earlier image; use local asset references when available]'));
+  if (!assets.length && hasEarlierImage && !options.projectRoot && options.conversationId
+    && fs.existsSync(root) && !fs.lstatSync(root).isSymbolicLink()) {
+    for (const file of fs.readdirSync(root, { withFileTypes: true })) {
+      const match = /-([a-f0-9]{12})(\.\w+)$/.exec(file.name);
+      if (!file.isFile() || !match || seen.has(match[1]) || assets.length >= 12) continue;
+      const mime = Object.keys(MIME_EXTENSIONS).find(key => MIME_EXTENSIONS[key] === match[2]);
+      if (mime) assets.push({ name: file.name, mime, absolutePath: path.join(root, file.name), relativePath: null,
+        sourcePath: null, sha256: match[1] });
     }
   }
   return assets;

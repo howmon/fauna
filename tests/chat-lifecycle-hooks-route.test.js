@@ -518,9 +518,83 @@ describe('POST /api/chat lifecycle hooks', () => {
     for (const [params] of llm.create.mock.calls) {
       expect(JSON.stringify(params.messages)).toContain('data:image/png;base64,aGk=');
     }
-    const file = await app.invoke('POST', '/api/chat', { body: {
-      messages: [{ role: 'user', content: 'Write a letter and save it to letter.md' }] } });
-    expect(file.body.code).toBe('scope_selection_required');
+  });
+
+  it('lets the model choose a managed deliverable without granting a packaged chat workspace writes', async () => {
+    vi.stubEnv('FAUNA_SMART_AGENT_V2', '1');
+    onTestFinished(() => vi.unstubAllEnvs());
+    llm.supportsTools = true;
+    registerChatRoute(app, { ...makeDeps(workspaceRoot), workspaceRoot: path.join(workspaceRoot, 'app.asar') });
+    const outside = path.join(workspaceRoot, 'unrequested.js');
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_tool_search', { query: 'preserve this draft', projectIntent: 'deliver', format: 'md' }, 'select'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_write_file', { path: outside, content: 'no' }, 'denied'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_write_document', { filename: 'letter.md', content: 'Dear Alex' }, 'document'))
+      .mockImplementation(() => mockStopStream('Your letter is ready.'));
+    const events = parseSse((await app.invoke('POST', '/api/chat', { body: {
+      messages: [{ role: 'user', content: 'Write a letter and save it to letter.md' }] } })).chunks);
+    const output = path.join(workspaceRoot, 'Documents/Fauna/letter.md');
+    expect(fs.existsSync(outside)).toBe(false);
+    expect(fs.readFileSync(output, 'utf8')).toBe('Dear Alex');
+    expect(events).toContainEqual(expect.objectContaining({ type: 'artifact_created', path: output }));
+    expect(events.some(e => e.type === 'error')).toBe(false);
+  });
+
+  it('recovers a rejected export without a fake code change and verifies the requested document on disk', async () => {
+    vi.stubEnv('FAUNA_SMART_AGENT_V2', '1');
+    onTestFinished(() => vi.unstubAllEnvs());
+    llm.supportsTools = true;
+    const runStore = createRunStore({ configDir: workspaceRoot });
+    registerChatRoute(app, { ...makeDeps(workspaceRoot), runStore, workspaceRoot: path.join(workspaceRoot, 'app.asar') });
+    const imagePath = path.join(workspaceRoot, 'logo.png');
+    const { default: sharp } = await import('sharp');
+    await sharp({ create: { width: 40, height: 12, channels: 3, background: '#008070' } }).png().toFile(imagePath);
+    const filename = 'Letter.pdf';
+    const output = path.join(workspaceRoot, 'Documents/Fauna', filename);
+    const content = 'Dear Alex, thank you for your service.';
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_write_offloaded', { hash: 'draft', path: output }, 'bad-export'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_tool_search', { projectIntent: 'deliver', format: 'pdf', query: 'letterhead' }, 'discover'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_write_document', { filename, content, imagePath }, 'render'))
+      .mockImplementation(() => mockStopStream('Your letter is ready.'));
+    const events = parseSse((await app.invoke('POST', '/api/chat', { body: {
+      conversationId: 'contract', runId: 'contract-pdf', messages: [
+        { role: 'assistant', content }, { role: 'user', content: 'make it PDF' },
+        { role: 'user', content: `Use this logo ${imagePath} at the top.` },
+      ] } })).chunks);
+    expect(events.find(e => e.type === 'tool_activity_result' && e.callId === 'bad-export')?.status).toBe('failed');
+    expect(events.find(e => e.type === 'tool_activity_result' && e.callId === 'render')).toMatchObject({ status: 'completed' });
+    expect(events).toContainEqual(expect.objectContaining({ type: 'artifact_created', path: output, artType: 'pdf' }));
+    expect(runStore.get('contract-pdf')).toMatchObject({ status: 'completed', documentReceipt: { path: output, image: true } });
+    expect(runStore.events('contract-pdf').filter(e => e.type === 'tool.effect').map(e => e.data.observedEffect.effect))
+      .toEqual(['none', 'none', 'document_created']);
+    expect(llm.create).toHaveBeenCalledTimes(4);
+  });
+
+  it('does not accept a missing or substituted deliverable after discovery', async () => {
+    llm.supportsTools = true;
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_tool_search', { query: 'deliver', projectIntent: 'deliver', format: 'pdf' }, 'select'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_write_document', { filename: 'other.txt', content: 'other' }, 'wrong'))
+      .mockImplementation(() => mockStopStream('The requested file is ready.'));
+    const events = parseSse((await app.invoke('POST', '/api/chat', { body: {
+      messages: [{ role: 'user', content: 'Use the same format as before.' }] } })).chunks);
+    expect(events).toContainEqual(expect.objectContaining({ type: 'error', code: 'document_unverified' }));
+    expect(events.some(e => e.type === 'artifact_created')).toBe(false);
+    expect(events.some(e => e.type === 'content' && e.content.includes('file is ready'))).toBe(false);
+  });
+
+  it('accepts direct delivery but rejects a stale receipt before announcing success', async () => {
+    llm.supportsTools = true;
+    const output = path.join(workspaceRoot, 'Documents/Fauna/note.txt');
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_write_document', { filename: 'note.txt', content: 'Draft' }, 'save'))
+      .mockImplementationOnce(() => {
+        expect(fs.readFileSync(output, 'utf8')).toBe('Draft');
+        fs.writeFileSync(output, 'Other');
+        return mockStopStream('Saved.');
+      })
+      .mockImplementation(() => mockStopStream('Saved.'));
+    const events = parseSse((await app.invoke('POST', '/api/chat', { body: {
+      messages: [{ role: 'user', content: 'Keep that as a text document.' }] } })).chunks);
+    expect(events).toContainEqual(expect.objectContaining({ type: 'error', code: 'document_unverified' }));
+    expect(events.some(e => e.type === 'artifact_created')).toBe(false);
   });
 
   it('fails visibly instead of saving a blank success after repeated metadata-only replies', async () => {

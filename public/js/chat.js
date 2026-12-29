@@ -2196,7 +2196,7 @@ async function streamResponse(conv, execution, queuedItem) {
           }));
           return { role: m.role, content: parts, activity: m.activity };
         }
-        return { role: m.role, content: m.images?.length ? (m.content || '') + '\n[image attached earlier — not repeated]' : m.content, activity: m.activity };
+        return { role: m.role, content: m.images?.length ? (m.content || '') + '\n[earlier image; use local asset references when available]' : m.content, activity: m.activity };
       });
 
     // ── Figma-agent inline override ──────────────────────────────────────

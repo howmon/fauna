@@ -10,7 +10,9 @@ Streaming AI with real shell, browser, Figma, file editing, voice, video, and a 
 
 ## Features
 
-In a standalone chat, ask Fauna to draft a letter or memo directly in the conversation without selecting a folder. Explicit file writes still require a destination. Chat rejections and empty replies show an error rather than a blank message. Exported transcripts include the failure code and HTTP status when available.
+In a standalone desktop chat, ask for an answer or draft, then follow up with a format or layout change. Fauna can create a new PDF, Markdown or text document in `~/Documents/Fauna` without granting workspace editing access. PDFs can include a local PNG, JPEG or WebP header image from the request or the conversation's saved attachments. The writer checks visible text, image rendering when requested, and saved bytes before reporting the file. It never overwrites an existing document. Project edits still require a workspace.
+
+Tool discovery accepts a model-selected outcome (inspect, implement, verify or deliver) and returns the relevant capabilities and evidence requirements. Discovery cannot grant permissions or discard existing verification obligations. A rejected export that never started writing is not a code change. Chat rejections and empty replies show an error rather than a blank message. Exported transcripts include the failure code and HTTP status when available.
 
 **Chat recovery.** Reopening a desktop chat reconnects to its saved run instead of submitting the prompt again. General settings let you opt into recovery after updates or after updates and Quit, and prevent idle sleep while plugged in or always during chat. Both options default to off. Automatic restart is limited to compatible, checkpointed turns before any potentially mutating action. Check **Runs** for interrupted work and pending permissions. Local execution pauses during sleep and stops when Fauna quits. See [recovery scope and limitations](docs/engineering/persistent-agent-runtime.md).
 

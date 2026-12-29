@@ -1406,7 +1406,8 @@ export const SELF_TOOL_DEFS = [
         type: 'object',
         properties: {
           query: { type: 'string', description: 'Capability needed.' },
-          projectIntent: { type: 'string', enum: ['inspect', 'implement', 'verify'], description: 'Inspect to answer or plan, implement an authorized change, or verify existing behavior.' },
+          projectIntent: { type: 'string', enum: ['inspect', 'implement', 'verify', 'deliver'], description: 'Infer the outcome from the conversation: inspect to answer, implement a change, verify behavior, or deliver a finished document. Update the selection if the user changes the objective.' },
+          format: { type: 'string', enum: ['pdf', 'md', 'txt'], description: 'Requested output format for deliver.' },
           limit: { type: 'number', description: 'Maximum matches, default 5.' },
         },
         required: ['query'],
@@ -2103,6 +2104,18 @@ export const SELF_TOOL_DEFS = [
   },
 
   // ── Fast file tools ──
+  {
+    type: 'function',
+    function: {
+      name: 'fauna_write_document',
+      description: 'Create and verify a finished PDF, Markdown or text document in Documents/Fauna. Use the prior draft and follow-up instructions together. Pass a local logo directly as imagePath; no shell, hash, HTML or text read of the image is needed. Never overwrite an existing document.',
+      parameters: { type: 'object', properties: {
+        filename: { type: 'string', description: 'New filename with .pdf, .md or .txt extension, without directories.' },
+        content: { type: 'string', description: 'Complete document text. For PDF use Markdown without HTML. Include requested headings and text.' },
+        imagePath: { type: 'string', description: 'Optional absolute path of an attached or user-specified PNG, JPEG or WebP header image for PDF.' },
+      }, required: ['filename', 'content'] },
+    },
+  },
   {
     type: 'function',
     function: {
@@ -4033,7 +4046,14 @@ export async function executeSelfTool(toolName, args, context = {}) {
   switch (toolName) {
     case 'fauna_tool_search':
       if (!context.searchTools) return { status: 'unavailable', reason: 'Tool discovery is unavailable' };
-      return context.searchTools(args.query, args.limit, args.projectIntent);
+      return context.searchTools(args.query, args.limit, args.projectIntent, args.format);
+    case 'fauna_write_document':
+      if (!context.writeDocument) return { ok: false, error: 'Document output is unavailable in this session.' };
+      try {
+        return { ok: true, result: await context.writeDocument(args) };
+      } catch (error) {
+        return { ok: false, error: error.code === 'EEXIST' ? 'Document already exists. Choose another filename.' : error.message };
+      }
     case 'fauna_web_search':
       if (context.requestProfile?.localResearchOnly) return { status: 'unavailable', reason: 'Local research only', sources: [] };
       if (!context.researchService) return { status: 'unavailable', reason: 'Research service is unavailable', sources: [] };
@@ -4181,6 +4201,12 @@ export async function executeSelfTool(toolName, args, context = {}) {
         if (!fs.existsSync(abs)) return JSON.stringify({ ok: false, error: 'File not found: ' + abs });
         const st = fs.statSync(abs);
         if (st.isDirectory()) return JSON.stringify({ ok: false, error: 'Path is a directory: ' + abs });
+        if (st.isFile() && /\.(?:png|jpe?g|webp)$/i.test(abs)) {
+          const { default: sharp } = await import('sharp');
+          const { format, width, height } = await sharp(abs).metadata();
+          return JSON.stringify({ ok: true, path: abs, bytes: st.size, image: { format, width, height },
+            note: 'Image metadata only. Use the original path directly when embedding the image.' });
+        }
         const maxBytes = typeof args.maxBytes === 'number' && args.maxBytes > 0 ? Math.min(args.maxBytes, 1_000_000) : 200_000;
         const indexed = readIndexedFile(abs);
         if (!indexed.ok) return JSON.stringify({ ok: false, error: indexed.error });
@@ -6667,21 +6693,23 @@ ${cardsHtml}
     }
 
     case 'fauna_write_offloaded': {
+      let writing = false;
       try {
         if (!args || !args.hash || !args.path) {
-          return JSON.stringify({ ok: false, error: 'fauna_write_offloaded requires both "hash" and "path"' });
+          return JSON.stringify({ ok: false, code: 'export_not_started', error: 'fauna_write_offloaded requires both "hash" and "path"' });
         }
         const original = await retrieveOutput(args.hash, {
           scope: context.outputScope, visibility: args.scope, sourceId: args.sourceId,
         });
         if (original == null) {
-          return JSON.stringify({ ok: false, error: `No offloaded output found for hash "${args.hash}". It may have expired or never been stashed.` });
+          return JSON.stringify({ ok: false, code: 'export_not_started', error: `No offloaded output found for hash "${args.hash}". It may have expired or never been stashed.` });
         }
         const started = Date.now();
         // Reuse _writeFastFile so we inherit the same path-resolution +
         // permission-allowlist + atomic-rename semantics as fauna_write_file.
         // reject_empty:false because some offloaded outputs are legitimately
         // empty (e.g. an empty array dump that still had a long pretty-print).
+        writing = true;
         const result = _writeFastFile({
           path: args.path,
           cwd: context && context.cwd,
@@ -6697,7 +6725,7 @@ ${cardsHtml}
           source: { hash: args.hash, originalChars: original.length },
         });
       } catch (e) {
-        return JSON.stringify({ ok: false, error: e.message });
+        return JSON.stringify({ ok: false, ...(!writing ? { code: 'export_not_started' } : {}), error: e.message });
       }
     }
 

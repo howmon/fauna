@@ -11,7 +11,7 @@ import fs from 'fs';
 import path from 'path';
 import { marked } from 'marked';
 
-function _markdownToPdfHtml(markdown) {
+function _markdownToPdfHtml(markdown, headerImage) {
   // Pre-process mermaid blocks so marked doesn't swallow them or truncate the document.
   // marked treats unclosed/unknown fences as raw code, causing everything after to not render.
   let mdClean = markdown;
@@ -27,8 +27,13 @@ function _markdownToPdfHtml(markdown) {
     return `\`\`\`\nmermaid diagram (section ${i + 1})\n\`\`\``;
   });
 
-  const htmlBody = marked(mdClean);
+  const isolated = headerImage !== undefined;
+  const htmlBody = marked(mdClean, isolated ? { renderer: Object.assign(new marked.Renderer(), {
+    html() { throw new Error('Use Markdown without raw HTML for a document.'); },
+    image() { throw new Error('Use the imagePath parameter for local document images.'); },
+  }) } : {});
   return `<!DOCTYPE html><html><head><meta charset="utf-8">
+${isolated ? `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:">` : ''}
 <style>
 body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;font-size:13px;line-height:1.6;color:#1a1a1a;max-width:800px;margin:40px auto;padding:0 40px}
 h1,h2,h3,h4{margin-top:1.4em;margin-bottom:.4em}h1{font-size:2em;border-bottom:2px solid #e0e0e0;padding-bottom:.3em}h2{font-size:1.5em;border-bottom:1px solid #e8e8e8;padding-bottom:.2em}
@@ -36,31 +41,36 @@ code{background:#f5f5f5;padding:2px 5px;border-radius:3px;font-size:.9em}
 pre{background:#f5f5f5;padding:14px;border-radius:6px;overflow:auto}pre code{background:none;padding:0}
 table{border-collapse:collapse;width:100%}th,td{border:1px solid #ddd;padding:8px 12px;text-align:left}th{background:#f0f0f0}
 blockquote{border-left:4px solid #ccc;margin:0;padding:0 1em;color:#666}
-</style></head><body>${htmlBody}</body></html>`;
+</style></head><body>${headerImage ? `<img alt="" style="max-width:180px;max-height:80px" src="${headerImage}">` : ''}${htmlBody}</body></html>`;
 }
 
-async function _writePdfWithElectron(_ElectronBrowserWindow, fullHtml, absPath, pageSize, landscape) {
+function checkDocumentLayout() {
+  if (!document.body.innerText.trim()) throw new Error('Document has no visible text');
+  for (const image of document.images) {
+    if (!image.naturalWidth || !image.naturalHeight || !image.width || !image.height) throw new Error('Document image did not render');
+  }
+}
+
+async function _renderPdfWithElectron(_ElectronBrowserWindow, fullHtml, pageSize, landscape, check) {
   if (!_ElectronBrowserWindow) throw new Error('Electron BrowserWindow is not available');
   let win;
   try {
     win = new _ElectronBrowserWindow({ show: false, webPreferences: { offscreen: true } });
     await win.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(fullHtml));
-    await new Promise(r => setTimeout(r, 200));
-    const pdfBuffer = await win.webContents.printToPDF({
+    if (check) await win.webContents.executeJavaScript(`(${checkDocumentLayout.toString()})()`);
+    else await new Promise(r => setTimeout(r, 200));
+    return await win.webContents.printToPDF({
       pageSize,
       landscape,
       printBackground: true,
       margins: { marginType: 'custom', top: 0.4, bottom: 0.4, left: 0.5, right: 0.5 },
     });
-    fs.mkdirSync(path.dirname(absPath), { recursive: true });
-    fs.writeFileSync(absPath, pdfBuffer);
-    return pdfBuffer.length;
   } finally {
     try { win && win.destroy(); } catch (_) {}
   }
 }
 
-async function _writePdfWithPlaywright(fullHtml, absPath, pageSize, landscape) {
+async function _renderPdfWithPlaywright(fullHtml, pageSize, landscape, check) {
   const pw = await import('playwright-core');
   const chromium = pw.chromium || pw.default?.chromium;
   if (!chromium) throw new Error('playwright-core loaded but chromium not found');
@@ -76,18 +86,24 @@ async function _writePdfWithPlaywright(fullHtml, absPath, pageSize, landscape) {
   try {
     const page = await browser.newPage();
     await page.setContent(fullHtml, { waitUntil: 'load' });
-    await page.pdf({
-      path: absPath,
+    if (check) await page.evaluate(checkDocumentLayout);
+    return await page.pdf({
       format: pageSize,
       landscape,
       printBackground: true,
       margin: { top: '0.4in', bottom: '0.4in', left: '0.5in', right: '0.5in' },
     });
-    const stat = fs.statSync(absPath);
-    return stat.size;
   } finally {
     await browser.close().catch(() => {});
   }
+
+}
+
+export async function renderMarkdownPdf(markdown, { BrowserWindow, pageSize = 'A4', landscape = false, headerImage } = {}) {
+  const html = _markdownToPdfHtml(markdown, headerImage);
+  return BrowserWindow
+    ? _renderPdfWithElectron(BrowserWindow, html, pageSize, landscape, headerImage !== undefined)
+    : _renderPdfWithPlaywright(html, pageSize, landscape, headerImage !== undefined);
 }
 
 // ── YouTube thumbnail proxy ───────────────────────────────────────────────
@@ -128,13 +144,11 @@ export function registerMarkdownPdfAndYoutubeRoutes(app, { express, getElectronB
     if (!markdown) return res.status(400).json({ error: 'markdown is required' });
     if (!outputPath) return res.status(400).json({ error: 'outputPath is required' });
     const absPath = path.resolve(outputPath);
-    const fullHtml = _markdownToPdfHtml(markdown);
     try {
       fs.mkdirSync(path.dirname(absPath), { recursive: true });
-      const _ElectronBrowserWindow = getElectronBrowserWindow();
-      const bytes = _ElectronBrowserWindow
-        ? await _writePdfWithElectron(_ElectronBrowserWindow, fullHtml, absPath, pageSize, landscape)
-        : await _writePdfWithPlaywright(fullHtml, absPath, pageSize, landscape);
+      const pdf = await renderMarkdownPdf(markdown, { BrowserWindow: getElectronBrowserWindow(), pageSize, landscape });
+      fs.writeFileSync(absPath, pdf);
+      const bytes = pdf.length;
       if (!fs.existsSync(absPath) || fs.statSync(absPath).size <= 0) throw new Error('PDF file was not created');
       res.json({ ok: true, path: absPath, bytes });
     } catch (err) {

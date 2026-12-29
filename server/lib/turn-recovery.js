@@ -3,11 +3,25 @@ import { estimateTokens } from './token-budget.js';
 export const EDIT_ACTION = 'Make the smallest safe edit NOW if needed, then validate it. If behavior already exists, register the relevant files and verify it with a focused behavior check instead of a cosmetic edit.';
 
 const projectTools = {
+  deliver: ['fauna_write_document'],
   inspect: ['fauna_workspace_search', 'fauna_grep', 'fauna_read_file', 'fauna_file_search'],
   implement: ['fauna_read_file', 'fauna_grep', 'fauna_file_search', 'fauna_workspace_search', 'fauna_apply_patch',
     'fauna_write_file', 'fauna_write_files', 'fauna_replace_string', 'fauna_plan', 'fauna_test_results', 'fauna_shell_exec'],
   verify: ['fauna_read_file', 'fauna_plan', 'fauna_test_results', 'fauna_shell_exec'],
 };
+
+const evidenceFor = {
+  inspect: 'Answer from observed sources; distinguish optional probes from required checks.',
+  implement: 'Verify the requested change or demonstrate existing behavior. Do not edit solely for evidence.',
+  verify: 'Report the actual check result, including failures. Reading source is not a passing test.',
+  deliver: 'Produce the requested document and verify the saved bytes. An intermediate file is not the deliverable.',
+};
+
+export function selectOutcome(intent, format) {
+  if (!Object.hasOwn(evidenceFor, intent)) return null;
+  return { intent, evidence: evidenceFor[intent],
+    ...(intent === 'deliver' && ['pdf', 'md', 'txt'].includes(format) ? { format } : {}) };
+}
 
 export function projectCapabilitiesFor(intent, { writable, shell, allows }) {
   if (!Object.hasOwn(projectTools, intent)) return [];

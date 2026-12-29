@@ -693,6 +693,7 @@ registerChatRoute(app, {
   },
   setActiveModel: (m) => { _activeModel = m; },
   getMainWindows: () => (_ElectronBrowserWindow?.getAllWindows?.() || []),
+  getElectronBrowserWindow: () => _ElectronBrowserWindow,
   sendNotification: (title, body) => {
     try {
       const { Notification: ElectronNotification } = _require('electron');
