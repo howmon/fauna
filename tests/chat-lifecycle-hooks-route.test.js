@@ -4094,6 +4094,41 @@ describe('POST /api/chat lifecycle hooks', () => {
     }
   });
 
+  it('distinguishes empty inspection searches from failed assertions and missing files', async () => {
+    llm.supportsTools = true;
+    write(path.join(workspaceRoot, 'labels.txt'), 'present\n');
+    for (const [id, command] of Object.entries({
+      batch: "cat labels.txt; grep -n 'missing' labels.txt", assertion: 'grep -q missing labels.txt',
+      broken: 'grep missing nonexistent.txt', partial: 'false && grep missing labels.txt',
+    })) llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_shell_exec', { command }, id));
+    llm.create.mockImplementation(() => mockStopStream('No matching label.'));
+    const response = await app.invoke('POST', '/api/chat', { body: { taskCwd: workspaceRoot,
+      messages: [{ role: 'user', content: 'Inspect the available labels.' }] } });
+    const results = parseSse(response.chunks).filter(event => event.type === 'tool_activity_result');
+    expect(results.map(e => e.status)).toEqual(['completed', 'failed', 'failed', 'failed']);
+    expect(results[0].summary).toContain('Final search: no matches');
+    expect(results[2].output).toContain('nonexistent.txt');
+  });
+
+  it('identifies the stale target and leaves earlier files unchanged on a multi-file patch mismatch', async () => {
+    llm.supportsTools = true;
+    const target = path.join(workspaceRoot, 'controller.js');
+    const other = path.join(workspaceRoot, 'other.js');
+    write(target, '  const current = true;\n');
+    write(other, 'before\n');
+    const read = id => mockToolCallStream('fauna_read_file', { path: target }, id);
+    llm.create.mockResolvedValueOnce(read('initial')).mockResolvedValueOnce(mockToolCallStream('fauna_apply_patch', {
+      patch: `*** Begin Patch\n*** Update File: ${other}\n@@\n-before\n+after\n*** Update File: ${target}\n@@\n-    const current = true;\n+    const current = false;\n*** End Patch`,
+    }, 'stale')).mockResolvedValueOnce(read('fresh')).mockImplementation(() => mockStopStream('BLOCKED: Context changed.'));
+    const response = await app.invoke('POST', '/api/chat', { body: { taskCwd: workspaceRoot,
+      messages: [{ role: 'user', content: 'Update both controller files.' }] } });
+    const results = parseSse(response.chunks).filter(e => e.type === 'tool_activity_result');
+    expect(results.map(e => e.callId)).toEqual(['initial', 'stale', 'fresh']);
+    const failure = results[1];
+    expect(failure.summary).toContain('controller.js near line 1');
+    expect(fs.readFileSync(other, 'utf8')).toBe('before\n');
+  });
+
   it('does not reuse a local build for a subsequent default build', async () => {
     llm.supportsTools = true;
     write(path.join(workspaceRoot, 'package.json'), JSON.stringify({ scripts: {

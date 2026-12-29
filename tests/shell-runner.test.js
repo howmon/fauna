@@ -31,6 +31,14 @@ describe('shell-runner', () => {
   });
 
   describe('runShell()', () => {
+    it.skipIf(IS_WIN)('keeps the final exception when a failed command exceeds the capture limit', async () => {
+      const result = await runShell({ command: "printf '%05000d\\nTypeError: failed\\n' 0 >&2; exit 1",
+        maxOutputChars: 1024, shellBin: SHELL_BIN, isWin: IS_WIN });
+      expect(result.stderrTruncated).toBe(true);
+      expect(result.stderr.length).toBeLessThanOrEqual(1024);
+      expect(result.stderr).toContain('TypeError: failed');
+    });
+
     it('expands a home shorthand cwd instead of reporting a missing shell executable', async () => {
       const result = await runShell({ command: 'pwd', cwd: '~', shellBin: SHELL_BIN, isWin: IS_WIN });
       expect(result.ok).toBe(true);

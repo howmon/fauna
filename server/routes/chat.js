@@ -107,7 +107,7 @@ import { ChatTracer } from '../../lib/run-ledger.js';
 import { buildDesignTaskContext } from '../../design-prompts.js';
 import { formatImageAssetContext, persistConversationImageAssets } from '../lib/attachment-assets.js';
 import { projectCapabilities } from '../lib/capability-projection.js';
-import { correctedPreflight, deploymentObservation, detectAutoVerifyCommand, documentCheckFiles, endsWithPhpUnit, failedPhpUnitInvocation, resolveBrowserExtensionRoot, resolveVerificationRoot, validationCommandKeys } from '../../lib/verification-command.js';
+import { correctedPreflight, deploymentObservation, detectAutoVerifyCommand, documentCheckFiles, emptySearch, endsWithPhpUnit, failedPhpUnitInvocation, resolveBrowserExtensionRoot, resolveVerificationRoot, validationCommandKeys } from '../../lib/verification-command.js';
 import { ACTION_APPROVALS, asksAboutPriorTurns, browserFollowUp, buildTaskRequirements, explicitlyReadOnly, isImplementationIntent, isLocalDisplayDefect, isStatusQuestion, orchestrationApproval, reportedPageIssue, requestText, resumeAfterToolFailure, submissionFailure, TASK_FIDELITY_RULES } from '../lib/task-requirements.js';
 import { createDefectEvidence } from '../lib/defect-evidence.js';
 import { executableOnPath, freshGradleReport, isFocusedTestCommand, phpTestPreflight, testIdentity, scenarioHints } from '../lib/scenario-tests.js';
@@ -518,12 +518,33 @@ export function buildToolActivityDescriptor(toolName, args = {}) {
   return descriptor;
 }
 
+function commandFailure(result) {
+  const failure = result.failures?.[0] || result.errors?.[0];
+  const exception = result.stderr?.includes('Traceback (most recent call last):')
+    && result.stderr.trim().split('\n').at(-1).match(/^([\w.]+(?:Error|Exception|Interrupt))\b/)?.[1];
+  const reason = result.timedOut ? 'Command timed out' : result.killed ? 'Command stopped'
+    : result.signal ? `Command interrupted by ${result.signal}` : result.error || (failure?.name && `Failed test: ${failure.name}`)
+    || (exception && `Python traceback: ${exception}`)
+    || (Number.isInteger(result.exitCode) ? `Exited with code ${result.exitCode}` : 'Command failed without an exit code');
+  const output = [failure?.message, result.stderr, result.stdout || result.raw]
+    .filter(Boolean).map(text => scrubSecrets(String(text)).text.trim().slice(-1600)).join('\n');
+  const summary = scrubSecrets(String(reason)).text.slice(0, 500);
+  return { status: 'failed', summary, output: output || summary };
+}
+
 export function buildToolActivityResult(toolName, args = {}, result) {
   let parsed = result;
   if (typeof result === 'string') {
     try { parsed = JSON.parse(result); } catch (_) { parsed = null; }
   }
   const detail = toolName === 'fauna_browser' && browserFailureDetail(args.action, parsed);
+  if (toolName === 'fauna_shell_exec' && parsed?.code === 'NO_MATCHES') {
+    return { status: 'completed', summary: parsed.message };
+  }
+  if (['fauna_shell_exec', 'fauna_test_results'].includes(toolName) && parsed &&
+    (parsed.ok === false || parsed.killed || parsed.timedOut || (Number.isInteger(parsed.exitCode) && parsed.exitCode !== 0))) {
+    return commandFailure(parsed);
+  }
   if (detail && args.action !== 'verify') {
     return { status: 'failed', summary: detail.summary, browserResult: { code: detail.code } };
   }
@@ -558,10 +579,26 @@ export function buildToolActivityResult(toolName, args = {}, result) {
     const summary = failed ? detail?.summary || failure
       : args.action === 'verify' ? `Checked ${checks.length} DOM assertions`
         : args.action === 'snapshot' && browserResult.matched != null ? `Found ${browserResult.matched} elements` : 'Completed';
+    if (failed && args.action === 'verify') {
+      const step = Number.isInteger(parsed.failedStep) && parsed.failedStep > 0 && args.steps?.[parsed.failedStep - 1];
+      if (step && /^(?:click|wait|type|select|assert|press|wait-for-drop)$/.test(step.action)) {
+        browserResult.failedStep = parsed.failedStep;
+        browserResult.action = step.action;
+      }
+      const categories = new Set();
+      for (const error of [parsed.exception, parsed.error, ...(Array.isArray(parsed.consoleErrors) ? parsed.consoleErrors : [])]) {
+        const category = typeof error === 'string' && error.match(/\b(?:(?:Type|Reference|Syntax|Range|Eval|URI)Error|DOMException|TimeoutError|ERR_[A-Z_]{2,48})\b/)?.[0];
+        if (category) categories.add(category);
+      }
+      if (categories.size) browserResult.errorTypes = [...categories].slice(0, 6);
+      const output = [browserResult.failedStep && `Step ${browserResult.failedStep}: ${browserResult.action}`,
+        summary, browserResult.errorTypes?.join(', ')].filter(Boolean).join('\n');
+      return { status: 'failed', summary, browserResult, output };
+    }
     return { status: failed ? 'failed' : 'completed', summary, browserResult };
   }
   if (parsed && (parsed.ok === false || parsed.isError === true)) {
-    return { status: 'failed', summary: String(parsed.error || 'Tool failed').slice(0, 500) };
+    return { status: 'failed', summary: scrubSecrets(String(parsed.error || 'Tool failed')).text.slice(0, 500) };
   }
   if (toolName === 'fauna_browser' && args.action === 'extract') {
     const webEvidence = browserWebEvidence(args, parsed);
@@ -2945,6 +2982,20 @@ export function registerChatRoute(app, {
             return JSON.stringify({ ok: false, code: 'USE_INDEXED_SEARCH',
               error: 'rg was not found. Pipeline exit status is not search evidence. Use fauna_grep instead.' });
           }
+          if (!structured && result.exitCode === 1) {
+            const message = emptySearch(command, result);
+            if (message) return scrubSecrets(JSON.stringify({ ok: true, exitCode: 1, code: 'NO_MATCHES', message,
+              stdout: result.stdout, stdoutTruncated: result.stdoutTruncated })).text;
+          }
+          if (!structured && !result.ok) {
+            const failure = commandFailure(result);
+            return JSON.stringify({ ok: false, exitCode: result.exitCode, error: failure.summary,
+              killed: result.killed, timedOut: result.timedOut, signal: result.signal,
+              stderr: scrubSecrets(result.stderr || '').text.slice(-4000), stdout: scrubSecrets(result.stdout || '').text.slice(-11000),
+              stdoutTruncated: result.stdoutTruncated || result.stdout?.length > 11000,
+              stderrTruncated: result.stderrTruncated || result.stderr?.length > 4000,
+              guidance: 'Inspect the failing stage. Keep earlier successful work; do not replay a compound command with side effects.' });
+          }
           return structured ? scrubSecrets(JSON.stringify(result)).text : formatShellResultForLLM(result);
         },
 
@@ -3692,6 +3743,13 @@ export function registerChatRoute(app, {
         'fauna_read_file', 'fauna_file_search', 'fauna_grep',
         'fauna_workspace_search', 'fauna_semantic_search', 'fauna_shell_exec',
       ]);
+      const clearFileObservations = ({ keepShell = false } = {}) => {
+        for (const key of toolCallsSeen.keys()) {
+          const name = key.split('|')[0];
+          if (keepShell && name === 'fauna_shell_exec') continue;
+          if (FILE_OBSERVATION_TOOLS.has(name)) toolCallsSeen.delete(key);
+        }
+      };
       const invalidateVerification = (files = []) => {
         if (appReceipt) {
           appReceipt = null;
@@ -3701,9 +3759,7 @@ export function registerChatRoute(app, {
         snapshotRecoveryUsed = false;
         browserInteractionObserved = false;
         defect.edit(files);
-        for (const key of toolCallsSeen.keys()) {
-          if (FILE_OBSERVATION_TOOLS.has(key.split('|')[0])) toolCallsSeen.delete(key);
-        }
+        clearFileObservations();
         verificationRevision++;
         postEditReads = 0;
         deploymentReports.length = 0;
@@ -4984,7 +5040,11 @@ export function registerChatRoute(app, {
               }
               if (toolFailed) {
                 toolCallsSeen.delete(callKey);
-                const hint = executionRecoveryHint(toolContent);
+                if (toolName === 'fauna_apply_patch' && activityResult.summary?.startsWith('Hunk context not found')) {
+                  clearFileObservations({ keepShell: true });
+                  actionResultCache.invalidate(actionCacheScope, 'patch-context-mismatch');
+                }
+                const hint = executionRecoveryHint([activityResult.output, toolContent].filter(Boolean).join('\n'));
                 if (hint) toolContent += '\n\n[Fauna recovery guidance: ' + hint + ']';
               } else {
                 toolCallsSeen.set(callKey, toolContent);

@@ -469,7 +469,7 @@ it('runs Fauna journey code against a real rendered theme fixture, detecting mis
     const independent = await sandbox._verifyBrowserJourney({ ...journey, steps: [] }, 'b');
     expect(independent.error).toContain('journey steps');
     const invalidFixture = await first;
-    expect(invalidFixture).toMatchObject({ ok: false, checks: [{ actual: '0px', expected: '6px' }] });
+    expect(invalidFixture).toMatchObject({ ok: false, failedStep: 2, checks: [{ actual: '0px', expected: '6px' }] });
     expect(invalidFixture.snapshot).toMatchObject({ matched: 1, elements: [
       { selector: '#marker', x: expect.any(Number), y: expect.any(Number), width: 32, height: 32 },
     ] });
@@ -477,6 +477,7 @@ it('runs Fauna journey code against a real rendered theme fixture, detecting mis
     const fixedFixture = await sandbox._verifyBrowserJourney({ ...journey, url: journey.url + '?themed' }, 'a');
     expect(fixedFixture, JSON.stringify(fixedFixture)).toMatchObject({ ok: true, consoleChecked: true });
     expect(passedBrowserVerification(fixedFixture)).toBe(true);
+    expect(fixedFixture).not.toHaveProperty('failedStep');
     const invoice = await sandbox._verifyBrowserJourney({ url: journey.url, steps: [
       { action: 'wait', selector: '#unit', property: 'visible' },
       { action: 'select', selector: '#unit', value: '150000' },

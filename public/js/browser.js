@@ -2208,6 +2208,7 @@ async function _verifyBrowserJourney(action, convId) {
     }
     evidence.wasCurrentPage = previousUrl === evidence.startUrl;
     for (var step of action.steps) {
+      evidence.failedStep = evidence.steps.length + 1;
       if (Date.now() - started > 45000) throw new Error('Browser journey timed out');
       if (getActiveWebview(convId) !== wv) throw new Error('Browser target changed during verification');
       if (_isLoginRedirect(action.url, wv.getURL())) {
@@ -2289,6 +2290,7 @@ async function _verifyBrowserJourney(action, convId) {
         }
       }
     }
+    delete evidence.failedStep;
     await new Promise(function(r) { setTimeout(r, 200); });
     if (getActiveWebview(convId) !== wv) throw new Error('Browser target changed during verification');
     var conv = typeof getConv === 'function' ? getConv(convId) : null;
@@ -2310,6 +2312,7 @@ async function _verifyBrowserJourney(action, convId) {
     evidence.ok = true;
   } catch (error) {
     evidence.error = error.message;
+    evidence.exception = error.name;
     if (!evidence.code) evidence.code = !evidence.navigated ? 'journey_setup_failed' : 'journey_failed';
     if (evidence.navigated && tab && getActiveWebview(convId) === wv) {
       evidence.url = wv.getURL();

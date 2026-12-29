@@ -2,6 +2,25 @@ import { describe, expect, it } from 'vitest';
 import { buildToolActivityDescriptor, buildToolActivityResult } from '../server/routes/chat.js';
 
 describe('structured chat tool activity descriptors', () => {
+  it('reports the failed journey step and exception classes without leaking page data', () => {
+    const result = buildToolActivityResult('fauna_browser', { action: 'verify', steps: [{ action: 'click' }, { action: 'wait' }] },
+      { ok: false, code: 'journey_failed', failedStep: 2, exception: 'TypeError', error: 'PRIVATE',
+        consoleErrors: ['Uncaught ReferenceError: PRIVATE'] });
+    expect(result.browserResult).toMatchObject({ failedStep: 2, action: 'wait', errorTypes: ['TypeError', 'ReferenceError'] });
+    expect(JSON.stringify(result)).not.toContain('PRIVATE');
+  });
+
+  it('preserves timeout, signal and test diagnostics instead of a generic tool failure', () => {
+    const shell = result => buildToolActivityResult('fauna_shell_exec', {}, { ok: false, exitCode: 130, ...result });
+    expect(shell({ timedOut: true, signal: 'SIGTERM' }).summary).toContain('timed out');
+    expect(shell({ signal: 'SIGINT' }).summary).toContain('SIGINT');
+    const failure = buildToolActivityResult('fauna_test_results', {}, { ok: false, exitCode: 1,
+      failures: [{ name: 'missing translation', message: 'AssertionError' }], raw: 'ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890' });
+    expect(failure.summary).toContain('missing translation');
+    expect(failure.output).toContain('AssertionError');
+    expect(failure.output).not.toContain('ghp_');
+  });
+
   it('describes file reads with exact line ranges', () => {
     expect(buildToolActivityDescriptor('fauna_read_file', {
       path: '/repo/public/js/chat.js', startLine: 1400, endLine: 1485,

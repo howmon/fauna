@@ -13,6 +13,19 @@ const stylesSource = fs.readFileSync(path.join(root, 'public/css/styles.css'), '
 const markdownSource = fs.readFileSync(path.join(root, 'public/js/markdown.js'), 'utf8');
 
 describe('assistant activity timeline', () => {
+  it('retains late command failures after the live output view fills up', () => {
+    const entry = { output: '' };
+    const context = { _currentActivityEntry: entry, _activityEntryByCallId: { late: entry },
+      _lastToolOutputAccum: '', _toolOutputBlockChars: 200000, evt: { type: 'tool_output', output: 'Traceback: late failure' } };
+    vm.runInNewContext(chatSource.slice(chatSource.indexOf("if (evt.type === 'tool_output')"),
+      chatSource.indexOf("if (evt.type === 'tool_waiting_for_input')")), context);
+    expect(entry.output).toContain('Traceback: late failure');
+    vm.runInNewContext(chatSource.slice(chatSource.indexOf('function _updateLiveToolActivityResult'),
+      chatSource.indexOf('function _ensureLiveToolOutputBlock')), context);
+    context._updateLiveToolActivityResult({ status: 'failed', callId: 'late', output: 'Failed at step 2' });
+    expect(entry.output).toContain('Failed at step 2');
+  });
+
   it('labels only the kind of check the host passed and never gives blocked runs a success badge', () => {
     const context = { document: { createElement: () => ({}) } };
     vm.runInNewContext(uiSource.slice(uiSource.indexOf('function appendTaskOutcome'), uiSource.indexOf('function formatActivityElapsedSeconds')), context);

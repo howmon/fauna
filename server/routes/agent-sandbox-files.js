@@ -154,7 +154,7 @@ function _isFileOp(line) {
   return /^\*\*\* (Add File|Delete File|Update File|End Patch)/.test(line.trim());
 }
 
-function _applyHunk(fileContent, hunkLines) {
+function _applyHunk(fileContent, hunkLines, filePath) {
   const searchLines  = [];
   const replaceLines = [];
 
@@ -182,7 +182,11 @@ function _applyHunk(fileContent, hunkLines) {
     const idx = fileContent.indexOf(searchCRLF);
     return fileContent.slice(0, idx) + replaceStr + fileContent.slice(idx + searchCRLF.length);
   }
-  throw new Error('Hunk context not found in file:\n' + JSON.stringify(searchStr.slice(0, 200)));
+  const anchors = new Set(searchLines.map(line => line.trim()).filter(line => line.length >= 8));
+  const lines = fileContent.split('\n');
+  const index = lines.findIndex(line => anchors.has(line.trim()));
+  const location = index < 0 ? '' : ` near line ${index + 1}`;
+  throw new Error(`Hunk context not found in ${filePath}${location}. No patch applied. Read the current lines and rebuild the hunk with exact context before retrying.\n` + JSON.stringify(searchStr.slice(0, 200)));
 }
 
 function _summarizePatchPlan(plan) {
@@ -258,7 +262,7 @@ function _buildPatchPlan(patchText, cwd, context) {
             hunkLines.push(lines[i]);
             i++;
           }
-          fileContent = _applyHunk(fileContent, hunkLines);
+          fileContent = _applyHunk(fileContent, hunkLines, origPath);
         } else {
           i++;
         }

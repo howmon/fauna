@@ -1925,6 +1925,9 @@ async function streamResponse(conv, execution, queuedItem) {
     if (!entry) return;
     if (evt.browserResult && entry.activity?.toolName === 'fauna_browser') entry.activity.browserResult = evt.browserResult;
     entry.resultSummary = String(evt.summary || '');
+    if (evt.status === 'failed' && evt.output && !entry.output.includes(evt.output)) {
+      entry.output = [entry.output, evt.output].filter(Boolean).join('\n').slice(-20000);
+    }
     if (!entry.step) return;
     entry.progress = '';
     updateActivityStepDetail(entry.step, _activityEntryDetail(entry));
@@ -2829,6 +2832,10 @@ async function streamResponse(conv, execution, queuedItem) {
             // not treat stdout/stderr as model-authored markdown.
             _lastToolOutputAccum = ((_lastToolOutputAccum || '') + evt.output).slice(-1000);
             var TOOL_OUTPUT_VIEW_CAP = 200000;
+            if (_currentActivityEntry && evt.output) {
+              var tailLimit = _toolOutputBlockChars >= TOOL_OUTPUT_VIEW_CAP ? 2048 : 20000;
+              _currentActivityEntry.output = (_currentActivityEntry.output + evt.output).slice(-tailLimit);
+            }
             if (_toolOutputBlockChars < TOOL_OUTPUT_VIEW_CAP) {
               var _piece = evt.output || '';
               if (_toolOutputBlockChars + _piece.length >= TOOL_OUTPUT_VIEW_CAP) {
@@ -2842,7 +2849,6 @@ async function streamResponse(conv, execution, queuedItem) {
                 outPre.scrollTop = outPre.scrollHeight;
               }
               if (_currentActivityEntry && _piece) {
-                _currentActivityEntry.output = (_currentActivityEntry.output + _piece).slice(-20000);
                 if (_currentActivityEntry.step) updateActivityStepDetail(_currentActivityEntry.step, _activityEntryDetail(_currentActivityEntry));
               }
               if (isActive()) scrollBottom();

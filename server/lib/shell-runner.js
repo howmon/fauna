@@ -133,10 +133,13 @@ export function runShell({
       terminate();
     }, timeoutMs);
 
+    let stdoutTail = '', stderrTail = '';
+    const tailLimit = Math.min(maxOutputChars, 2048);
     if (child.stdout) {
       child.stdout.setEncoding('utf8');
       child.stdout.on('data', (chunk) => {
         const text = String(chunk);
+        stdoutTail = (stdoutTail + text).slice(-tailLimit);
         testRunRegistry.append(monitorId, text);
         if (stdout.length < maxOutputChars) {
           const room = maxOutputChars - stdout.length;
@@ -154,6 +157,7 @@ export function runShell({
       child.stderr.setEncoding('utf8');
       child.stderr.on('data', (chunk) => {
         const text = String(chunk);
+        stderrTail = (stderrTail + text).slice(-tailLimit);
         testRunRegistry.append(monitorId, text);
         if (stderr.length < maxOutputChars) {
           const room = maxOutputChars - stderr.length;
@@ -195,6 +199,10 @@ export function runShell({
       clearTimeout(timer);
       if (signal) signal.removeEventListener?.('abort', onAbort);
       const resultExitCode = code != null ? code : (sig ? 130 : 0);
+      if (resultExitCode !== 0 || timedOut || killed) {
+        if (stdoutTruncated) stdout = stdout.slice(0, maxOutputChars - stdoutTail.length) + stdoutTail;
+        if (stderrTruncated) stderr = stderr.slice(0, maxOutputChars - stderrTail.length) + stderrTail;
+      }
       testRunRegistry.finish(monitorId, {
         ok: resultExitCode === 0 && !timedOut && !killed,
         exitCode: resultExitCode, killed, timedOut,
