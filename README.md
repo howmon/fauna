@@ -12,7 +12,7 @@ Streaming AI with real shell, browser, Figma, file editing, voice, video, and a 
 
 In a standalone desktop chat, ask for an answer or draft, then follow up with a format or layout change. Fauna can create a new PDF, Markdown or text document in `~/Documents/Fauna` without granting workspace editing access. PDFs can include a local PNG, JPEG or WebP header image from the request or the conversation's saved attachments. The writer checks visible text, image rendering when requested, and saved bytes before reporting the file. It never overwrites an existing document. Project edits still require a workspace.
 
-Tool discovery accepts a model-selected outcome (inspect, implement, verify or deliver) and returns the relevant capabilities and evidence requirements. Discovery cannot grant permissions or discard existing verification obligations. A rejected export that never started writing is not a code change. Chat rejections and empty replies show an error rather than a blank message. Exported transcripts include the failure code and HTTP status when available.
+Tool discovery accepts a model-selected outcome (inspect, implement, verify or deliver) and returns the relevant capabilities and evidence requirements. Discovery cannot grant permissions or discard existing verification obligations. A rejected export that never started writing is not a code change. Attached page text is context, not an instruction to edit files or run browser checks. Stopping before an answer leaves a visible status; an unexpected empty reply shows an error even after tool activity. Exported transcripts include the failure code and HTTP status when available.
 
 **Chat recovery.** Reopening a desktop chat reconnects to its saved run instead of submitting the prompt again. General settings let you opt into recovery after updates or after updates and Quit, and prevent idle sleep while plugged in or always during chat. Both options default to off. Automatic restart is limited to compatible, checkpointed turns before any potentially mutating action. Check **Runs** for interrupted work and pending permissions. Local execution pauses during sleep and stops when Fauna quits. See [recovery scope and limitations](docs/engineering/persistent-agent-runtime.md).
 
@@ -530,7 +530,9 @@ Use one active Fauna instance per bot token. Telegram long polling cannot safely
 
 ### Browser extension
 
-In the app: Settings → Browser Extension → Install. Or call `POST /api/browser-ext/install` directly. The extension ([browser-extension/](browser-extension)) ships a Chrome sidepanel, popup, background worker, and content script that bridges to Fauna over the local port.
+In the desktop app, go to **Settings → Browser use → Download Extension** and choose a permanent location. In Chrome or Edge, open **Extensions**, enable **Developer mode**, select **Load unpacked**, and choose the saved `fauna-browser-extension` folder. No extraction is needed. The extension ([browser-extension/](browser-extension)) ships a Chrome sidepanel, popup, background worker, and content script that bridges to Fauna over the local port.
+
+When Fauna works on a page, a translucent emerald outline follows the target tab. It leaves the page interactive, stays still with reduced motion, and clears after five seconds of inactivity. Browser-protected pages may not show it. Reload the extension after updating its files.
 
 ### Cloud sync
 

@@ -737,47 +737,63 @@ function copyBrowserExtPath() {
   });
 }
 
-async function downloadBrowserExt() {
-  var btn = document.getElementById('browser-ext-download-btn');
-  var result = document.getElementById('browser-ext-install-result');
+var downloadedExtDir = '';
+
+async function _openExtInstallDir() {
+  try {
+    var dir = downloadedExtDir;
+    if (!dir) {
+      var info = await (await fetch('/api/browser-ext/info')).json();
+      dir = info.installDir || info.bundledDir;
+      if (!dir) throw new Error(info.error || 'Download the extension first.');
+    }
+    var response = await fetch('/api/open-folder', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ folderPath: dir })
+    });
+    var data = await response.json();
+    if (!data.ok) throw new Error(data.error || 'Could not open the extension folder.');
+  } catch (e) {
+    showToast(e.message);
+  }
+}
+
+async function downloadBrowserExt(settingsButton) {
+  var btn = settingsButton || document.getElementById('browser-ext-download-btn');
+  var result = document.getElementById(settingsButton ? 'browser-ext-settings-result' : 'browser-ext-install-result');
+  var originalLabel = btn && btn.innerHTML;
   if (btn) {
     btn.disabled = true;
     btn.innerHTML = '<i class="ti ti-loader"></i> Choosing folder…';
   }
-  if (result) {
+  if (result && !settingsButton) {
     result.className = 'setup-inline-result';
     result.textContent = '';
   }
   try {
     var r = await fetch('/api/browser-ext/download', { method: 'POST' });
     var d = await r.json();
-    if (d.ok) {
-      if (result) {
-        result.className = 'setup-inline-result ok';
-        result.innerHTML = '<i class="ti ti-check"></i> Saved to ' + d.downloadDir;
-      }
-      var browserPath = document.getElementById('browser-ext-path');
-      if (browserPath) browserPath.textContent = d.downloadDir;
-      showToast('Extension saved to ' + d.downloadDir);
-    } else if (d.cancelled) {
-      // user cancelled
-    } else {
-      if (result) {
-        result.className = 'setup-inline-result err';
-        result.innerHTML = '<i class="ti ti-x"></i> ' + (d.error || 'Unknown error');
-      }
-      showToast(d.error || 'Could not save browser extension');
+    if (d.cancelled) return;
+    if (!r.ok || !d.ok || !d.downloadDir) throw new Error(d.error || 'Could not save browser extension');
+    downloadedExtDir = d.downloadDir;
+    if (result) {
+      if (!settingsButton) result.className = 'setup-inline-result ok';
+      result.textContent = 'Saved to ' + d.downloadDir;
     }
+    var browserPath = document.getElementById('browser-ext-path');
+    if (!settingsButton && browserPath) browserPath.textContent = d.downloadDir;
+    showToast('Extension saved to ' + d.downloadDir);
   } catch (e) {
     if (result) {
-      result.className = 'setup-inline-result err';
-      result.innerHTML = '<i class="ti ti-x"></i> ' + e.message;
+      if (!settingsButton) result.className = 'setup-inline-result err';
+      result.textContent = e.message;
     }
     showToast(e.message || 'Could not save browser extension');
-  }
-  if (btn) {
-    btn.disabled = false;
-    btn.innerHTML = '<i class="ti ti-file-download"></i> Save to Folder…';
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.innerHTML = originalLabel;
+    }
   }
 }
 

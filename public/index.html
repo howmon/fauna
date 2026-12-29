@@ -1388,11 +1388,13 @@
         Install the <strong style="color:var(--fau-text)">Fauna Browser Bridge</strong> extension in Chrome or Edge to connect your external browser to Fauna.
         Once installed the extension bridges tabs, screenshots, forms, and page content to the AI.
       </div>
-      <div style="margin-top:8px;display:flex;gap:6px">
-        <button class="settings-row-btn" style="flex:1" onclick="_openExtInstallDir()"><i class="ti ti-folder-open"></i> Show Extension Folder</button>
+      <div style="margin-top:8px;display:flex;flex-wrap:wrap;gap:6px">
+        <button type="button" class="settings-row-btn" style="flex:1;min-width:150px" onclick="downloadBrowserExt(this)"><i class="ti ti-download"></i> Download Extension</button>
+        <button type="button" class="settings-row-btn" style="flex:1;min-width:150px" onclick="_openExtInstallDir()"><i class="ti ti-folder-open"></i> Show Extension Folder</button>
       </div>
+      <div id="browser-ext-settings-result" class="settings-hint" role="status" style="overflow-wrap:anywhere"></div>
       <div class="settings-hint" style="margin-top:6px;font-size:10.5px">
-        In Chrome/Edge → go to <code style="background:var(--fau-surface3);padding:1px 4px;border-radius:3px">Extensions</code> → enable Developer mode → Load unpacked → select the extension folder above.
+        Choose where to save the extension. In Chrome or Edge, open <strong>Extensions</strong>, enable <strong>Developer mode</strong>, then select <strong>Load unpacked</strong> and choose the <code>fauna-browser-extension</code> folder. Keep this folder in place.
       </div>
     </div>
   </div>
@@ -2954,16 +2956,6 @@ Examples:
       if (dot2) { dot2.style.background = '#555'; dot2.style.boxShadow = 'none'; }
       if (lbl2) { lbl2.textContent = 'Not connected'; lbl2.style.color = 'var(--fau-text-muted)'; }
     });
-  }
-
-  function _openExtInstallDir() {
-    fetch('/api/ext/install-dir').then(function(r){ return r.json(); }).then(function(d) {
-      if (d.path) {
-        fetch('/api/shell-open', { method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ path: d.path }) }).catch(function(){});
-      }
-    }).catch(function(){});
   }
 
   _startFaunaHeaderUpdatePolling();

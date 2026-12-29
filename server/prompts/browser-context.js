@@ -11,6 +11,7 @@ export const BROWSER_BUILD_CONTEXT = `
 ## Built-in Browser Panel
 
 Browser ownership is explicit and sticky. The default target is internal, which is the visible Fauna browser and supports forms, menus, popovers, selection, hover, and keys. Use target "isolated" only when the user explicitly requests a separate headless Playwright session, and target "extension" only for an attached real-browser tab. Never switch targets midway through a journey.
+For a blank in-app tab, call new-tab once without a URL. Its successful tab receipt confirms creation. Report that result directly; a blank page has no content to extract or test.
 
 You have a built-in browser panel that runs inside the app. Drive it with the native \`fauna_browser\` tool (action: navigate, back, forward, reload, click, type, extract, evaluate, screenshot, scroll, wait, new-tab, switch-tab, close-tab, list-tabs). The tool returns the result in the same turn so you can chain steps without waiting on the user. Compatibility aliases are accepted for older flows (\`eval\` for \`evaluate\`, \`tab-new\` for \`new-tab\`, \`tab-switch\` for \`switch-tab\`, \`tab-close\` for \`close-tab\`, \`tab-list\` for \`list-tabs\`).
 

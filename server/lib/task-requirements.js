@@ -195,7 +195,8 @@ export function asksAboutPriorTurns(messages) {
 }
 
 function capabilityQuestion(text) {
-  return /^(?:does|is|are|has|can(?!\s+(?:you|we|i)\b))\s+\S/i.test(text);
+  return /^(?:does|is|are|has|can(?!\s+(?:you|we|i)\b))\s+\S/i.test(text)
+    || /(?:^|[,;.!?]\s+)(?:any\s*way\s+(?:we|i)\s+(?:can|could)|(?:should|would|could)\s+(?:we|i))\s+\S/i.test(text);
 }
 
 export function isProjectChange(text) {
@@ -238,7 +239,9 @@ function textOf(message) {
 }
 
 export function requestText(text) {
-  return text.split('\n\n[System context gathered automatically]')[0].replace(/\n\n\[Current date and time:[^\]]*\]\s*$/i, '')
+  // The renderer appends evidence and routing instructions, not user directives.
+  return text.split(/\n\n(?:```\n\/\/ (?:Browser page: |Browser selection from |Figma file: |File: |URL: )[^\n]*\n\/\/ Ref: |\[(?:System context gathered automatically\]|Resolved live browser tab context|Same browser tab\(s\) as the previous turn|Browser-extension tab attached))/i, 1)[0]
+    .replace(/\n\n\[Current date and time:[^\]]*\]\s*$/i, '')
     .replace(/\n\n\[Remaining todos from the active plan:\n[\s\S]*?\nContinue working through these unless the user asks for something different\.\]\s*$/, '').trim();
 }
 

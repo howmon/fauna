@@ -1537,8 +1537,15 @@ export function registerChatRoute(app, {
       return { added: n - lcs, removed: m - lcs };
     };
     let allowDisplay = false;
+    const pendingFileCards = new Map();
     const passedBrowserVerification = result => validBrowserEvidence(result, { allowDisplay });
     const send = (obj) => {
+      if (obj?.type === 'done') {
+        for (const card of pendingFileCards.values()) {
+          if (fs.existsSync(card.path)) _rawSend(card);
+        }
+        pendingFileCards.clear();
+      }
       if (obj?.type === 'task_result' && taskCoverage?.hasItems()) {
         const coverage = taskCoverage.report({ shadow: smartAgentV2 });
         obj = { ...obj, verification: { ...obj.verification, coverage } };
@@ -3609,7 +3616,7 @@ export function registerChatRoute(app, {
       };
       // Latest user message text — feeds the relevance scorer in
       // compressToolOutput so query-relevant rows survive compression.
-      const _lastUserQuery = (() => {
+      const userMessageWithContext = (() => {
         if (approval || resumeSignIn) return taskRequirements.intent;
         for (let i = messages.length - 1; i >= 0; i--) {
           const m = messages[i];
@@ -3619,7 +3626,8 @@ export function registerChatRoute(app, {
         }
         return !isolateContext && !isDelegation ? taskRequirements.intent : '';
       })();
-      const _hasSharedBrowserTabContext = /\[(?:Resolved live browser tab context|Same browser tab\(s\) as the previous turn|Browser-extension tab attached)/i.test(_lastUserQuery);
+      const _lastUserQuery = requestText(userMessageWithContext);
+      const _hasSharedBrowserTabContext = /\[(?:Resolved live browser tab context|Same browser tab\(s\) as the previous turn|Browser-extension tab attached)/i.test(userMessageWithContext);
       const displayDefect = !noTools && !isDelegation && !taskRequirements.readOnly && isLocalDisplayDefect(taskRequirements.intent);
       const scenario = (investigation || displayDefect) && !_hasSharedBrowserTabContext && !isOrchestratorTurn
         && !isCLI && !isProjectSearch && !isolateContext && verificationProjectRoot && (taskCwd || _projectRecord?.rootPath)
@@ -3717,7 +3725,9 @@ export function registerChatRoute(app, {
       let uiChangeDetected = displayDefect || (!smartAgentV2 && (_writeIntentTurn || autonomousMode) && isUiChange(_lastUserQuery));
       let browserVerificationForced = req.body?.requireBrowserVerification === true || (pageIssue?.symptom === '404' && !noTools && !taskRequirements.readOnly)
         || resumedWork?.browser === true
-        || /\b(?:e2e|end.to.end|live (?:browser|extension|ui)|in.app browser)\b/i.test(_lastUserQuery);
+        || /\b(?:e2e|end.to.end)\b/i.test(_lastUserQuery)
+        || (/\b(?:live (?:browser|extension|ui)|in.app browser)\b/i.test(_lastUserQuery)
+          && /\b(?:test|verify|validate|assert|check|reproduce|confirm)\b/i.test(_lastUserQuery));
       let extensionRoot = null;
       let browserVerificationRequired = false;
       let browserVerification = null;
@@ -3956,7 +3966,7 @@ export function registerChatRoute(app, {
       if (managedOnly) allMessages.push({ role: 'system', content:
         'No project folder is selected. You can answer in chat or create a managed document. For workspace changes ask for the project destination; do not claim a change was made.' });
       if (assessment) allMessages.push({ role: 'system', content:
-        'Answer the capability or comparison question from relevant source evidence. Do not create a report file, install dependencies or run unrelated suites. Distinguish source findings from live verification. If an optional probe fails, disclose the limitation and deliver the supported findings without repeating equivalent checks.' });
+        'Answer the capability or comparison question from relevant source evidence. A proposed implementation is not a request to perform it. Do not create files, install dependencies or run unrelated suites. Distinguish source findings from live verification. If an optional probe fails, disclose the limitation and deliver the supported findings without repeating equivalent checks.' });
       else if (approval) allMessages.push({ role: 'system', content:
         'Action budget extended. Resume the unfinished task with the next relevant tool now. Do not repeat completed edits. Existing permissions and verification requirements still apply.' });
       if (autonomousMode) {
@@ -5524,7 +5534,7 @@ export function registerChatRoute(app, {
                     if (Array.isArray(parsedWrite.results)) createdRecords.push(...parsedWrite.results);
                     for (const rec of createdRecords) {
                       if (!rec || !rec.path || rec.op === 'skip' || rec.op === 'delete') continue;
-                      send({ type: 'artifact_created', path: rec.path, artType: artifactTypeForPath(rec.path) });
+                      pendingFileCards.set(rec.path, { type: 'artifact_created', path: rec.path, artType: artifactTypeForPath(rec.path) });
                     }
                   }
                 } catch (_) { /* non-fatal */ }
@@ -6671,7 +6681,7 @@ export function registerChatRoute(app, {
             retry('ACTION_REQUIRED', 'Do that step NOW with tools, not narration.');
             // keep continueLoop = true
           } else if (
-            !declaredWorkNudgeFired &&
+            !assessment && !declaredWorkNudgeFired &&
             (!managementToolUsed || codeMutationUsed) &&
             !_inlineMediaTurn &&
             !mutatingToolUsed &&
@@ -6734,7 +6744,7 @@ export function registerChatRoute(app, {
             toolCallCount === 0 &&
             assistantText.trim() &&
             /```\s*(?:shell-output|write-file|shell-exec)\b/i.test(assistantText) &&
-            !/(save|write|persist|create)\s+(?:it|this|the|spec|file|to|in)/i.test(allMessages.filter(m => m.role === 'user').pop()?.content || '')
+            !/(save|write|persist|create)\s+(?:it|this|the|spec|file|to|in)/i.test(_lastUserQuery)
           ) {
             // Fake-execution guard: assistant emitted markdown fenced content
             // (shell-output, write-file, shell-exec) WITHOUT any corresponding tool calls,
@@ -6746,7 +6756,7 @@ export function registerChatRoute(app, {
             toolCallCount === 0 &&
             assistantText.trim() &&
             /```\s*(?:shell-output)\b/i.test(assistantText) &&
-            (/(save|write|persist|create|store|put|export|generate|output|commit|deploy|build)\s+(?:it|this|the|spec|file|to|in|docs|folder|project|directory)/i.test(allMessages.filter(m => m.role === 'user').pop()?.content || '') || /(save|write|store|persist|put|export|generate|output).{0,30}(?:docs|folder|file|directory)/i.test(allMessages.filter(m => m.role === 'user').pop()?.content || ''))
+            (/(save|write|persist|create|store|put|export|generate|output|commit|deploy|build)\s+(?:it|this|the|spec|file|to|in|docs|folder|project|directory)/i.test(_lastUserQuery) || /(save|write|store|persist|put|export|generate|output).{0,30}(?:docs|folder|file|directory)/i.test(_lastUserQuery))
           ) {
             // CRITICAL: fake-execution claim for a SAVE/CREATE operation. User asked to
             // save/write/export/generate to a folder/file, but assistant emitted a fake shell-output
@@ -6789,7 +6799,7 @@ export function registerChatRoute(app, {
             assistantText.trim() &&
             /(?:now\s+(?:replacing|fixing|updating|adding|creating|generating|writing)|let\s+me\s+(?:replace|fix|update|add|create|generate|write)|going\s+to\s+(?:replace|fix|update|add|create|generate|write))\s+[^.!?\n]*(?:file|code|emoji|component|page|section|batch)/i.test(assistantText) &&
             assistantText.split('\n').length <= 3 &&
-            (/(replace|fix|update|add|create|generate|write|build)\s+(?:all|the|every)\s+/i.test(allMessages.filter(m => m.role === 'user').pop()?.content || '') || /(replace|fix|update|build)\s+(?:emoji|icon|component|all)/i.test(allMessages.filter(m => m.role === 'user').pop()?.content || ''))
+            (/(replace|fix|update|add|create|generate|write|build)\s+(?:all|the|every)\s+/i.test(_lastUserQuery) || /(replace|fix|update|build)\s+(?:emoji|icon|component|all)/i.test(_lastUserQuery))
           ) {
             // Forward-operation incomplete: assistant claimed to start a batch operation
             // ("Now replacing...", "Let me fix...") but the response is too short (<=3 lines)

@@ -45,6 +45,20 @@ it.each(['switch', 'reload', 'spa', 'destroy', 'guest', 'project'])('discards a 
   expect(JSON.stringify(result)).not.toContain('STALE');
 });
 
+it('opens exactly one blank tab when the conversation has no browser pane yet', async () => {
+  const tabs = [];
+  const context = vm.createContext({
+    _browserJourneys: new Map(), getActiveWebview: () => tabs[0], _getConvTabs: () => tabs,
+    _getConvActiveTabId: () => tabs[0]?.id, openBrowserPane: vi.fn((url, id) => tabs.push({ id })),
+  });
+  vm.runInContext(source.slice(source.indexOf('function _normalizeBrowserAction('), source.indexOf('function _mapBrowserActionToExtAction'))
+    + source.slice(source.indexOf('async function executeBrowserAction('), source.indexOf('var _browserJourneys')), context);
+  const run = action => context.executeBrowserAction({ action, target: 'internal' }, 'one');
+  expect(await run('list-tabs')).toMatchObject({ ok: true, totalTabs: 0 });
+  expect(await run('new-tab')).toMatchObject({ ok: true, tabId: 'one', totalTabs: 1, url: 'about:blank' });
+  expect(await run('list-tabs')).toMatchObject({ ok: true, totalTabs: 1 });
+});
+
 it('retries only a transient screenshot failure on the original tab', async () => {
   const capturePage = vi.fn().mockRejectedValueOnce(new Error('GUEST_VIEW_MANAGER_CALL: UnknownVizError'))
     .mockResolvedValueOnce({ toDataURL: () => 'data:image/png;base64,cG5n' })

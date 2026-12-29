@@ -18,11 +18,19 @@ describe('assistant activity timeline', () => {
       chatSource.indexOf('// Always save the AI message'));
     const context = { buffer: '', conv: {}, _canonicalAssistantContent: text => text, _taskOutcome: null,
       _streamErrorCode: null, _taskResultContent: '', _activityEntries: [], _streamWidgets: [] };
-    for (const conv of [{ _cancelled: true }, { _waitingForUserAction: { kind: 'interactive' } }]) {
-      const paused = { ...context, conv };
-      vm.runInNewContext(finalize, paused);
-      expect(paused.buffer).toBe('');
-    }
+    const paused = { ...context, conv: { _waitingForUserAction: { kind: 'interactive' } } };
+    vm.runInNewContext(finalize, paused);
+    expect(paused.buffer).toBe('');
+    const stopped = { ...context, conv: { _cancelled: true }, _activityEntries: [{ label: 'Browser' }] };
+    vm.runInNewContext(finalize, stopped);
+    expect(stopped.buffer).toContain('Stopped before a final answer');
+    expect(stopped._taskOutcome).toBeNull();
+    const toolOnly = { ...context, _activityEntries: [{ label: 'Browser' }] };
+    vm.runInNewContext(finalize, toolOnly);
+    expect(toolOnly.buffer).toContain('without an answer');
+    const recovered = { ...toolOnly, buffer: '', _taskResultContent: 'The task needs approval.' };
+    vm.runInNewContext(finalize, recovered);
+    expect(recovered.buffer).toBe('The task needs approval.');
     vm.runInNewContext(finalize, context);
     expect(context.buffer).toContain('without an answer');
     expect(context._taskOutcome).toMatchObject({ status: 'BLOCKED', code: 'empty_stream' });

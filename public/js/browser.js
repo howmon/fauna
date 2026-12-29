@@ -1472,6 +1472,17 @@ async function executeBrowserAction(action, convId) {
     return _readOwnedBrowserTarget(wv, convId, () => _inspectBrowserDom(wv, action));
   }
 
+  if (!wv && action.action === 'new-tab') {
+    // Opening a pane already creates the first tab for this conversation.
+    if (!action.url || action.url === 'about:blank') {
+      openBrowserPane(null, convId);
+      var firstTab = _getConvTabs(convId)[0];
+      if (!firstTab) throw new Error('No browser tab available');
+      return { ok: true, tabId: firstTab.id, tabIndex: 0, totalTabs: 1, url: 'about:blank' };
+    }
+    action = { ...action, action: 'navigate' };
+  }
+
   if (action.action === 'navigate') {
     openBrowserPane(null, convId);
     wv = getActiveWebview(convId);
@@ -1502,7 +1513,7 @@ async function executeBrowserAction(action, convId) {
     }
     return { ok: true, url: landed };
 
-  } else if (!wv) {
+  } else if (!wv && action.action !== 'list-tabs') {
     throw new Error('Internal browser pane is not open — send an internal navigate action first');
 
   } else if (action.action === 'back') {

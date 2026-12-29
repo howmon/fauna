@@ -9,6 +9,9 @@
  * and results are sent back on the same connection.
  */
 
+import { createActivityOverlay } from './activity-overlay.js';
+
+const activityOverlay = createActivityOverlay(execInTab);
 const FAUNA_WS_URL  = 'ws://localhost:3737/ext';
 const FAUNA_ORIGIN  = 'http://localhost:3737';
 const MCP_WS_URL    = 'ws://localhost:3340';
@@ -74,6 +77,7 @@ function connect() {
 
       ws.addEventListener('close', () => {
         connected = false;
+        if (!mcpConnected) activityOverlay.clear();
         ws = null;
         stopPing();
         updateBadge(false);
@@ -158,6 +162,7 @@ function connectMcp() {
 
   mcpWs.addEventListener('close', () => {
     mcpConnected = false;
+    if (!connected) activityOverlay.clear();
     mcpWs = null;
     stopMcpPing();
     updateBadge(connected); // badge stays green if main server still up
@@ -257,6 +262,8 @@ async function handleServerMessage(msg) {
 
   // Server → extension: mark a tab as active/idle
   if (type === 'tab:working') {
+    if (msg.tabId != null) activityOverlay.start(msg.tabId);
+    else activityOverlay.clear();
     if (msg.tabId != null) setTabActive(msg.tabId); else if (_activeTabId) clearTabActive(_activeTabId);
     return;
   }
@@ -286,6 +293,7 @@ async function handleServerMessage(msg) {
 
 async function dispatchCommand(msg) {
   const { action, params = {}, tabId: targetTabId } = msg;
+  let finishActivity;
 
   try {
     // Resolve which tab to operate on. Priority:
@@ -303,14 +311,18 @@ async function dispatchCommand(msg) {
       return { ok: false, error: 'Action "' + action + '" is disabled for this task.' };
     }
 
+    if (action === 'task:end') activityOverlay.clear();
+    else if (!/^(tab:|task:|record:|download|clipboard-|crawl$|wait$|snapshot)/.test(action)) {
+      finishActivity = activityOverlay.start(tab?.id);
+    }
     switch (action) {
       case 'tab:list':     return await cmdTabList();
-      case 'tab:new':      return await cmdTabNew(params);
-      case 'tab:switch':   return await cmdTabSwitch(params);
-      case 'tab:ensure':   return await cmdTabEnsure(params);
+      case 'tab:new':      return await highlightDestination(cmdTabNew(params));
+      case 'tab:switch':   return await highlightDestination(cmdTabSwitch(params));
+      case 'tab:ensure':   return await highlightDestination(cmdTabEnsure(params));
+      case 'navigate':     return await highlightDestination(cmdNavigate(params, tab));
       case 'tab:close':    return await cmdTabClose(params, tab);
       case 'tab:info':     return await cmdTabInfo(tab);
-      case 'navigate':     return await cmdNavigate(params, tab);
       case 'extract':          return await cmdExtract(params, tab);
       case 'extract-forms':    return await cmdExtractForms(params, tab);
       case 'extract-assets':   return await cmdExtractAssets(params, tab);
@@ -324,8 +336,13 @@ async function dispatchCommand(msg) {
       case 'click':        return await cmdClick(params, tab);
       case 'scroll':       return await cmdScroll(params, tab);
       case 'eval':         return await cmdEval(params, tab);
-      case 'snapshot':     return await cmdSnapshot(params, tab);
-      case 'snapshot-full':return await cmdSnapshotFull(params, tab);
+      case 'snapshot':
+      case 'snapshot-full': {
+        const capture = action === 'snapshot' ? cmdSnapshot : cmdSnapshotFull;
+        const result = await capture(params, tab);
+        if (result.ok) activityOverlay.pulse(tab?.id);
+        return result;
+      }
       case 'wait':         return await cmdWait(params);
       case 'hover':        return await cmdHover(params, tab);
       case 'select':       return await cmdSelect(params, tab);
@@ -369,10 +386,18 @@ async function dispatchCommand(msg) {
     }
   } catch (err) {
     return { ok: false, error: err.message || String(err) };
+  } finally {
+    finishActivity?.();
   }
 }
 
 // ── Tab commands ──────────────────────────────────────────────────────────
+
+async function highlightDestination(command) {
+  const result = await command;
+  if (result.ok) activityOverlay.pulse(result.tabId);
+  return result;
+}
 
 // The "working tab" Fauna targets by default. Set by tab:switch / tab:new and
 // by manual tab activation, cleared when that tab closes. Decouples Fauna's
@@ -1842,6 +1867,10 @@ async function captureViaDebugger(tabId, timeoutMs = 3000, viewport = null) {
 }
 
 async function cmdSnapshot(params = {}, tab) {
+  return activityOverlay.capture(tab?.id, () => captureViewport(params, tab));
+}
+
+async function captureViewport(params, tab) {
   if (!tab) return { ok: false, error: 'No active tab' };
   pushActivity('snapshot', { tabId: tab.id, url: tab.url });
   const errors = [];
@@ -1935,6 +1964,10 @@ async function compressToJpeg(base64png, maxWidth = 1280, quality = 0.75) {
 }
 
 async function cmdSnapshotFull(params = {}, tab) {
+  return activityOverlay.capture(tab?.id, () => captureFullPage(params, tab));
+}
+
+async function captureFullPage(params, tab) {
   if (!tab) return { ok: false, error: 'No active tab' };
 
   const viewport = (params && (params.width || params.height))
@@ -2119,6 +2152,7 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 });
 
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  if (changeInfo.status === 'complete') activityOverlay.refresh(tabId);
   if (!connected) return;
   if (changeInfo.status === 'complete') {
     pushEvent('page:loaded', { tabId, url: tab.url, title: tab.title });

@@ -2981,7 +2981,10 @@ async function streamResponse(conv, execution, queuedItem) {
               if (recoveredEvent.type === 'run_started' && queuedItem?.queueId === recoveredEvent.runId) forgetQueuedItem(conv, queuedItem);
               if (recoveredEvent.type === 'steer_applied') applyMessageSteer(conv, recoveredEvent);
               if (recoveredEvent.type === 'content') buffer += recoveredEvent.content || '';
-              if (recoveredEvent.type === 'task_result') _taskOutcome = { status: recoveredEvent.status, checkStatus: recoveredEvent.checkStatus };
+              if (recoveredEvent.type === 'task_result') {
+                _taskOutcome = { status: recoveredEvent.status, checkStatus: recoveredEvent.checkStatus };
+                _taskResultContent = typeof recoveredEvent.content === 'string' ? recoveredEvent.content : '';
+              }
               if (recoveredEvent.type === 'error') buffer += (buffer ? '\n\n' : '') + (recoveredEvent.code === 'verification_failed' ? '> **Check incomplete:** ' : 'Error: ') + (recoveredEvent.error || 'Run failed');
               if (recoveredEvent.type === 'requires_user_action') conv._waitingForUserAction = recoveredEvent.action || { kind: 'interactive' };
               if (recoveredEvent.type === 'done') recovered = true;
@@ -3067,9 +3070,11 @@ async function streamResponse(conv, execution, queuedItem) {
       _taskOutcome = { ..._taskOutcome, status: 'BLOCKED', code: _streamErrorCode };
       if (response && !response.ok) _taskOutcome.httpStatus = response.status;
     }
-    if (!buffer.trim() && !conv._cancelled && !conv._waitingForUserAction && !_streamWidgets.length) {
-      if (_taskResultContent.trim()) buffer = _taskResultContent;
-      else if (!_activityEntries.length || _taskOutcome?.status === 'BLOCKED') {
+    if (!buffer.trim() && !conv._waitingForUserAction && !_streamWidgets.length) {
+      if (conv._cancelled) {
+        buffer = _activityEntries.length ? 'Stopped before a final answer. See Activity for the actions taken.' : 'Stopped before a response was received.';
+      } else if (_taskResultContent.trim()) buffer = _taskResultContent;
+      else {
         buffer = 'Error: The chat stream ended without an answer. Retry the message to continue.';
         _taskOutcome = { status: 'BLOCKED', code: _streamErrorCode || 'empty_stream' };
       }

@@ -356,6 +356,36 @@ function runtime() {
 }
 
 describe('Settings integration navigation', () => {
+  it('opens the unpacked extension saved from Browser use and preserves it on cancellation', async () => {
+    const script = read('public/js/figma.js');
+    const result = {};
+    const button = { innerHTML: 'Download Extension' };
+    const downloadDir = '/tmp/X & Y/fauna-browser-extension';
+    const reply = data => ({ ok: true, json: async () => data });
+    const fetch = vi.fn()
+      .mockResolvedValueOnce(reply({ ok: true, downloadDir }))
+      .mockResolvedValueOnce(reply({ cancelled: true }))
+      .mockResolvedValueOnce(reply({ ok: true }))
+      .mockResolvedValueOnce(reply({ ok: false, error: 'Folder not writable' }));
+    const context = { fetch, showToast: vi.fn(), document: {
+      getElementById: id => id === 'browser-ext-settings-result' ? result : null,
+    } };
+    vm.runInNewContext(script.slice(script.indexOf('var downloadedExtDir'), script.indexOf('function toggleSetupInstructions')), context);
+    const pending = context.downloadBrowserExt(button);
+    expect(button.disabled).toBe(true);
+    await pending;
+    expect(fetch).toHaveBeenCalledWith('/api/browser-ext/download', { method: 'POST' });
+    await context.downloadBrowserExt(button);
+    expect(result.textContent).toContain(downloadDir);
+    await context._openExtInstallDir();
+    expect(fetch).toHaveBeenCalledWith('/api/open-folder', expect.objectContaining({
+      body: JSON.stringify({ folderPath: downloadDir }),
+    }));
+    await context.downloadBrowserExt(button);
+    expect(result.textContent).toBe('Folder not writable');
+    expect(button).toMatchObject({ disabled: false, innerHTML: 'Download Extension' });
+  });
+
   it('initializes appearance and feature controls when opening or returning to General', () => {
     const { context, pages, buttons } = runtime();
     const renderers = [
