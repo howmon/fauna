@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { estimateTokens } from './token-budget.js';
 
 export const EDIT_ACTION = 'Make the smallest safe edit NOW if needed, then validate it. If behavior already exists, register the relevant files and verify it with a focused behavior check instead of a cosmetic edit.';
@@ -132,16 +133,57 @@ export function seedReadback(seed, command, result) {
   return checkedTarget && seed.tables.every(table => tables.has(table)) && counts.length === tables.size;
 }
 
+const transportFields = new Set(['ok', 'success', 'requestId', 'callId', 'observationId', 'timestamp',
+  'durationMs', 'elapsedMs', 'cache', 'truncated', 'nextCursor']);
+
+function evidencePayload(raw) {
+  const text = raw.trim();
+  if (text.startsWith('exit=')) {
+    return text.match(/^exit=0(?: stdout_truncated| stderr_truncated)*\n--- stdout ---\n([\s\S]*?)(?:\n--- stderr ---\n|$)/)?.[1]?.trim();
+  }
+  if (!text.startsWith('{') && !text.startsWith('[')) return text;
+  let result;
+  try { result = JSON.parse(text); }
+  catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    return text;
+  }
+  if (result.ok === false || result.success === false || result.error) return null;
+  if (Number.isInteger(result.exitCode)) return result.exitCode === 0 && !result.killed && !result.timedOut
+    && typeof result.stdout === 'string' ? result.stdout.trim() : null;
+  const value = result.content ?? result.matches ?? result.results ?? result.files ?? result.data ?? result;
+  if (typeof value === 'string') return value.trim();
+  const normalized = JSON.stringify(value, (_, item) => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return item;
+    return Object.fromEntries(Object.keys(item).sort().filter(key => !transportFields.has(key)).map(key => [key, item[key]]));
+  });
+  return normalized === '{}' || normalized === '[]' ? null : normalized;
+}
+
 // Only host-generated corrections go through this controller. Never parse user
 // messages as directives or trust a rejected draft as execution evidence.
 export function createTurnRecovery() {
   let attempts = 0;
   const reasons = new Map();
   const observations = new Set();
+  const reads = new Set();
   const findings = new Set();
   const notes = [];
   let pending = null;
   const totals = { retries: 0, rejectedTokens: 0, recoveryTokens: 0 };
+
+  // A new finding can extend investigation, never renew a failed completion
+  // budget. Require both a distinct operation and a distinct result.
+  function observe(callKey, raw) {
+    const payload = evidencePayload(raw);
+    if (!payload) return false;
+    const call = createHash('sha256').update('call:').update(callKey).digest('hex');
+    const result = createHash('sha256').update('result:').update(payload).digest('hex');
+    const fresh = !reads.has(call) && !reads.has(result);
+    reads.add(call);
+    reads.add(result);
+    return fresh;
+  }
 
   function progress(key) {
     if (observations.has(key)) return false;
@@ -199,7 +241,7 @@ export function createTurnRecovery() {
     return messages;
   }
 
-  return { progress, reject, project, totals, count: reason => reasons.get(reason) || 0 };
+  return { observe, progress, reject, project, totals, count: reason => reasons.get(reason) || 0 };
 }
 
 function draftFindings(text) {

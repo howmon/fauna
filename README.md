@@ -16,6 +16,10 @@ Fauna keeps the text you typed separate from context appended by integrations. T
 
 When workspace observation confirms a file was created and removed in the same turn, that temporary file no longer triggers code checks. Changes to existing files and other outstanding edits still count. Custom HTTP MCP tools with provider-incompatible names use stable aliases; Fauna sends the original names to the server.
 
+With or without a plan, a distinct tool call returning new evidence can keep an investigation running. Cached results, repeated output and changes to timing metadata don't count. Observations don't complete a step or reset failed verification retries.
+
+Fauna can reuse a passing browser journey after temporary additions are removed and the observed workspace returns to its verified revision. It can also recognize removal of a temporary local preview link to an unchanged file. Changes to existing source, incomplete workspace observations and explicitly required live checks prevent reuse.
+
 Stopping before an answer leaves a visible status; an unexpected empty reply shows an error even after tool activity. Exported transcripts include the failure code and HTTP status when available.
 
 **Chat recovery.** Reopening a desktop chat reconnects to its saved run instead of submitting the prompt again. General settings let you opt into recovery after updates or after updates and Quit, and prevent idle sleep while plugged in or always during chat. Both options default to off. Automatic restart is limited to compatible, checkpointed turns before any potentially mutating action. Check **Runs** for interrupted work and pending permissions. Local execution pauses during sleep and stops when Fauna quits. See [recovery scope and limitations](docs/engineering/persistent-agent-runtime.md).

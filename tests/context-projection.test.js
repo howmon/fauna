@@ -54,6 +54,19 @@ describe('model-only turn projection', () => {
     expect(retrieval.messages[0].content).toContain('repeat this retrieval');
   });
 
+  it('separates fresh observations from retry credit across tool formats', () => {
+    const recovery = createTurnRecovery();
+    expect(recovery.reject('CHECK', 'Verify', '')).toBe(true);
+    expect(recovery.observe('lookup:1', '{"data":{"a":1,"b":2},"timestamp":12}')).toBe(true);
+    expect(recovery.observe('lookup:2', '{"data":{"b":2,"a":1},"timestamp":13}')).toBe(false);
+    expect(recovery.observe('lookup:1', '{"data":{"a":3}}')).toBe(false);
+    expect(recovery.observe('search', '{"results":[],"count":0}')).toBe(false);
+    expect(recovery.observe('read', '{"content":"new evidence"}')).toBe(true);
+    expect(recovery.observe('shell', 'exit=0\n--- stdout ---\nnew evidence\n')).toBe(false);
+    expect(recovery.observe('probe', '{"ok":false,"stdout":"failure"}')).toBe(false);
+    expect(recovery.count('CHECK')).toBe(1);
+  });
+
   it('limits hopping between guards, not real progress, and keeps findings without replaying promises', async () => {
     const recovery = createTurnRecovery();
     recovery.progress('first read');

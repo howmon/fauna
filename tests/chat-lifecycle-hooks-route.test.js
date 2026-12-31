@@ -4485,6 +4485,100 @@ describe('POST /api/chat lifecycle hooks', () => {
     expect(events).toContainEqual(expect.objectContaining({ type: 'task_result', status: 'DONE' }));
   });
 
+  it.each([true, false])('distinguishes new connector results from metadata churn without a plan (fresh: %s)', async fresh => {
+    llm.supportsTools = true;
+    const callTool = vi.fn(async (_, { page }) => JSON.stringify({
+      requestId: `request-${page}`, rows: [{ value: fresh ? page : 0 }],
+    }));
+    registerChatRoute(app, { ...makeDeps(workspaceRoot), customMcp: {
+      getTools: async () => [{ type: 'function', function: {
+        name: 'catalog_page', description: 'Read records', parameters: { type: 'object', properties: { page: { type: 'number' } } },
+      } }],
+      callTool,
+    } });
+    for (let page = 1; page <= 12; page++) {
+      llm.create.mockResolvedValueOnce(mockToolCallStream('catalog_page', { page }, `page-${page}`));
+    }
+    llm.create.mockImplementation(() => mockStopStream('The highest value was 12.'));
+    const events = parseSse((await app.invoke('POST', '/api/chat', { body: {
+      messages: [{ role: 'user', content: 'Which catalog value is highest?' }],
+    } })).chunks);
+    if (fresh) {
+      expect(callTool).toHaveBeenCalledTimes(12);
+      expect(events.some(e => e.type === 'content' && e.content.includes('highest value'))).toBe(true);
+    } else {
+      expect(callTool.mock.calls.length).toBeGreaterThan(1);
+      expect(callTool.mock.calls.length).toBeLessThan(12);
+      expect(llm.create.mock.calls.at(-1)[0].tools).toBeUndefined();
+    }
+  });
+
+  it('keeps tools available while a partially implemented plan gathers distinct source evidence', async () => {
+    vi.stubEnv('FAUNA_SMART_AGENT_V2', '1');
+    onTestFinished(() => vi.unstubAllEnvs());
+    llm.supportsTools = true;
+    const step = { id: 1, title: 'Connect the handlers', status: 'in-progress' };
+    const target = path.join(workspaceRoot, 'handlers.js');
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_plan', { items: [step] }, 'plan'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_write_file', { path: target, content: 'const handlers = [];' }, 'first'));
+    for (let i = 0; i < 13; i++) {
+      write(path.join(workspaceRoot, `source${i}.js`), `exports.id = ${i};`);
+      llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_shell_exec', {
+        command: `head -1 source${i}.js`, cwd: workspaceRoot,
+      }, `read-${i}`));
+    }
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_write_file', { path: target, content: 'const handlers = [12];' }, 'second'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_shell_exec', { command: 'node --check handlers.js', cwd: workspaceRoot }, 'check'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_plan', { items: [{ ...step, status: 'completed' }] }, 'finish'))
+      .mockImplementation(() => mockStopStream('DONE: Connected the handlers and checked syntax.'));
+    const events = parseSse((await app.invoke('POST', '/api/chat', { body: {
+      taskCwd: workspaceRoot, messages: [{ role: 'user', content: 'Implement the handlers' }],
+    } })).chunks);
+    const results = llm.create.mock.calls.at(-1)[0].messages.filter(m => m.role === 'tool');
+    expect(results.find(m => m.tool_call_id === 'read-12')?.content).toContain('exports.id = 12');
+    expect(fs.readFileSync(target, 'utf8')).toContain('[12]');
+    expect(events).toContainEqual(expect.objectContaining({ type: 'task_result', status: 'DONE' }));
+  });
+
+  it.each(['cleanup', 'source edit', 'explicit verification', 'round trip', 'retained output'])('handles temporary browser preview: %s', async kind => {
+    vi.stubEnv('FAUNA_SMART_AGENT_V2', '1');
+    onTestFinished(() => vi.unstubAllEnvs());
+    llm.supportsTools = true;
+    const root = path.join(workspaceRoot, 'preview');
+    const temporaryOutput = kind === 'round trip' || kind === 'retained output';
+    const url = temporaryOutput ? 'http://localhost:3000/page.html' : 'http://localhost:3000/preview.html';
+    write(path.join(root, 'page.html'), '<button>Before</button>');
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_write_file', {
+      path: path.join(root, 'page.html'), content: '<button>After</button>',
+    }, 'edit'));
+    if (!temporaryOutput) llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_shell_exec', { cwd: root, command: 'ln -s page.html preview.html' }, 'link'));
+    llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_browser', { ...browserArgs, url }, 'journey'));
+    if (temporaryOutput) llm.create.mockResolvedValueOnce(mockToolCallStream('fauna_shell_exec', {
+      cwd: root, command: 'echo a > scratch.json && echo b > second.js',
+    }, 'temporary'));
+    llm.create
+      .mockResolvedValueOnce(mockToolCallStream('fauna_shell_exec', {
+        cwd: root, command: temporaryOutput
+          ? 'unlink scratch.json' + (kind === 'round trip' ? ' && unlink second.js' : '')
+          : 'unlink preview.html' + (kind === 'source edit' ? ' && echo changed >> page.html' : ''),
+      }, 'cleanup'))
+      .mockResolvedValueOnce(mockToolCallStream('fauna_shell_exec', { cwd: root, command: 'node --check check.js' }, 'check'))
+      .mockImplementation(() => mockStopStream('DONE: Updated the button and verified the preview.'));
+    write(path.join(root, 'check.js'), 'void 0;');
+    const events = parseSse((await app.invoke('POST', '/api/chat', { body: {
+      taskCwd: root, messages: [{ role: 'user', content: 'Update the button in page.html'
+        + (kind === 'explicit verification' ? ' and verify it in the live browser.' : '') }],
+    }, onEvent(event) {
+      if (event.type === 'client_tool_pending') void app.invoke('POST', '/api/client-tool-result', {
+        body: { callId: event.callId, result: { ...browserEvidence, startUrl: url, url } },
+      });
+    } })).chunks);
+    expect(fs.existsSync(path.join(root, 'preview.html'))).toBe(false);
+    const passes = kind === 'cleanup' || kind === 'round trip';
+    expect(events.some(e => e.code === 'browser_verification_failed')).toBe(!passes);
+    if (passes) expect(events.some(e => e.type === 'content' && e.content.includes('verified the preview'))).toBe(true);
+  });
+
   it('ends a planless verification loop when only the wait changes after a passing journey', async () => {
     llm.supportsTools = true;
     vi.spyOn(shellRunner, 'runShell').mockResolvedValue({

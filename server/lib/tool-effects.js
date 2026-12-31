@@ -1,9 +1,10 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { pathToFileURL } from 'node:url';
 import { isUiChange } from '../../lib/browser-verification.js';
 
-async function walk(root, relative, output, maxEntries) {
+async function walk(root, relative, output, links, maxEntries) {
   if (output.size >= maxEntries) return false;
   const full = path.join(root, relative);
   let entries;
@@ -16,10 +17,11 @@ async function walk(root, relative, output, maxEntries) {
     const target = path.join(root, rel);
     const stat = await fs.lstat(target);
     if (stat.isDirectory()) {
-      if (!await walk(root, rel, output, maxEntries)) return false;
+      if (!await walk(root, rel, output, links, maxEntries)) return false;
       continue;
     }
     const link = stat.isSymbolicLink() ? await fs.readlink(target).catch(() => null) : null;
+    if (link) links.set(rel, path.relative(root, path.resolve(path.dirname(target), link)));
     output.set(rel, `${stat.mode}:${stat.size}:${stat.mtimeMs}:${link || ''}`);
   }
   return true;
@@ -27,10 +29,38 @@ async function walk(root, relative, output, maxEntries) {
 
 export async function snapshotWorkspace(root, { maxEntries = 20_000 } = {}) {
   const entries = new Map();
-  const complete = await walk(root, '', entries, maxEntries);
+  const links = new Map();
+  const complete = await walk(root, '', entries, links, maxEntries);
   const digest = crypto.createHash('sha256');
   for (const [file, value] of [...entries].sort(([left], [right]) => left.localeCompare(right))) digest.update(`${file}\0${value}\n`);
-  return { root, entries, complete, revision: digest.digest('hex') };
+  return { root, entries, links, complete, revision: digest.digest('hex') };
+}
+
+function removedPreviewAlias(before, after, changedFiles, created, journey) {
+  if (!before?.complete || !after?.complete || changedFiles.length !== 1) return false;
+  const [file] = changedFiles;
+  const target = before.links.get(file);
+  if (!target || !created.has(path.resolve(before.root, file)) || after.entries.has(file)
+    || !after.entries.has(target) || after.links.has(target)) return false;
+  const start = journey.startUrl || journey.url;
+  if (!URL.canParse(start)) return false;
+  const url = new URL(start);
+  if (url.protocol === 'file:') return pathToFileURL(path.resolve(before.root, file)).href === url.href;
+  return ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)
+    && url.pathname !== '/' && `/${file.split(path.sep).map(encodeURIComponent).join('/')}`.endsWith(url.pathname);
+}
+
+// Only additions can be rolled back without rechecking existing source. A
+// changed or removed baseline path permanently retires this checkpoint.
+export function advanceBrowserCheckpoint(checkpoint, before, after, files, created) {
+  if (!checkpoint || !before?.complete || !after?.complete || before.root !== after.root
+    || checkpoint.revision !== before.revision) return null;
+  const { baseline, evidence } = checkpoint;
+  if (before.revision === baseline.revision && removedPreviewAlias(before, after, files, created, evidence)) {
+    return { baseline: after, revision: after.revision, evidence };
+  }
+  if (files.some(file => baseline.entries.has(file))) return null;
+  return { baseline, revision: after.revision, evidence };
 }
 
 export function observeWorkspaceEffect(before, after) {

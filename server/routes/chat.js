@@ -95,7 +95,7 @@ import { pathWithinRoot, resolveTaskScope, TaskScopeError } from '../lib/task-sc
 import { ToolCatalog } from '../lib/tool-catalog.js';
 import { searchToolCatalog } from '../lib/tool-search.js';
 import { PromptBudgetManager } from '../lib/prompt-budget-manager.js';
-import { deriveValidationRequirements, observeWorkspaceEffect, snapshotWorkspace } from '../lib/tool-effects.js';
+import { advanceBrowserCheckpoint, deriveValidationRequirements, observeWorkspaceEffect, snapshotWorkspace } from '../lib/tool-effects.js';
 import { ValidationState } from '../lib/validation-state.js';
 import { createTurnLedger } from '../lib/turn-ledger.js';
 import { planFrontier, planRecovery } from '../../lib/task-plan.js';
@@ -120,7 +120,7 @@ import { browserFailureDetail, executionRecoveryHint, missingReadPath } from '..
 import { isUiChange, passedBrowserVerification as validBrowserEvidence } from '../../lib/browser-verification.js';
 import { browserWebEvidence } from '../../lib/web-evidence.js';
 import { SessionActionLimiter, formatActionLimit } from '../lib/session-action-limiter.js';
-import { ActionResultCache } from '../lib/action-result-cache.js';
+import { ActionResultCache, canonicalActionKey } from '../lib/action-result-cache.js';
 import { testRunRegistry } from '../lib/test-run-registry.js';
 
 function validInlineImage(url) {
@@ -3412,7 +3412,8 @@ export function registerChatRoute(app, {
       const discoveryTools = new Set(['fauna_grep', 'fauna_workspace_search', 'fauna_file_search', 'fauna_semantic_search',
         'fauna_list_skills', 'fauna_get_skill', 'fauna_get_agent_instructions']);
       const inspectionTools = new Set(['fauna_read_file', 'fauna_browser', 'fauna_shell_exec']);
-      const inspectionResults = new Set();
+      let inspectionSeen = false;
+      let inspectionRounds = 0;
       // Template-signature repeat detector — runs alongside narrationRepeats and
       // catches the failure mode where preambles share an obvious canned shape
       // (e.g. "I've now confirmed … The hypothesis I'm testing … The specific
@@ -3712,6 +3713,7 @@ export function registerChatRoute(app, {
       let extensionRoot = null;
       let browserVerificationRequired = false;
       let browserVerification = null;
+      let browserCheckpoint = null;
       const updateBrowserRequirement = () => {
         const previousRoot = extensionRoot;
         extensionRoot = resolveBrowserExtensionRoot(verificationProjectRoot, [...changedVerificationFiles]);
@@ -5227,6 +5229,13 @@ export function registerChatRoute(app, {
                 }
                 if (postHooks.blocked || toolFailed || !passedBrowserVerification(browserVerification)) {
                   browserVerification = { ...browserVerification, ok: false };
+                } else if (smartAgentV2 && taskScope.root && browserVerificationRequired
+                  && !browserVerificationForced && !pageIssue && !defect.incident && !uncertainWorkspaceEffect) {
+                  const baseline = await snapshotWorkspace(taskScope.root).catch(error => {
+                    console.warn('[chat] Cannot checkpoint browser verification:', error.message);
+                    return null;
+                  });
+                  if (baseline?.complete) browserCheckpoint = { baseline, revision: baseline.revision, evidence: browserVerification };
                 }
                 persistBrowserVerification();
               }
@@ -5311,7 +5320,7 @@ export function registerChatRoute(app, {
                     const next = hasSnapshot ? 'Use the attached snapshot' : 'Take a fresh snapshot';
                     toolContent += `\n[Host] ${detail.summary} ${next}. Do not repeat side effects or change expectations merely to pass.`;
                     const repeatedFailure = browserRepair?.summary === detail.summary;
-                    const needsInspection = args.action === 'verify' && (silentBursts >= 4 || detail.code === 'journey_failed' || detail.code === 'console_errors');
+                    const needsInspection = args.action === 'verify' && (inspectionRounds >= 4 || detail.code === 'journey_failed' || detail.code === 'console_errors');
                     if ((repeatedFailure || needsInspection) && !snapshotRecoveryUsed && !forceToolChoice
                       && !pendingBrowserDiagnostic && !requiresUserActionThisTurn && !isOrchestratorTurn
                       && !_hasSharedBrowserTabContext && catalogPolicyAllows('fauna_browser')) {
@@ -5428,22 +5437,6 @@ export function registerChatRoute(app, {
                 if (validationCommand && toolFailed && assessmentOnly() && inspectionSucceeded) {
                   toolContent += '\n[Host] This optional check failed. Answer from the inspected sources now, state the limitation and do not claim tests passed. Do not install dependencies or substitute another suite.';
                 }
-                if (((requiresImplementation && codeMutationUsed) || (resumedWork?.changed && projectImplementation && !taskRequirements.readOnly))
-                  && !toolFailed && !postHooks.blocked
-                  && (toolName === 'fauna_read_file' || (runsCommand && !validationCommand && _isReadOnlyShellCommand(args.command)))) {
-                  inspectedAfterEdit = true;
-                }
-                if (requiresImplementation && !codeMutationUsed && inspectionTools.has(toolName)
-                  && (!toolFailed || (toolName === 'fauna_shell_exec' && _isValidationShellCommand(args.command)
-                    && Number.isInteger(observed.exitCode)))) {
-                  const data = toolName === 'fauna_shell_exec' && Number.isInteger(observed.exitCode)
-                    ? JSON.stringify([observed.exitCode, observed.stdout, observed.stderr]) : originalToolContent;
-                  const fingerprint = crypto.createHash('sha256').update(toolName).update(data).digest('hex');
-                  if (!inspectionResults.has(fingerprint)) {
-                    inspectionResults.add(fingerprint);
-                    newInspections.add(tc);
-                  }
-                }
                 if (coverageFiles) {
                   const evidence = taskCoverage.recordCheck({ id: tc.id, command: args.command || '',
                     cwd: commandWorkingDirectory(args.command, args.cwd || verificationProjectRoot),
@@ -5486,21 +5479,21 @@ export function registerChatRoute(app, {
               if (originalHash !== undefined) savedOutputs.set(toolMessage, originalHash);
               if (planReceipt) planReceipts.set(toolMessage, planReceipt);
               if (!toolFailed && !ACTION_BUDGET_EXEMPT_TOOLS.has(toolName) && !postHooks.blocked) {
-                const changed = MUTATING_TOOLS.has(toolName) || VALIDATION_TOOLS.has(toolName)
-                  || (runsCommand && (!_isReadOnlyShellCommand(args.command) || validationCommand))
-                  || (toolName === 'fauna_browser' && passedBrowserVerification(browserVerification));
                 const journeyPassed = toolName === 'fauna_browser' && args.action === 'verify' && passedBrowserVerification(browserVerification);
-                const progressKey = validationCommand
-                  ? JSON.stringify([verificationRevision, validationKey(args.command, args.cwd || verificationProjectRoot)])
-                  : journeyPassed ? JSON.stringify([verificationRevision, browserVerification.url,
-                    args.steps?.filter(step => step.action !== 'wait')])
-                  : changed ? callKey : toolName;
-                const observation = crypto.createHash('sha256').update(progressKey);
-                if (!changed) observation.update(originalToolContent);
-                if (!requiresImplementation || changed) {
-                  const fresh = recovery.progress(observation.digest('hex'));
-                  if (changed && fresh) roundAdvanced = true;
+                const changed = MUTATING_TOOLS.has(toolName) || VALIDATION_TOOLS.has(toolName)
+                  || (runsCommand && (!_isReadOnlyShellCommand(args.command) || validationCommand)) || journeyPassed;
+                if (changed) {
+                  const progressKey = validationCommand
+                    ? JSON.stringify([verificationRevision, validationKey(args.command, args.cwd || verificationProjectRoot)])
+                    : journeyPassed ? JSON.stringify([verificationRevision, browserVerification.url,
+                      args.steps?.filter(step => step.action !== 'wait')])
+                    : callKey;
+                  const fresh = recovery.progress(crypto.createHash('sha256').update(progressKey).digest('hex'));
+                  if (fresh) roundAdvanced = true;
                   if (!fresh && (validationCommand || journeyPassed)) repeatedPass = true;
+                } else if (!['fauna_get_skill', 'fauna_list_skills', 'fauna_get_agent_instructions', 'fauna_tool_search'].includes(toolName)) {
+                  if (codeMutationUsed || resumedWork?.changed) inspectedAfterEdit = true;
+                  if (recovery.observe(callKey, originalToolContent)) newInspections.add(tc);
                 }
               }
               // Entity-card artifacts for files created via the write tools —
@@ -5586,6 +5579,8 @@ export function registerChatRoute(app, {
                 const workspaceAfter = await snapshotWorkspace(taskScope.root).catch(() => null);
                 observedEffect = observeWorkspaceEffect(workspaceBefore, workspaceAfter);
                 if (observedEffect.effect === 'workspace_write') {
+                  browserCheckpoint = browserVerificationForced || defect.incident ? null
+                    : advanceBrowserCheckpoint(browserCheckpoint, workspaceBefore, workspaceAfter, observedEffect.changedFiles, createdThisTurn);
                   // Only cancel a creation when complete observations prove the path
                   // was absent before its first change and is absent again.
                   for (const file of observedEffect.changedFiles) {
@@ -5607,10 +5602,14 @@ export function registerChatRoute(app, {
                   const pulledSources = buildShell && /(?:^|\n|&&)\s*git\s+(?:pull|merge|switch|checkout)\s/.test(args.command);
                   if (appBuild && !pulledSources && !packaging) buildSourceEdited = true;
                   if (!pulledSources) uiChangeDetected = displayDefect || requirements.browser.status === 'required';
-                  browserVerification = null;
+                  browserVerification = browserCheckpoint?.baseline.revision === workspaceAfter.revision
+                    ? browserCheckpoint.evidence : null;
                   updateBrowserRequirement();
                   persistBrowserVerification();
                 } else if (observedEffect.effect === 'unknown') {
+                  browserCheckpoint = null;
+                  browserVerification = null;
+                  persistBrowserVerification();
                   uncertainWorkspaceEffect = true;
                   validationState.require({ kind: 'qa', status: 'required', reason: observedEffect.reason || 'unknown_effect', affectedFiles: [] });
                   invalidateVerification([], false);
@@ -5745,7 +5744,7 @@ export function registerChatRoute(app, {
                 && _isValidationShellCommand(args.command)))) {
               args.structured = true;
             }
-            const callKey = toolName + '|' + JSON.stringify(args);
+            const callKey = canonicalActionKey(toolName, args);
 
             // No numeric tool-call cap. Runaway loops are caught by the
             // narration-repetition guard below + the dedup map; the user can
@@ -5754,6 +5753,7 @@ export function registerChatRoute(app, {
 
             // Deduplicate: same tool + same args already called
             if (toolName === 'fauna_browser' && args?.action === 'verify') {
+              browserCheckpoint = null;
               browserVerification = null;
               persistBrowserVerification();
             }
@@ -5939,6 +5939,10 @@ export function registerChatRoute(app, {
           }
           // Drain any remaining parallel-safe calls before moving on.
           await _flushParallel();
+          const freshEvidence = newInspections.size > 0;
+          if (roundAdvanced) inspectionRounds = 0;
+          else if (calls.some(call => inspectionTools.has(call.function.name) || discoveryTools.has(call.function.name))) inspectionRounds++;
+          if (calls.some(call => newInspections.has(call) && inspectionTools.has(call.function.name))) inspectionSeen = true;
           if (requiresImplementation && !requiresUserActionThisTurn && !codeMutationUsed) {
             for (const call of calls) {
               const name = call.function.name;
@@ -5971,14 +5975,15 @@ export function registerChatRoute(app, {
           }
           // Count only after all parallel results settle. Plans and substeps
           // alone cannot reset the guard or satisfy verification.
-          silentBursts = preambleForCtx || roundAdvanced || browserRecoveryStarted ? 0 : silentBursts + 1;
-          if (roundAdvanced) postEditReads = 0;
-          else if (inspectedAfterEdit) postEditReads++;
+          // New evidence keeps the current step running, but never counts as an edit or check.
+          silentBursts = preambleForCtx || roundAdvanced || browserRecoveryStarted || freshEvidence ? 0 : silentBursts + 1;
+          if (roundAdvanced || freshEvidence) postEditReads = 0;
+          if (!roundAdvanced && inspectedAfterEdit) postEditReads++;
           const recoveryTool = !pendingSeed && !batchUpdate && !requiresUserActionThisTurn && !defect.incident && contract().recoverChange
             && !taskCoverage?.hasItems()
-            && (!requiresImplementation || managementToolUsed || (inspectionResults.size > 0 && !redirectedSearch))
+            && (!requiresImplementation || managementToolUsed || (inspectionSeen && !redirectedSearch))
             && !mutationRecoveryAttempted && !forceToolChoice && llmSupports.tools
-            && (silentBursts >= 4 || narrationRepeats >= 2 || templateRepeats >= 2)
+            && !freshEvidence && (silentBursts >= 4 || inspectionRounds >= 4 || narrationRepeats >= 2 || templateRepeats >= 2)
             ? (managementToolUsed && !codeMutationUsed
               ? (!managementFailed && telegramManagement ? 'fauna_manage' : null)
               : ['fauna_apply_patch', 'fauna_write_file'].find(name => mcpTools?.some(tool => tool.function?.name === name))) : null;
